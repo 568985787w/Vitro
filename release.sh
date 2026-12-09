@@ -2,6 +2,7 @@
 # Builds a signed Vitro.app and Vitro-<version>.dmg for distribution in .build/dist; with --notarize Apple notarizes both.
 #   ./release.sh                  build and sign with Developer ID (hardened runtime), then check the signature
 #   ./release.sh --notarize       also notarize and staple the app and the disk image
+#   ./release.sh --prebuilt <app> sign <app> (run.sh's bundle, built elsewhere: CI builds on one machine, signs on another)
 #
 # Signing: VITRO_SIGN_IDENTITY (a SHA-1 hash or name from `security find-identity -v -p codesigning`); otherwise the
 # last Developer ID Application identity in the keychain.
@@ -11,11 +12,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 NOTARIZE=0
-for a in "$@"; do
-  case "$a" in
+PREBUILT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --notarize) NOTARIZE=1 ;;
-    *) echo "release.sh: unknown option $a" >&2; exit 2 ;;
+    --prebuilt) PREBUILT="${2:?release.sh: --prebuilt needs the app}"; shift ;;
+    *) echo "release.sh: unknown option $1" >&2; exit 2 ;;
   esac
+  shift
 done
 
 IDENTITY="${VITRO_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Developer ID Application/ { h = $2 } END { print h }')}"
@@ -25,13 +29,16 @@ BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Resources/Info.plist
 echo "Vitro $VERSION ($BUILD), signing with $IDENTITY"
 
 # The bundle, as run.sh makes it (ad hoc signed), copied out so the development bundle stays as it is.
-./run.sh --build-only >/dev/null
-[ -x .build/Vitro.app/Contents/Helpers/vitro-simglass ] || { echo "release.sh: the iOS glass helper did not build" >&2; exit 1; }
+if [ -z "$PREBUILT" ]; then
+  ./run.sh --build-only >/dev/null
+  PREBUILT=.build/Vitro.app
+fi
+[ -x "$PREBUILT/Contents/Helpers/vitro-simglass" ] || { echo "release.sh: no iOS glass helper in $PREBUILT" >&2; exit 1; }
 DIST=.build/dist
 APP="$DIST/Vitro.app"
 rm -rf "$DIST"
 mkdir -p "$DIST"
-ditto .build/Vitro.app "$APP"
+ditto "$PREBUILT" "$APP"
 
 # The two iOS-simulator files go in as an archive, not as code: the notary service issues no ticket for them, and
 # Gatekeeper then rejects the whole app as unnotarized (measured 2026-12-09). Vitro unpacks them into Caches on first
