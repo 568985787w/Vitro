@@ -295,8 +295,11 @@ struct ContentView: View {
         .navigationTitle(store.windowTitle)
         .navigationSubtitle(store.isEdited ? "Edited" : "")
         // The file as the window's document: its icon by the title, and the title's menu (rename, move, …), as a
-        // document window's (Icon Composer's is one).
-        .modifier(NavigationDocument(url: store.fileURL))
+        // document window's (Icon Composer's is one). Set from an empty background view: on the split view itself,
+        // `NavigationDocument`'s if/else gave the whole window new identity whenever a file was opened into an
+        // untitled window (or the reverse), and SwiftUI then swapped in a new toolbar: the title and the sidebar's
+        // contents slid under the toolbar, its items went to the left, and once AppKit threw while swapping (12-09).
+        .background { Color.clear.modifier(NavigationDocument(url: store.fileURL)) }
         .onChange(of: store.browserRequest) { openWindow(id: IconBrowser.windowID) }
         // The editor's window closing takes the icon browser with it (it imports into this window; Vitro keeps running
         // with no window, as before, and the browser stayed on its own).
@@ -1324,7 +1327,8 @@ enum EditorWindow {
     }
 }
 
-/// `navigationDocument` only when there is a file.
+/// `navigationDocument` only when there is a file. Its if/else changes the identity of what it wraps, so wrap only an
+/// empty view (see ContentView).
 struct NavigationDocument: ViewModifier {
     let url: URL?
     func body(content: Content) -> some View {
