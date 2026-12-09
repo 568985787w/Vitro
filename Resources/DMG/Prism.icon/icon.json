@@ -1,0 +1,161 @@
+{
+  "features" : [
+    "refractivity"
+  ],
+  "fill" : "system-dark",
+  "groups" : [
+    {
+      "blend-mode" : "screen",
+      "hidden" : false,
+      "layers" : [
+        {
+          "glass" : false,
+          "hidden" : false,
+          "image-name" : "03.png",
+          "name" : "06-texture",
+          "opacity" : 1
+        },
+        {
+          "glass" : false,
+          "hidden" : false,
+          "image-name" : "04.png",
+          "name" : "01-internal-beam"
+        }
+      ],
+      "opacity" : 1,
+      "position" : {
+        "scale" : 1.83,
+        "translation-in-points" : [
+          0,
+          60
+        ]
+      },
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
+      }
+    },
+    {
+      "blend-mode" : "darken",
+      "blur-material" : 0.1,
+      "hidden" : false,
+      "layers" : [
+        {
+          "image-name" : "02-solid-white-prism.svg",
+          "name" : "05-prism"
+        }
+      ],
+      "lighting" : "individual",
+      "name" : "Group",
+      "position" : {
+        "scale" : 1.83,
+        "translation-in-points" : [
+          0,
+          60
+        ]
+      },
+      "refractivity" : {
+        "depth" : 0.1,
+        "enabled" : true,
+        "strength" : -0.15
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 1
+      }
+    },
+    {
+      "blur-material" : null,
+      "hidden" : false,
+      "layers" : [
+        {
+          "image-name" : "05-6-purple.svg",
+          "name" : "04-6-purple"
+        },
+        {
+          "image-name" : "05-5-blue.svg",
+          "name" : "04-5-blue"
+        },
+        {
+          "image-name" : "05-4-green.svg",
+          "name" : "04-4-green"
+        },
+        {
+          "image-name" : "05-3-yellow.svg",
+          "name" : "04-3-yellow"
+        },
+        {
+          "image-name" : "05-2-orange.svg",
+          "name" : "04-2-orange"
+        },
+        {
+          "image-name" : "05-1-red.svg",
+          "name" : "04-1-red"
+        },
+        {
+          "image-name" : "01-left-beam.svg",
+          "name" : "03-left-beam"
+        }
+      ],
+      "name" : "Group",
+      "position" : {
+        "scale" : 1.83,
+        "translation-in-points" : [
+          0,
+          60
+        ]
+      },
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.5
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0.3
+      }
+    },
+    {
+      "blend-mode" : "plus-lighter",
+      "hidden" : false,
+      "layers" : [
+        {
+          "glass" : true,
+          "hidden" : false,
+          "image-name" : "04-internal-beam.svg",
+          "name" : "02-internal-beam-glass"
+        }
+      ],
+      "position" : {
+        "scale" : 1.83,
+        "translation-in-points" : [
+          0,
+          60
+        ]
+      },
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0.3
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}

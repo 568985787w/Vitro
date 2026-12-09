@@ -1,0 +1,100 @@
+# The vitro command line
+
+`vitro` runs Vitro's own executable without a window. It doesn't affect a running copy of Vitro. The command is at `Vitro.app/Contents/Resources/vitro`; SKILL.md names the installed path. To put it on the PATH:
+
+```sh
+ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
+```
+
+- `vitro help` lists the commands and `vitro help <command>` shows a command's options.
+- Every command accepts `--json` and then prints one JSON object on standard output.
+- Exit status: 0 done, 1 problems found by check, verify or a failed bake, 2 usage error, 3 failure.
+- Appearance names: `default`, `dark`, `clear-light`, `clear-dark`, `tinted-light`, `tinted-dark`, or `all`. Several can be listed, separated by commas.
+- Commands that write an icon create a new file by default. `--force` replaces an existing output, moving the old one to the Trash; `--in-place` changes the original and should be used only when asked.
+
+## Commands
+
+| Command | Purpose | Common options |
+|---|---|---|
+| `render` | Draws the icon to PNG | `--appearance all --overview -o out/`, `--size 64`, `--platform watchos`, `--generation 26`, `--plain` for the system's rendering, `--rtl`, `--tint POS,STR`, `--no-shape` / `--no-rim-highlights` / `--no-rim-edges` for the frame |
+| `export iconset` | PNG files at every size, like Icon Composer's Export To ▸ Icon Set | `--sizes all --overview`, `--icns`, `--mac-shadow`, `--direction both`, the same frame options as `render` |
+| `export svg-layers` | Vitro's shape, text and vector layers as SVG files for Icon Composer | |
+| `export car` | Compiles with `actool` into Assets.car, plus AppIcon.icns for macOS | `--platform macos` |
+| `passes` | One appearance's render as layered PNGs with blend modes, for Pixelmator Pro | `--appearance dark`, `--plain`, `--size 2048`, `--pixelmator` to stack them there, `--maps` to add the glass maps; see `layered-export.md` |
+| `maps` | Each glass group's height, direction, shape and edge-blur maps, as the renderer computes them | `--size 2048`, `--platform watchos`, `--generation 26`; see "Glass maps" in `layered-export.md` |
+| `patch` | Shadow, dark-edge, highlight and rim layers for crossings a group can't show, Apple's way, fitted from a reference version that it makes from the icon's Vitro crossings (or one given with `--ref`) | `[--keep-reference] [--bake] [--spot x,y] [--exclude x,y,r] [--lift x,y]`, or `--ref R.icon --upper NAME --spot x,y [--lift x,y]`; see "Crossing strokes" in `techniques.md` |
+| `export grid` | Vitro's blueprint grid as one filled SVG, from its values; no .icon needed | `-o grid.svg`, `--platform watchos`, `--color #000000`, `--line-width 12`; see `composition.md` for every value |
+| `import` | Creates an .icon from an app, an .ipa, an Assets.car, a system graphic icon, a simulator app, Calendar or Clock | `import Maps`, `import Photo --list` to search by name, `import graphic NAME`, `import simulator NAME --runtime 27.2` |
+| `info` | Platforms, background, groups shown per appearance, each group's material, each layer, and Vitro-only features | |
+| `check` | Too many groups, missing assets, SVG strokes and invisible shapes, upscaled images, Vitro-only effects | `--strict` also fails on warnings |
+| `fix strokes` | Converts SVG strokes to outlines and removes invisible shapes | writes `X Fixed.icon` |
+| `bake` | Saves Vitro-only effects into the icon as one group | writes `X Baked.icon` |
+| `verify` | Compiles with `actool`, renders each appearance with `ictool` and compares with Vitro | `-o out/` keeps the images |
+| `fit-groups` | Merges neighboring groups until four are shown | `--max N`, `--dry-run`; writes `X Fitted.icon` |
+| `split` | Splits an SVG image layer into image layers that overlay exactly where it drew, each placed and styled like the original | `--layer NAME`, `--group NAME`, `--by elements` (the default; a top-level `<g>` stays whole), `shapes` (holes stay with their shape) or `colors`; writes `X Split.icon` |
+| `link` | Makes an image layer follow a file drawn elsewhere (an SVG or picture); split linked layers follow their elements by name | `FILE --layer NAME`, `--group NAME`, `--unlink`; writes `X Linked.icon` (or `-o`, `--in-place`) |
+| `refresh` | Shows changed linked files again, keeping each layer's place and style; split parts are cut again and matched by name | Reports missing files, missing and new parts (exit 1 when something can't be followed); writes `X Refreshed.icon` (or `-o`, `--in-place`) |
+| `doctor` | Checks the private renderer, the GPU, ictool and actool still behave as Vitro expects | Run it first after a macOS or Xcode update; if a required check fails, don't trust `passes`, `maps`, `patch` or `verify` |
+| `skill install` | Installs this skill for an agent | `--dir PATH`; the default is `~/.claude/skills` |
+
+## Pipelines
+
+**Inspect an icon,** your own or a reference:
+
+```sh
+vitro info X.icon
+vitro render X.icon --appearance all --overview -o renders
+```
+
+Open the overview image and show it to the person.
+
+**Study a system icon's structure** without reusing its artwork:
+
+```sh
+vitro import Photo --list
+vitro import Photos -o Photos.icon
+vitro info Photos.icon
+```
+
+Keep imported icons in a working folder, apart from the project being delivered.
+
+**Check before delivery:**
+
+```sh
+vitro check X.icon                        # an svg-strokes warning leads to fix strokes
+vitro fix strokes X.icon                  # writes "X Fixed.icon"
+vitro fit-groups "X Fixed.icon"           # only for too-many-groups; writes "X Fixed Fitted.icon"
+vitro verify "X Fixed Fitted.icon" -o verify
+vitro export iconset "X Fixed Fitted.icon" --appearance all --sizes all --overview -o sizes
+```
+
+**Edit an appearance by hand:**
+
+```sh
+vitro passes X.icon --appearance dark --plain --pixelmator   # writes "X-dark Passes/" and opens it as layers
+vitro passes X.icon --plain --pixelmator --maps              # also the glass maps, in a hidden group "Maps"
+```
+
+After editing, bring the merged result back as described in `layered-export.md`.
+
+**Compare OS 26 and OS 27:**
+
+```sh
+vitro render X.icon --generation 26 --appearance all --overview -o g26
+vitro render X.icon --generation 27 --appearance all --overview -o g27
+```
+
+## JSON output
+
+- `check --json`: `{"ok", "errors", "warnings", "problems": [{"code", "severity", "message", "fix"}]}`. The codes are `too-many-groups`, `missing-asset`, `empty-group`, `svg-strokes`, `upscaled-image`, `vitro-effects` and `stale-bake`; `fix` names the suggested command.
+- `passes --json`: `folder`, `layers` (bottom to top, each with `file` and `blend`), `groups` and `recomposeError8bit` with the `max` and `mean` difference of the passes stacked again, and `fromFilesMax` and `fromFilesMean` for the PNG files read back and stacked.
+- `maps --json`: `folder`, `canvas` and `groups` (bottom to top, each with `name` and `files`: `height`, `direction`, `shape` and `edgeBlur`; a group whose layers all have Liquid Glass off has none).
+- `patch --json`: `output`, `layers` (each with `name`, `appearance`, `kind` (`shadow` for the black layers, `highlight` for the white ones) and the fitted `opacity`) and `difference8bit` per appearance, `before` and `after`, from `vitro` and, when found, `ictool` (with highlights, for the shadow layers alone); with `--lift`, `liftDifference8bit` the same around the lift points against the reference; without `--ref`, `reference` (its path) and `fromCrossings` (`group`, `crossings`, `spots`, `exclude`, `lifts`, `radius`, `feather`, `liftRadius`, `notes`); with `--bake`, `baked` (the appearances the picture serves).
+- `doctor --json`: `checks`, each with `id`, `ok`, `required` and `detail`.
+- `info --json`: `platforms`, `background`, `visibleGroups` with the number of groups per appearance, and `groups`, each with `material`, `vitroOnly` and `layers`.
+- `fit-groups` and `verify` report the mean difference per appearance in 8-bit levels. Under 1 level is hard to see; 1 to 3 levels calls for a visual comparison; more than 3 is a visible difference with a cause worth finding.
+
+## Comparing images
+
+- The renderer outputs extended-range sRGB with HDR headroom. Drawn into an ordinary Core Graphics context it is tone-mapped and about 4 levels darker. Compare images written as PNG and read back; vitro's own comparisons do this. [Measured]
+- `ictool` renders in Display P3, and vitro compares in Display P3.

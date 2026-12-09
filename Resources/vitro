@@ -1,0 +1,10 @@
+#!/bin/sh
+# `vitro`: Vitro's icon tools on the command line (vitro help). Link it into your PATH, e.g.
+#   ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
+# It runs the app's own executable without a window (`Vitro cli …`).
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+exec "$(cd "$(dirname "$self")/../MacOS" && pwd)/Vitro" cli "$@"

@@ -1,0 +1,147 @@
+{
+  "fill" : "automatic",
+  "groups" : [
+    {
+      "blend-mode" : "normal",
+      "blur-material" : 0.080000000000000002,
+      "layers" : [
+        {
+          "fill" : "system-light",
+          "hidden-specializations" : [
+            {
+              "value" : false
+            },
+            {
+              "appearance" : "dark",
+              "value" : true
+            }
+          ],
+          "image-name" : "knot.svg",
+          "name" : "knot",
+          "position" : {
+            "scale" : 1.2425092511630638,
+            "translation-in-points" : [
+              0,
+              27
+            ]
+          },
+          "vitro" : {
+            "id" : "CBB1AA4C-9F59-4BC4-9E17-05528E47695D"
+          }
+        },
+        {
+          "hidden-specializations" : [
+            {
+              "value" : true
+            },
+            {
+              "appearance" : "dark",
+              "value" : false
+            }
+          ],
+          "image-name" : "knot.gradient.png",
+          "name" : "knot.gradient",
+          "position" : {
+            "scale" : 0.6212546255815319,
+            "translation-in-points" : [
+              0,
+              27
+            ]
+          },
+          "vitro" : {
+            "id" : "F5DA21DE-5223-401D-9A51-1CB43922330A"
+          }
+        }
+      ],
+      "name" : "Knot",
+      "shadow-specializations" : [
+        {
+          "value" : {
+            "kind" : "neutral",
+            "opacity" : 0.5
+          }
+        },
+        {
+          "appearance" : "dark",
+          "value" : {
+            "kind" : "layer-color",
+            "opacity" : 0.40000000000000002
+          }
+        }
+      ],
+      "specular" : true,
+      "translucency-specializations" : [
+        {
+          "value" : {
+            "enabled" : true,
+            "value" : 0.59999999999999998
+          }
+        },
+        {
+          "appearance" : "dark",
+          "value" : {
+            "enabled" : true,
+            "value" : 0.40000000000000002
+          }
+        }
+      ],
+      "vitro" : {
+        "crossingOverrides" : [
+          {
+            "a" : "CBB1AA4C-9F59-4BC4-9E17-05528E1D695C",
+            "b" : "CBB1AA4C-9F59-4BC4-9E17-05528E1D6959",
+            "state" : "flipped",
+            "x" : 365.38861846359532,
+            "y" : 541.93453161250909
+          }
+        ],
+        "crossingStyle" : "overlap"
+      }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "hidden-specializations" : [
+            {
+              "value" : false
+            },
+            {
+              "appearance" : "dark",
+              "value" : true
+            },
+            {
+              "appearance" : "tinted",
+              "value" : true
+            }
+          ],
+          "image-name" : "gradient.png",
+          "name" : "gradient",
+          "position" : {
+            "scale" : 0.55000000000000004,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        }
+      ],
+      "name" : "Background",
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0.5
+      },
+      "specular" : false,
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0.29999999999999999
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}

@@ -1,0 +1,34 @@
+# Builds Vitro (the app bundle, with the iOS glass helper) on every push and pull request. No signing, no secrets.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Only in the public repository: macOS minutes are free there.
+    if: github.repository == 'jhao941/Vitro'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sh .github/select-xcode.sh
+      - name: Build the app bundle
+        run: ./run.sh --build-only
+      - name: Check the bundle
+        run: |
+          test -x .build/Vitro.app/Contents/MacOS/Vitro
+          test -x .build/Vitro.app/Contents/Helpers/vitro-simglass-host
+          test -x .build/Vitro.app/Contents/Helpers/vitro-simglass
+          .build/Vitro.app/Contents/MacOS/Vitro help >/dev/null

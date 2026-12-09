@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>Vitro</string>
+    <key>CFBundleIdentifier</key><string>io.github.jhao941.Vitro</string>
+    <key>CFBundleName</key><string>Vitro</string>
+    <key>CFBundleDisplayName</key><string>Vitro</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <!-- Resources/AppIcon.icon, compiled by run.sh (actool): Assets.car for the Liquid Glass icon, AppIcon.icns before. -->
+    <key>CFBundleIconName</key><string>AppIcon</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleShortVersionString</key><string>0.2</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <!-- No cache of freed large blocks: the exploded view and canvas make and free many large scratch buffers, and the
+         allocator kept them as the app's memory (Maps 3D 2.3 → 1.1 GB, canvas drag peak 1.46 → 0.75 GB without it;
+         frame times unchanged).
+         RB_UBER_SHADER=0: RenderBox (under IconRendering) draws with its specialised shaders from the first frame
+         instead of a generic one while they compile, which came out up to 2 levels different: the first renders of a
+         process differed from the later ones (and under load which ones did). Same speed; see GlassRenderer.m. -->
+    <key>LSEnvironment</key>
+    <dict>
+        <key>MallocLargeCache</key><string>0</string>
+        <key>RB_UBER_SHADER</key><string>0</string>
+    </dict>
+    <!-- Opens Icon Composer icons (Open With); Alternate, so Icon Composer stays the default app. -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Icon Composer Icon</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSTypeIsPackage</key><true/>
+            <key>LSItemContentTypes</key><array><string>com.apple.iconcomposer.icon</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>
