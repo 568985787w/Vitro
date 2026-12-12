@@ -1,10 +1,11 @@
-# Vitro
+<p align="center">
+  <img src=".github/images/icon-default.png" alt="The Vitro icon" width="128">
+</p>
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+<h1 align="center">Vitro</h1>
 
 <p align="center">
-  <img src=".github/images/icon-default.png" alt="The Vitro icon" width="280">
-  <img src=".github/images/icon-dark.png" alt="The Vitro icon in the dark appearance" width="280">
+  <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 Vitro is a Mac app for designing Liquid Glass app icons and for studying
@@ -54,6 +55,17 @@ iOS 27 and macOS 27 on one canvas, then the Refraction view. -->
 
 ## Getting started
 
+1. Download the disk image from the
+   [latest release](https://github.com/jhao941/Vitro/releases/latest).
+2. Open it and drag Vitro to the Applications folder.
+3. Open Vitro.
+
+Vitro opens with an empty icon, as File > New Icon makes. To place glass over
+a picture or a movie instead, choose File > New Scene. To open an existing
+icon, choose File > Open; to open the icon of an app, choose File > Import Icon.
+
+### Build from source
+
 1. Clone the repository:
 
    ```bash
@@ -68,10 +80,6 @@ iOS 27 and macOS 27 on one canvas, then the Refraction view. -->
 
    It builds Vitro in `.build/Vitro.app` and opens it.
 
-Vitro opens with an empty icon, as File > New Icon makes. To place glass over
-a picture or a movie instead, choose File > New Scene. To open an existing
-icon, choose File > Open; to open the icon of an app, choose File > Import Icon.
-
 ### Use the command line
 
 To use the `vitro` command from any folder, link it into a folder in your
@@ -83,8 +91,11 @@ sudo mkdir -p /usr/local/bin
 ```
 
 ```bash
-sudo ln -s "$PWD/.build/Vitro.app/Contents/Resources/vitro" /usr/local/bin/vitro
+sudo ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 ```
+
+If you built Vitro from source, link to
+`"$PWD/.build/Vitro.app/Contents/Resources/vitro"` instead.
 
 Run `vitro help` to see the commands, and `vitro help` followed by a command
 name for its options. For example, to create an icon from two SVG files and

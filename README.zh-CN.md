@@ -1,10 +1,11 @@
-# Vitro
+<p align="center">
+  <img src=".github/images/icon-default.png" alt="Vitro 图标" width="128">
+</p>
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+<h1 align="center">Vitro</h1>
 
 <p align="center">
-  <img src=".github/images/icon-default.png" alt="Vitro 图标" width="280">
-  <img src=".github/images/icon-dark.png" alt="深色外观下的 Vitro 图标" width="280">
+  <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 Vitro 是一款 Mac app，用于设计 Liquid Glass app 图标，也用于研究 Liquid Glass 本身。它能打开和存储 Icon Composer 文稿，用系统内建的渲染器绘制图标，还能把不同系统版本的玻璃放在同一张画布上对照。
@@ -32,6 +33,14 @@ Vitro 是一款 Mac app，用于设计 Liquid Glass app 图标，也用于研究
 
 ## 快速上手
 
+1. 从[最新版本](https://github.com/jhao941/Vitro/releases/latest)页面下载磁盘映像。
+2. 打开磁盘映像，把 Vitro 拖到“应用程序”文件夹。
+3. 打开 Vitro。
+
+Vitro 启动后显示一个空图标，和 File > New Icon 新建的一样。要把玻璃放在图片或视频上，请选取 File > New Scene；要打开已有的图标，请选取 File > Open；要打开某个 app 的图标，请选取 File > Import Icon。
+
+### 从源代码构建
+
 1. 克隆仓库：
 
    ```bash
@@ -46,8 +55,6 @@ Vitro 是一款 Mac app，用于设计 Liquid Glass app 图标，也用于研究
 
    脚本会把 Vitro 构建到 `.build/Vitro.app`，然后打开它。
 
-Vitro 启动后显示一个空图标，和 File > New Icon 新建的一样。要把玻璃放在图片或视频上，请选取 File > New Scene；要打开已有的图标，请选取 File > Open；要打开某个 app 的图标，请选取 File > Import Icon。
-
 ### 使用命令行
 
 要在任意文件夹中使用 `vitro` 命令，请把它链接到 PATH 中的某个文件夹。搭载 Apple 芯片的 Mac 上可能还没有 `/usr/local/bin`；创建这个文件夹以及在其中建立链接都需要管理员密码：
@@ -57,8 +64,10 @@ sudo mkdir -p /usr/local/bin
 ```
 
 ```bash
-sudo ln -s "$PWD/.build/Vitro.app/Contents/Resources/vitro" /usr/local/bin/vitro
+sudo ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 ```
+
+如果是从源代码构建的，请改为链接到 `"$PWD/.build/Vitro.app/Contents/Resources/vitro"`。
 
 运行 `vitro help` 可查看全部命令；在 `vitro help` 后面加上命令名称，可查看该命令的选项。例如，用两个 SVG 文件新建图标，再给它单独设置深色外观的背景：
 
