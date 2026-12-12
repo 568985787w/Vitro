@@ -82,6 +82,12 @@ vitro move Sun.icon --group Hills --front --in-place
 vitro align Sun.icon center middle --group Sun --together --in-place
 ```
 
+`vitro set` 也能修改 Vitro 独有的设置，例如色散、半透明方向和多色渐变。`vitro highlight` 和 `vitro intersect` 用来添加跟随其他图层的图层：
+
+```bash
+vitro highlight Sun.icon --group Sun --in-place
+```
+
 ### 安装 agent skill
 
 ```bash

@@ -48,6 +48,8 @@ extension SelfTest {
             "distribute": ["distribute", "In.icon", "horizontal", "--group", "0", "--in-place"],
             "flip": ["flip", "In.icon", "horizontal", "--group", "0", "--in-place"],
             "rotate": ["rotate", "In.icon", "15", "--group", "0", "--in-place"],
+            "highlight": ["highlight", "In.icon", "--in-place"],
+            "intersect": ["intersect", "In.icon", "--group", "0", "--layer", "0", "--layer", "1", "--in-place"],
             "render": ["render", "In.icon", "--size", "64", "-o", "out.png"],
             "export iconset": ["export", "iconset", "In.icon", "--sizes", "64", "-o", "out"],
             "export svg-layers": ["export", "svg-layers", "In.icon", "-o", "out"],

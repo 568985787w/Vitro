@@ -28,6 +28,8 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 | `align` | Lines layers up by what they draw: one to the canvas, several to each other | `left`, `center` or `right`, and `top`, `middle` or `bottom`; `--layer L`, `--group G`, `--to canvas`, `--together` to move them as one piece |
 | `distribute` | Spreads three or more layers evenly between the first and the last | `horizontal` or `vertical`, `--layer L…` or `--group G`, `--by centers` |
 | `flip`, `rotate` | Mirrors or turns layers, each about its own center; a group, or layers with `--together`, as one piece | `flip X.icon horizontal` or `vertical`; `rotate X.icon 15` (clockwise) or `--to 0` |
+| `highlight` | Adds a group on top that draws only the edges of other layers, and follows them | `--layer L`, `--group G` (default: every layer shown), `--each` for one per layer, `--only-edge` to turn off the specular highlight of the layers' own groups |
+| `intersect` | Adds a layer where two layers overlap, which follows both | `--layer A --layer B`, `--name NAME` |
 | `render` | Draws the icon to PNG | `--appearance all --overview -o out/`, `--size 64`, `--platform watchos`, `--generation 26`, `--plain` for the system's rendering, `--rtl`, `--tint POS,STR`, `--no-shape` / `--no-rim-highlights` / `--no-rim-edges` for the frame |
 | `export iconset` | PNG files at every size, like Icon Composer's Export To ▸ Icon Set | `--sizes all --overview`, `--icns`, `--mac-shadow`, `--direction both`, the same frame options as `render` |
 | `export svg-layers` | Vitro's shape, text and vector layers as SVG files for Icon Composer | |
@@ -86,6 +88,19 @@ vitro replace X.icon moon.svg --layer Subject/sun --appearance dark --in-place
 
 `align` centers by the artwork's bounds; check the result by eye, as `centering.md` explains. icon.json has no rotation, flip or per-appearance image: turned artwork is written as a file of its own, and an image for Dark becomes a layer named “sun (Dark)” that only Dark shows. Change that layer, not the original, to adjust it later. An appearance with its own position keeps it; the notes say so.
 
+**Use what only Vitro has,** when the native properties are not enough:
+
+```sh
+vitro set X.icon --group Lens refractivity=0.6,0.5 dispersion=0.4 --in-place
+vitro set X.icon --group Subject translucency-fade=outside-in:0.2,0.8:ease-out --in-place
+vitro set X.icon --layer Backdrop/sky "fill=linear:#0B1E5B,#3E7BFA 60%,#FFD27A" --in-place
+vitro set X.icon --layer Subject/badge fill=layer:Backdrop/sky --in-place
+vitro intersect X.icon --layer Subject/gear --layer Subject/spokes --in-place
+vitro set X.icon bake-effects=on --in-place
+```
+
+`dispersion`, `translucency-fade` and `crossings` are group settings, the same in every appearance. Icon Composer and the system leave them out until they are baked (`vitro bake`, or `bake-effects=on` for every save), and baking serves Default and Dark only and takes one of the four groups. Gradients of several colors, `image:` and `layer:` fills are saved as a picture of the layer, which needs no baking. A highlight also takes a group. `vitro set X.icon --layer H follows=off` frees a highlight or intersection.
+
 **Inspect an icon,** your own or a reference:
 
 ```sh
@@ -136,7 +151,7 @@ vitro render X.icon --generation 27 --appearance all --overview -o g27
 - `new --json`: `path`, `groups` (top to bottom, each with `index`, `name` and `layers`, whose `index` and `name` are what `set` takes), `notes` and `problems` as in `check`.
 - `set --json`: `target`, `variant` (null for the base), `changes` (each with `key`, `before` and `after`), `notes`, and `path` (null when nothing was written). `set --list --json`: `objects`, each with `target`, `name`, `group`, `layer` and `values` (`value` and the `variants` that override it).
 - `add`, `move`, `duplicate` and `merge --json`: `items` (each with `group`, `layer` and `name`, the numbers as they are now), `groups` as in `new`, `notes`, `problems`, and `path` (null when nothing was written). `remove` gives `removed` and `merge` also `merged`, the titles of what is gone.
-- `replace --json`: as `add`. `align`, `distribute`, `flip` and `rotate --json`: `changes` (each with `target`, and `before` and `after` with `center` and `size` of what the layer draws, in canvas points, `rotation` and `flipped`), `notes` and `path` (null when nothing was written).
+- `replace`, `highlight` and `intersect --json`: as `add`. `align`, `distribute`, `flip` and `rotate --json`: `changes` (each with `target`, and `before` and `after` with `center` and `size` of what the layer draws, in canvas points, `rotation` and `flipped`), `notes` and `path` (null when nothing was written).
 - `check --json`: `{"ok", "errors", "warnings", "problems": [{"code", "severity", "message", "fix"}]}`. The codes are `too-many-groups`, `missing-asset`, `empty-group`, `svg-strokes`, `upscaled-image`, `vitro-effects` and `stale-bake`; `fix` names the suggested command.
 - `passes --json`: `folder`, `layers` (bottom to top, each with `file` and `blend`), `groups` and `recomposeError8bit` with the `max` and `mean` difference of the passes stacked again, and `fromFilesMax` and `fromFilesMean` for the PNG files read back and stacked.
 - `maps --json`: `folder`, `canvas` and `groups` (bottom to top, each with `name` and `files`: `height`, `direction`, `shape` and `edgeBlur`; a group whose layers all have Liquid Glass off has none).

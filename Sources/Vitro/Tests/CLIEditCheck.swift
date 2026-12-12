@@ -526,4 +526,148 @@ extension SelfTest {
         }
         b.finish()
     }
+
+    /// `--effectscheck folder`: what only Vitro has in `vitro set` (a group's dispersion, fade and crossings, a layer's
+    /// fills, bake-effects, follows), and `vitro highlight` and `intersect` against the app's. Headless.
+    @MainActor static func runEffectsCheck(folder: String) {
+        let b = Bench(folder, "effects")
+        try? Bench.svg("<rect x=\"200\" y=\"400\" width=\"500\" height=\"200\" fill=\"#FF3B30\"/>", 1024).write(to: b.file("a.svg"), atomically: true, encoding: .utf8)
+        try? Bench.svg("<rect x=\"400\" y=\"200\" width=\"200\" height=\"500\" fill=\"#34C759\"/>", 1024).write(to: b.file("b.svg"), atomically: true, encoding: .utf8)
+        try? Bench.svg("<rect x=\"0\" y=\"0\" width=\"100\" height=\"100\" fill=\"#007AFF\"/>", 1024).write(to: b.file("far.svg"), atomically: true, encoding: .utf8)
+        guard b.vitro("new", "S.icon", "--group", "Up=a.svg", "--group", "Low=b.svg,far.svg", "--background", "#1E3A8A").code == 0 else { print("FAIL setting up"); exit(3) }
+        func read(_ icon: String) -> SceneDocument? { try? IconFile.read(b.file(icon)) }
+        func layer(_ icon: String, _ name: String) -> LayerModel? { read(icon)?.groups.flatMap(\.layers).first { $0.name == name } }
+        func group(_ icon: String, _ name: String) -> GroupModel? { read(icon)?.groups.first { $0.name == name } }
+        func value(_ icon: String, _ target: [String], _ key: String, _ variant: String? = nil) -> String {
+            let v = ((b.vitroList(["set", icon] + target + ["--list"]).json["objects"] as? [[String: Any]])?.first?["values"] as? [String: Any])?[key] as? [String: Any]
+            return (variant.map { (v?["variants"] as? [String: String])?[$0] } ?? v?["value"] as? String) ?? "-"
+        }
+        func notes(_ r: (code: Int32, json: [String: Any])) -> String { (r.json["notes"] as? [String] ?? []).joined(separator: " | ") }
+
+        /// Sets one value: it is listed as `listed`, and setting what is listed changes nothing.
+        var n = 0
+        @discardableResult func round(_ target: [String], _ key: String, _ given: String, _ listed: String? = nil, variant: [String] = []) -> String {
+            n += 1
+            let icon = "set\(n).icon"
+            let r = b.vitroList(["set", "S.icon"] + target + ["\(key)=\(given)"] + variant + ["-o", icon])
+            let now = value(icon, target, key, variant.isEmpty ? nil : "dark"), bytes = b.data(icon)
+            let again = b.vitroList(["set", icon] + target + ["\(key)=\(now)"] + variant + ["--in-place"])
+            b.check(r.code == 0 && now == (listed ?? given) && again.code == 0 && again.json["path"] is NSNull && b.data(icon) == bytes,
+                    "\(key)=\(given)\(variant.isEmpty ? "" : " in Dark"): \(now) \(r.json["error"] ?? "")\(again.json["error"] ?? "")")
+            return icon
+        }
+        let up = ["--group", "Up"], a = ["--layer", "a"]
+        var icon = round(up, "dispersion", "40%", "0.4")
+        b.check(group(icon, "Up")?.dispersion == 0.4, "dispersion is in the file")
+        for f in ["bottom-to-top", "uniform", "outside-in:0.2,0.8", "inside-out:0,1:ease-in-out", "follow-light:0.1,0.9:0.2,0.1,0.8,0.7"] { round(up, "translucency-fade", f) }
+        round(up, "translucency-fade", "outside-in:0,1", "outside-in")
+        icon = round(up, "translucency-fade", "outside-in:0.2,0.8:ease-out")
+        b.check(group(icon, "Up")?.fade == TranslucencyFade(direction: .outsideIn, start: 0.2, end: 0.8, curve: FadeCurve.Preset.easeOut.curve), "the fade is in the file")
+        b.vitroList(["set", icon] + up + ["translucency-fade=top-to-bottom", "--in-place"])
+        b.check((b.group(icon, 0)["vitro"]) == nil, "the default fade leaves nothing of it in the file")
+        for c in ["merge", "overlap"] { round(up, "crossings", c) }
+        round(a, "fill", "linear:#F00,#0F0 40%,#00F", "linear:#FF0000 0%,#00FF00 40%,#0000FF 100%")
+        round(a, "fill", "linear:#F00,#0F0,#00F,#FFF@0,0,1,1", "linear:#FF0000 0%,#00FF00 33.33333%,#0000FF 66.66667%,#FFFFFF 100%@0,0,1,1")
+        round(a, "fill", "linear:#F00 20%,#00F 0.8", "linear:#FF0000 20%,#0000FF 80%")
+        round(a, "fill", "linear:#F00 0%,#00F 100%", "linear:#FF0000,#0000FF")
+        round(a, "fill", "linear:#F00,#0F0 40%,#00F", "linear:#FF0000 0%,#00FF00 40%,#0000FF 100%", variant: ["--appearance", "dark"])
+        round(a, "fill", "layer:b", "layer:Low/b")
+        icon = round(a, "fill", "layer:Low/b", variant: ["--appearance", "dark"])
+        b.check(layer(icon, "a")?.baseValue("fill") == .fill(Fill(kind: .automatic)), "only Dark's fill changes")
+        b.vitroList(["set", "S.icon"] + a + ["fill=image:photo.png", "-o", "Photo.icon"])
+        let listed = value("Photo.icon", a, "fill"), bytes = b.data("Photo.icon")
+        b.check(listed.hasPrefix("image:") && listed.hasSuffix("Photo.icon/Assets/photo.png") && b.vitroList(["set", "Photo.icon"] + a + ["fill=" + listed, "--in-place"]).json["path"] is NSNull
+                && b.data("Photo.icon") == bytes, "fill=image: \(listed)")
+        round([], "bake-effects", "on")
+
+        // What may not show is said.
+        b.check(notes(b.vitroList(["set", "S.icon"] + up + ["dispersion=0.4", "--dry-run"])).contains("only with refraction"), "dispersion without refraction is said")
+        let both = notes(b.vitroList(["set", "S.icon"] + up + ["dispersion=0.4", "refractivity=0.5,0.5", "--dry-run"]))
+        b.check(!both.contains("only with refraction") && both.contains("vitro bake"), "with refraction, only that it must be baked")
+        b.check(notes(b.vitroList(["set", "S.icon"] + up + ["translucency-fade=uniform", "translucency=off", "--dry-run"])).contains("only with translucency"), "a fade without translucency is said")
+
+        // Highlights: as the app makes them, and following.
+        b.vitro("highlight", "S.icon", "-o", "H.icon")
+        func app(_ selection: (SceneDocument) -> Selection?, each: Bool) -> GroupModel? {
+            let store = Store()
+            store.document = read("S.icon")!
+            store.selection = selection(store.document)
+            store.addEdgeHighlight(each: each)
+            try? IconFile.write(store.document, to: b.file("App.icon"))
+            return read("App.icon")?.groups.last
+        }
+        func alike(_ x: GroupModel?, _ y: GroupModel?) -> Bool {
+            guard let x, let y, x.layers.count == y.layers.count else { return false }
+            var p = x, q = y
+            p.id = q.id; p.icon = nil; q.icon = nil
+            for i in p.layers.indices {
+                guard p.layers[i].highlight?.sources.count == q.layers[i].highlight?.sources.count else { return false }
+                p.layers[i].id = q.layers[i].id
+                p.layers[i].icon = nil; q.layers[i].icon = nil
+                p.layers[i].highlight = nil; q.layers[i].highlight = nil
+            }
+            return p == q
+        }
+        b.check(alike(read("H.icon")?.groups.last, app({ _ in nil }, each: false)) && layer("H.icon", "Outline Highlight")?.highlight?.sources.count == 3, "highlight: the app's, around every layer")
+        b.vitro("highlight", "S.icon", "--group", "Low", "--each", "-o", "Each.icon")
+        b.check(alike(read("Each.icon")?.groups.last, app({ .group($0.groups.first { $0.name == "Low" }!.id) }, each: true)), "--each: the app's, one per layer")
+        b.vitro("set", "S.icon", "--group", "Up", "specular=inside", "--appearance", "dark", "-o", "Spec.icon")
+        b.vitro("highlight", "Spec.icon", "--layer", "a", "--only-edge", "--name", "Edge", "--in-place")
+        b.check(group("Spec.icon", "Edge")?.specular == .inside && group("Spec.icon", "Up")?.specular == .off && group("Spec.icon", "Up")?.variants == nil && group("Spec.icon", "Low")?.specular == .automatic,
+                "--only-edge: the sources' group draws no edge in any appearance, the others do")
+        func box(_ icon: String, _ name: String) -> CGRect {
+            guard let d = read(icon), let l = d.groups.flatMap(\.layers).first(where: { $0.name == name }) else { return .null }
+            return d.drawnBox([l.id])
+        }
+        func close(_ r: CGRect, _ x: Double, _ y: Double, _ w: Double, _ h: Double) -> Bool { abs(r.minX - x) < 1 && abs(r.minY - y) < 1 && abs(r.width - w) < 1 && abs(r.height - h) < 1 }
+        b.check(value("Spec.icon", ["--layer", "a Highlight"], "follows") == "Up/a", "follows is listed")
+        b.vitro("set", "Spec.icon", "--layer", "a", "position=50,-20", "--in-place")
+        b.check(close(box("Spec.icon", "a Highlight"), 250, 380, 500, 200), "a highlight follows its layer: \(box("Spec.icon", "a Highlight"))")
+        b.vitro("rotate", "Spec.icon", "90", "--layer", "a", "--in-place")
+        b.check(close(box("Spec.icon", "a Highlight"), 400, 230, 200, 500), "and turns with it: \(box("Spec.icon", "a Highlight"))")
+        b.check(b.vitro("set", "Spec.icon", "--layer", "a Highlight", "position=0,0", "--in-place").code == 3, "it can't be placed by hand")
+        b.vitro("set", "Spec.icon", "--layer", "a Highlight", "follows=off", "--in-place")
+        b.vitro("set", "Spec.icon", "--layer", "a", "position=0,0", "--in-place")
+        b.check(layer("Spec.icon", "a Highlight")?.highlight == nil && close(box("Spec.icon", "a Highlight"), 400, 230, 200, 500), "follows=off: it stays")
+
+        // Intersections.
+        b.vitro("intersect", "S.icon", "--layer", "a", "--layer", "b", "-o", "I.icon")
+        let made = layer("I.icon", "a ∩ b")
+        b.check(made?.glass == false && close(box("I.icon", "a ∩ b"), 400, 400, 200, 200) && read("I.icon")?.groups.first { $0.name == "Low" }?.layers.map(\.name) == ["far", "b", "a ∩ b"], "intersect: where they overlap, above the lower one")
+        b.vitro("set", "I.icon", "--layer", "b", "position=100,0", "--in-place")
+        b.check(close(box("I.icon", "a ∩ b"), 500, 400, 200, 200) && value("I.icon", ["--layer", "a ∩ b"], "follows") == "Low/b ∩ Up/a", "it follows: \(box("I.icon", "a ∩ b"))")
+        b.vitro("intersect", "S.icon", "--layer", "b", "--layer", "a", "--name", "Cross", "-o", "I2.icon")
+        b.check(layer("I2.icon", "Cross")?.vector?.d == made?.vector?.d, "either order, with a name")
+
+        // Refused, and nothing written.
+        let before = b.data("S.icon")
+        for (bad, code) in [(["set", "dispersion=0.4"], 2), (["set", "--group", "Up", "dispersion=2"], 2), (["set", "--group", "Up", "dispersion=0.4", "--appearance", "dark"], 2),
+                            (["set", "--group", "Up", "translucency-fade=sideways"], 2), (["set", "--group", "Up", "translucency-fade=outside-in:0.5,0.5"], 2), (["set", "--group", "Up", "translucency-fade=outside-in:0,1:wavy"], 2),
+                            (["set", "--group", "Up", "translucency-fade=uniform:0,1"], 2), (["set", "--group", "Up", "crossings=knot"], 2), (["set", "--layer", "a", "follows=b"], 2),
+                            (["set", "--layer", "a", "fill=linear:#F00"], 2), (["set", "--layer", "a", "fill=linear:#F00 50%,#0F0 20%,#00F"], 2), (["set", "fill=linear:#F00,#0F0,#00F"], 2), (["set", "fill=image:photo.png"], 2),
+                            (["set", "--layer", "a", "fill=image:none.png"], 3), (["set", "--layer", "a", "fill=layer:none"], 3), (["set", "--layer", "a", "fill=layer:Up/a"], 2),
+                            (["intersect", "--layer", "a"], 2), (["intersect", "--layer", "a", "--layer", "far"], 3), (["highlight", "--layer", "none"], 3)] as [([String], Int32)] {
+            let c = b.vitroList([bad[0], "S.icon"] + bad.dropFirst() + ["--in-place"]).code
+            b.check(c == code && b.data("S.icon") == before, "\(bad.joined(separator: " ")): exit \(c), nothing written")
+        }
+
+        if CLI.ictoolPath() != nil {
+            // Fills written into the artwork, and the layers that follow: Icon Composer draws them as Vitro does.
+            b.vitroList(["set", "S.icon"] + a + ["fill=linear:#F00,#0F0 40%,#00F", "-o", "Fills.icon"])
+            b.vitro("set", "Fills.icon", "--layer", "b", "fill=image:photo.png", "--appearance", "dark", "--in-place")
+            for icon in ["Fills.icon", "H.icon", "I.icon"] { b.check(b.vitro("verify", icon, "--size", "512").code == 0, "\(icon): ictool draws it as Vitro does") }
+            // A group's effects, once baked.
+            b.vitro("set", "S.icon", "--group", "Up", "refractivity=0.8,0.8", "dispersion=0.9", "translucency=0.8", "translucency-fade=bottom-to-top", "-o", "Fx.icon")
+            let changed = b.vitro("check", "Fx.icon").json["problems"] as? [[String: Any]] ?? []
+            b.check(changed.contains { $0["code"] as? String == "vitro-effects" }, "check says what Icon Composer leaves out")
+            let baked = b.vitro("set", "Fx.icon", "bake-effects=on", "--in-place")
+            b.check(baked.code == 0 && !Residual.assets(in: b.file("Fx.icon")).isEmpty && b.vitro("verify", "Fx.icon", "--size", "512", "--appearance", "default,dark").code == 0, "bake-effects=on: baked in, and drawn alike in Default and Dark")
+            var crashed = 0
+            for i in 0..<12 where b.vitro("render", "Fx.icon", "--size", "128", "-o", "fx\(i).png").code != 0 { crashed += 1 }
+            b.check(crashed == 0, "dispersion with a fade, 12 times: \(crashed) crashed")
+            b.vitro("set", "Fx.icon", "bake-effects=off", "--in-place")
+            b.check(Residual.assets(in: b.file("Fx.icon")).isEmpty && group("Fx.icon", "Up")?.dispersion == 0.9, "off: the baked pictures go, the settings stay")
+        }
+        b.finish()
+    }
 }

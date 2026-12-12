@@ -32,6 +32,8 @@ extension CLI {
         "distribute": Accepted("layer group by dry-run " + written, arguments: 2),
         "flip": Accepted("layer group together dry-run " + written, arguments: 2),
         "rotate": Accepted("layer group to together dry-run " + written, arguments: 2),
+        "highlight": Accepted("layer group each only-edge name dry-run " + written),
+        "intersect": Accepted("layer group name dry-run " + written),
         "render": Accepted("output appearance size platform generation plain rtl tint overview " + frameOptions),
         "export iconset": Accepted("output appearance sizes icns overview plain direction subfolders mac-shadow tint " + frameOptions, arguments: 2),
         "export svg-layers": Accepted("output", arguments: 2),

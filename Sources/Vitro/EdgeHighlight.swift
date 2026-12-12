@@ -172,60 +172,78 @@ extension SceneDocument {
     }
 }
 
+extension SceneDocument {
+    /// Whether a layer named on its own can have an edge highlight: it has an outline and is not a highlight itself.
+    func canHighlight(_ id: UUID) -> Bool {
+        guard let (gi, li) = indices(ofLayer: id) else { return false }
+        return groups[gi].layers[li].highlight == nil && EdgeHighlights.outline(groups[gi].layers[li], in: groups[gi], document: self) != nil
+    }
+
+    /// The layers of some groups (nil: of all) an edge highlight follows: those shown. Invisible glass (opacity 0 or a
+    /// fill of alpha 0) is itself a helper — another highlight, or a refraction-only layer as Passwords' `.refraction`
+    /// copies — and is left out.
+    func highlightable(in ids: [UUID]?) -> [UUID] {
+        groups.filter { ids?.contains($0.id) ?? true }.flatMap { g in
+            g.layers.filter { l in
+                let invisible = l.opacity == 0 || (l.fill.kind == .solid && l.fill.color.a == 0)
+                return l.visible && g.visible && !invisible && canHighlight(l.id)
+            }.map(\.id)
+        }
+    }
+
+    /// A new top group with one highlight layer per source (`each`) or one for their union. Its id, or nil when none of
+    /// them has an outline.
+    mutating func addEdgeHighlight(_ sources: [UUID], each: Bool, name: String = "Edge Highlight") -> UUID? {
+        guard !sources.isEmpty else { return nil }
+        let names = Dictionary(groups.flatMap(\.layers).map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        let layers: [LayerModel] = each
+            ? sources.map { EdgeHighlights.layer(name: (names[$0] ?? "Layer") + " Highlight", sources: [$0]) }
+            : [EdgeHighlights.layer(name: sources.count == 1 ? (names[sources[0]] ?? "Layer") + " Highlight" : "Outline Highlight", sources: sources)]
+        var group = EdgeHighlights.group(name: name, layers: [])
+        group.layers = layers.compactMap { highlightLayer($0, in: group) }
+        guard !group.layers.isEmpty else { return nil }
+        groups.append(group)
+        return group.id
+    }
+
+    /// The groups an edge highlight's sources are in, other than its own.
+    func highlightSourceGroups(_ id: UUID) -> [UUID] {
+        guard let (gi, li) = indices(ofLayer: id), let link = groups[gi].layers[li].highlight else { return [] }
+        var out: [UUID] = []
+        for s in link.sources {
+            if let (sg, _) = indices(ofLayer: s), sg != gi, !out.contains(groups[sg].id) { out.append(groups[sg].id) }
+        }
+        return out
+    }
+}
+
 extension Store {
     /// The layers an edge highlight made now would follow: the selected layer; the selected group's layers; with the
     /// canvas or nothing selected, every layer. Hidden and invisible ones and other highlights are left out (a layer
     /// selected on its own is taken unless it is a highlight).
     var edgeHighlightSources: [UUID] {
-        let doc = document
-        // Invisible glass (opacity 0 or a fill of alpha 0) is itself a helper — another highlight, or a refraction-only
-        // layer as Passwords' `.refraction` copies — and is left out.
-        func usable(_ l: LayerModel, _ g: GroupModel) -> Bool {
-            let invisible = l.opacity == 0 || (l.fill.kind == .solid && l.fill.color.a == 0)
-            return l.visible && g.visible && !invisible && l.highlight == nil && EdgeHighlights.outline(l, in: g, document: doc) != nil
-        }
         switch selection {
-        case .layer(let id):
-            guard let (gi, li) = doc.indices(ofLayer: id) else { return [] }
-            let l = doc.groups[gi].layers[li]
-            return l.highlight == nil && EdgeHighlights.outline(l, in: doc.groups[gi], document: doc) != nil ? [id] : []
-        case .group(let id):
-            guard let gi = doc.groupIndex(id) else { return [] }
-            return doc.groups[gi].layers.filter { usable($0, doc.groups[gi]) }.map(\.id)
-        case .canvas, nil:
-            return doc.groups.flatMap { g in g.layers.filter { usable($0, g) }.map(\.id) }
+        case .layer(let id): document.canHighlight(id) ? [id] : []
+        case .group(let id): document.highlightable(in: [id])
+        case .canvas, nil: document.highlightable(in: nil)
         }
     }
 
     /// Insert ▸ Edge Highlight: a new top group of invisible glass that draws only its edge over the selection.
     /// `each`: one highlight layer per source (Passwords' keys); otherwise one for their union (Step-by-Step's paper).
     func addEdgeHighlight(each: Bool) {
-        let sources = edgeHighlightSources
-        guard !sources.isEmpty else { NSSound.beep(); return }
-        let names = Dictionary(document.groups.flatMap(\.layers).map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let layers: [LayerModel] = each
-            ? sources.map { EdgeHighlights.layer(name: (names[$0] ?? "Layer") + " Highlight", sources: [$0]) }
-            : [EdgeHighlights.layer(name: sources.count == 1 ? (names[sources[0]] ?? "Layer") + " Highlight" : "Outline Highlight", sources: sources)]
         var doc = document
-        var group = EdgeHighlights.group(name: "Edge Highlight", layers: [])
-        group.layers = layers.compactMap { doc.highlightLayer($0, in: group) }
-        guard !group.layers.isEmpty else { NSSound.beep(); return }
-        doc.groups.append(group)
+        guard let group = doc.addEdgeHighlight(edgeHighlightSources, each: each) else { NSSound.beep(); return }
         commitUndo()
         document = doc
         commitUndo()
-        expanded.insert(group.id)
-        selection = each ? .group(group.id) : .layer(group.layers[0].id)
+        expanded.insert(group)
+        selection = each ? .group(group) : .layer(doc.groups.last!.layers[0].id)
     }
 
     /// The groups an edge highlight's sources are in, other than its own.
     func highlightSourceGroups(_ id: UUID) -> [UUID] {
-        guard let (gi, li) = document.indices(ofLayer: id), let link = document.groups[gi].layers[li].highlight else { return [] }
-        var out: [UUID] = []
-        for s in link.sources {
-            if let (sg, _) = document.indices(ofLayer: s), sg != gi, !out.contains(document.groups[sg].id) { out.append(document.groups[sg].id) }
-        }
-        return out
+        document.highlightSourceGroups(id)
     }
 
     /// Turns the specular highlight off in the groups the highlight's sources are in, so the edge is drawn once, by the

@@ -112,6 +112,14 @@ Mono. `vitro align`, `distribute`, `flip` and `rotate` arrange layers:
 vitro align Sun.icon center middle --group Sun --together --in-place
 ```
 
+`vitro set` also changes what only Vitro has, such as dispersion, translucency
+directions and gradients of several colors. `vitro highlight` and
+`vitro intersect` add layers that follow others:
+
+```bash
+vitro highlight Sun.icon --group Sun --in-place
+```
+
 ### Install the agent skill
 
 ```bash

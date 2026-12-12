@@ -9,7 +9,7 @@ import GlassRenderer
 // reads unless told to (--in-place), nor over an existing output (--force moves the old one to the Trash).
 
 @MainActor enum CLI {
-    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "replace", "align", "distribute", "flip", "rotate", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
+    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "replace", "align", "distribute", "flip", "rotate", "highlight", "intersect", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
 
     /// Runs the command named on the command line and exits; returns at once when there is none (the app starts).
     static func runIfRequested() {
@@ -81,6 +81,8 @@ import GlassRenderer
             case "distribute": try distribute(&options, report)
             case "flip": try flip(&options, report)
             case "rotate": try rotate(&options, report)
+            case "highlight": try highlight(&options, report)
+            case "intersect": try intersect(&options, report)
             case "render": try render(&options, report)
             case "export": try export(&options, report)
             case "passes": try passes(&options, report)
@@ -132,7 +134,7 @@ import GlassRenderer
     struct Options {
         static let flags: Set<String> = ["json", "plain", "rtl", "overview", "icns", "force", "list", "subfolders", "mac-shadow",
                                          "month", "black", "red", "second-hand", "in-place", "help", "strict", "keep", "dry-run", "pixelmator", "maps", "raw", "keep-reference", "bake", "unlink",
-                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward", "together"]
+                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward", "together", "each", "only-edge"]
         var positional: [String] = []
         private var values: [String: String] = [:]
         private var repeated: [String: [String]] = [:]   // every value of an option given more than once (--spot)
@@ -1240,6 +1242,8 @@ enum Help {
       distribute  even gaps between layers
       flip     layers or whole groups, left to right or top to bottom
       rotate   layers or whole groups, by any angle
+      highlight  a group on top that draws only the edges of other layers, and follows them
+      intersect  a layer where two layers overlap, which follows them
       render   draw the icon in appearances, at a size, to PNG
       export   iconset (PNG sizes, .icns) · svg-layers (for Icon Composer) · car (actool's Assets.car) · grid (blueprint grid SVG)
       passes   the render split into layered PNGs for Pixelmator Pro (body, shadows, dark edges, highlights)
@@ -1286,16 +1290,24 @@ enum Help {
             vitro set X.icon [--group G] [--layer L] --list
               Changes the icon itself, a group (--group) or a layer (--layer). G and L are names or numbers from the top
               (0 first); --layer "Group/Layer" names both. Keys are icon.json's:
-                icon    fill (the background), platforms=ios,macos,watchos, squares=shared|unique, mirror-assets, svg-display-p3
+                icon    fill (the background), platforms=ios,macos,watchos, squares=shared|unique, mirror-assets, svg-display-p3,
+                        bake-effects
                 group   name, opacity, blend-mode, lighting=individual|combined, specular=on|off|inside|outside,
                         blur-material, translucency, refractivity=STRENGTH[,DEPTH], shadow=neutral|chromatic[:OPACITY],
-                        hidden, position, scale
-                layer   name, opacity, blend-mode, fill, glass, hidden, position, scale
+                        hidden, position, scale, dispersion, translucency-fade, crossings=off|merge|overlap
+                layer   name, opacity, blend-mode, fill, glass, hidden, position, scale, follows=off
               Amounts are 0…1 or 50%; blur-material, translucency, refractivity and shadow also take off, switches on or
               off. position is X,Y in points from the center of the 1024 pt canvas, y down.
               fill is automatic, none, system-light, system-dark, a color (#RRGGBB, #RRGGBBAA, display-p3:r,g,b,a),
               linear:TOP,BOTTOM (a ; between colors with commas; on a layer, @X0,Y0,X1,Y1 for its direction) or
               automatic-gradient:COLOR.
+              Vitro's own, the same in every appearance: dispersion is 0…1 and needs refractivity; translucency-fade is
+              top-to-bottom, bottom-to-top, outside-in, inside-out, uniform or follow-light, then :START,END and :CURVE
+              if wanted (outside-in:0.2,0.8:ease-out; a curve is linear, ease-in, ease-out, ease-in-out or X1,Y1,X2,Y2);
+              crossings is how overlapping layers meet. Icon Composer draws these once baked in (vitro bake, or
+              bake-effects=on for every save). follows=off frees an edge highlight or intersection, as it is now.
+              A layer's fill can also be a gradient of more colors, "linear:#F00,#0F0 40%,#00F", image:FILE (a picture
+              across the canvas) or layer:Group/Layer (that layer's artwork, where it lies): saved as a picture.
               Without --appearance the value for every appearance changes; appearances with their own keep it (noted).
               --appearance dark or mono (Clear and Tinted) gives that appearance its own value, --platform watchos the
               watch; --unset drops it. All values are checked before anything is written. --dry-run only prints the changes.
@@ -1373,6 +1385,21 @@ enum Help {
               as one piece; a group always as one piece. --to sets the angle instead of adding to it (0: upright).
               Icon Composer can't rotate a layer, so the turned artwork is written into the icon; Vitro keeps the
               original beside it. Default output: “X Edited.icon”.
+            """
+        case "highlight": return """
+            vitro highlight X.icon [--layer L… | --group G…] [--each] [--only-edge] [--name NAME]
+                            [-o out.icon | --in-place] [--force] [--dry-run]
+              Adds a group on top, “Edge Highlight” (or --name), of invisible glass that draws only its edge over the
+              layers named (default: all that are shown), and follows them when they move or change. One outline around
+              all of them, or with --each one per layer. --only-edge turns off the specular highlight of the layers' own
+              groups, so that the edge is drawn once. vitro set … follows=off frees it. Default output: “X Edited.icon”.
+            """
+        case "intersect": return """
+            vitro intersect X.icon --layer A --layer B [--name NAME] [-o out.icon | --in-place] [--force] [--dry-run]
+              Adds a layer where the two overlap, just above the lower one in its group: white, without glass, and
+              following both. Give it a fill, opacity or blend mode with vitro set; follows=off frees it. Layers are
+              named as in vitro set (--group G where both are in one group).
+              Default output: “X Edited.icon”.
             """
         case "render": return """
             vitro render X.icon [-o out.png | -o folder] [options]

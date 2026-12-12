@@ -125,10 +125,14 @@ final class TransmissionTable {
 
     private init(rows: [[Float]]) { self.rows = rows }
 
-    private static var tables: [String: TransmissionTable] = [:]   // render queue only
+    // Dispersion draws its three colours at once (RenderEngine.renderDispersed), and several renders can run side by side:
+    // unlocked, they wrote here together and crashed. Held while measuring, so that it is measured once.
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var tables: [String: TransmissionTable] = [:]
 
     static func shared(generation: Int, mode: GRMode, dark: Bool) -> TransmissionTable? {
         let key = "\(generation)-\(mode.rawValue)-\(dark)"
+        lock.lock(); defer { lock.unlock() }
         if let t = tables[key] { return t }
         guard let t = measure(generation: generation, mode: mode, dark: dark) else { return nil }
         tables[key] = t

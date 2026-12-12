@@ -8,9 +8,9 @@ extension CLI {
 
         var keys: [String] {
             switch self {
-            case .icon: ["fill", "platforms", "squares", "mirror-assets", "svg-display-p3"]
-            case .group: ["name", "opacity", "blend-mode", "lighting", "specular", "blur-material", "refractivity", "translucency", "shadow", "hidden", "position", "scale"]
-            case .layer: ["name", "opacity", "blend-mode", "fill", "glass", "hidden", "position", "scale"]
+            case .icon: ["fill", "platforms", "squares", "mirror-assets", "svg-display-p3", "bake-effects"]
+            case .group: ["name", "opacity", "blend-mode", "lighting", "specular", "blur-material", "refractivity", "translucency", "shadow", "hidden", "position", "scale", "dispersion", "translucency-fade", "crossings"]
+            case .layer: ["name", "opacity", "blend-mode", "fill", "glass", "hidden", "position", "scale", "follows"]
             }
         }
 
@@ -24,7 +24,10 @@ extension CLI {
     }
 
     /// Values that are not per appearance.
-    private static let plainKeys: Set<String> = ["name", "platforms", "squares", "mirror-assets", "svg-display-p3"]
+    private static let plainKeys: Set<String> = ["name", "platforms", "squares", "mirror-assets", "svg-display-p3", "bake-effects",
+                                                  "dispersion", "translucency-fade", "crossings", "follows"]
+    /// A group's effects only Vitro draws.
+    private static let effectKeys: Set<String> = ["dispersion", "translucency-fade", "crossings"]
     /// The model's key for one of `Target.keys`: Layout holds position and scale together.
     private static func styleKey(_ key: String) -> String { key == "scale" ? "position" : key }
 
@@ -61,18 +64,25 @@ extension CLI {
         // Everything is applied to the model first; a wrong value ends here, before any file is touched.
         let title = target.title(doc)
         var changes: [Change] = [], notes: [String] = []
+        if case .layer(let g, let l) = target, doc.groups[g].layers[l].followsOthers, !edits.contains(where: { $0.key == "follows" }),
+           (edits.map(\.key) + unset).contains(where: { styleKey($0) == "position" }) {
+            let m = doc.groups[g].layers[l]
+            throw Failure(message: "“\(m.name)” follows the icon's edge or other layers: it can't be placed by hand" + (m.kind == .vector ? " (follows=off first)" : ""))
+        }
         for (key, value) in edits where plainKeys.contains(key) {
             if let c = try setPlain(key, value, &doc, target) { changes.append(c) }
         }
         let styled = edits.filter { !plainKeys.contains($0.key) }
+        let whole = doc   // (image fills name other layers)
         switch target {
-        case .icon: try apply(styled, unset: unset, variant, to: &doc, root: doc.icon, target, &changes, &notes)
-        case .group(let g): try apply(styled, unset: unset, variant, to: &doc.groups[g], root: doc.groups[g].icon, target, &changes, &notes)
-        case .layer(let g, let l): try apply(styled, unset: unset, variant, to: &doc.groups[g].layers[l], root: doc.groups[g].layers[l].icon, target, &changes, &notes)
+        case .icon: try apply(styled, unset: unset, variant, to: &doc, root: doc.icon, target, whole, &changes, &notes)
+        case .group(let g): try apply(styled, unset: unset, variant, to: &doc.groups[g], root: doc.groups[g].icon, target, whole, &changes, &notes)
+        case .layer(let g, let l): try apply(styled, unset: unset, variant, to: &doc.groups[g].layers[l], root: doc.groups[g].layers[l].icon, target, whole, &changes, &notes)
         }
         doc.showCurrent()
         // Rings, edge highlights and intersections follow what they lie on, as after an edit in Vitro.
         if changes.contains(where: { styleKey($0.key) == "position" }) { doc.settleFollowers() }
+        notes += vitroNotes(Set(changes.map(\.key)), doc, target, variant)
 
         let place = variant.isEmpty ? "" : " (\(StyleVariants.title(variant)))"
         for c in changes { r.say("\(title) \(c.key)\(place): \(c.before) → \(c.after)") }
@@ -172,7 +182,7 @@ extension CLI {
     // MARK: Editing
 
     private static func apply<M: Styled>(_ edits: [(key: String, value: String)], unset: [String], _ variant: String, to m: inout M, root: IconJSON?,
-                                         _ target: Target, _ changes: inout [Change], _ notes: inout [String]) throws {
+                                         _ target: Target, _ doc: SceneDocument, _ changes: inout [Change], _ notes: inout [String]) throws {
         /// What the variant shows: its own value, else the watch's, the appearance's, the base.
         func current(_ key: String) -> StyleValue? {
             let chain = [variant] + (variant.contains("/") ? variant.split(separator: "/").map(String.init) : [])
@@ -182,10 +192,11 @@ extension CLI {
         for (key, raw) in edits {
             let k = styleKey(key)
             guard let before = current(k) else { continue }
-            let after = try parse(key, raw, before, target)
+            let after = try parse(key, raw, before, target, doc)
             let own = variant.isEmpty || m.variants?.specialized[variant]?[k] != nil
-            guard after != before || !own else { continue }
-            changes.append(Change(key: key, before: text(key, before, target), after: text(key, after, target)))
+            let was = text(key, before, target, doc), now = text(key, after, target, doc)
+            guard (after != before && now != was) || !own else { continue }   // (a listed value is rounded)
+            changes.append(Change(key: key, before: was, after: now))
             if variant.isEmpty {
                 if m.variants != nil { m.variants!.base[k] = after } else { M.styleKey(k)!.set(&m, after) }
             } else {
@@ -207,7 +218,7 @@ extension CLI {
             m.variants!.specialized[variant]![key] = nil
             if m.variants!.specialized[variant]!.isEmpty { m.variants!.specialized[variant] = nil }
             let after = current(key)!
-            changes.append(Change(key: key, before: text(key, before, target), after: text(key, after, target) + " (not its own)"))
+            changes.append(Change(key: key, before: text(key, before, target, doc), after: text(key, after, target, doc) + " (not its own)"))
         }
         // No own values left: the fields are the base again.
         if let v = m.variants, v.specialized.isEmpty {
@@ -219,6 +230,7 @@ extension CLI {
     /// Returns nil when the value is already set.
     private static func setPlain(_ key: String, _ value: String, _ doc: inout SceneDocument, _ target: Target) throws -> Change? {
         let before = plainText(key, doc, target)
+        guard value != before else { return nil }
         switch key {
         case "name":
             guard !value.trimmingCharacters(in: .whitespaces).isEmpty else { throw Failure.usage("name= needs a name") }
@@ -236,6 +248,28 @@ extension CLI {
             let p = try platforms(plainText("platforms", doc, target), squares: value, was: nil)
             if p.squares != IconFile.squares(of: doc) { IconFile.setPlatforms(&doc, squares: p.squares, watch: p.watch) }
         case "mirror-assets": doc.mirrorAssets = try onOff(key, value) ? true : nil
+        case "bake-effects": doc.bakeEffects = try onOff(key, value) ? true : nil
+        case "dispersion", "translucency-fade", "crossings":
+            guard case .group(let g) = target else { break }
+            let s = value.lowercased()
+            if key == "dispersion" {
+                doc.groups[g].dispersion = s == "off" ? 0 : try number(key, s, 0...1)
+            } else if key == "translucency-fade" {
+                doc.groups[g].fade = try fade(s)
+            } else {
+                switch s {
+                case "off": doc.groups[g].crossings = .off
+                case "merge": doc.groups[g].crossings = .merge
+                case "overlap": doc.groups[g].crossings = .overlap
+                default: throw Failure.usage("crossings is off, merge or overlap, not “\(value)”")
+                }
+            }
+        case "follows":
+            guard case .layer(let g, let l) = target else { break }
+            guard value.lowercased() == "off" else { throw Failure.usage("follows only takes off: vitro highlight and vitro intersect make layers that follow others") }
+            guard ![.ring, .grid].contains(doc.groups[g].layers[l].kind) else { throw Failure(message: "a \(doc.groups[g].layers[l].kind.rawValue) layer always follows the icon's edge") }
+            doc.groups[g].layers[l].highlight = nil
+            doc.groups[g].layers[l].intersection = nil
         default: doc.svgDisplayP3 = try onOff(key, value) ? true : nil
         }
         let after = plainText(key, doc, target)
@@ -256,6 +290,19 @@ extension CLI {
             return (s + (IconFile.platforms(of: doc).contains(.watch) ? ["watchos"] : [])).joined(separator: ",")
         case "squares": return squares == .unique ? "unique" : squares == .shared ? "shared" : "-"
         case "mirror-assets": return doc.mirrorAssets == true ? "on" : "off"
+        case "bake-effects": return doc.bakeEffects == true ? "on" : "off"
+        case "dispersion", "translucency-fade", "crossings":
+            guard case .group(let g) = target else { return "" }
+            let m = doc.groups[g]
+            if key == "dispersion" { return num(m.dispersion) }
+            if key == "translucency-fade" { return fadeText(m.fade) }
+            return m.crossings == .overlapEdge ? "overlap:\(num(m.gap))" : m.crossings.title.lowercased()
+        case "follows":
+            guard case .layer(let g, let l) = target else { return "" }
+            let m = doc.groups[g].layers[l]
+            if m.kind == .ring || m.kind == .grid { return "the icon's edge" }
+            let sources = m.intersection?.sources ?? m.highlight?.sources ?? []
+            return sources.isEmpty ? "off" : sources.map { address($0, doc) }.joined(separator: m.intersection != nil ? " ∩ " : " + ")
         default: return doc.svgDisplayP3 == true ? "on" : "off"
         }
     }
@@ -285,14 +332,14 @@ extension CLI {
     }
 
     /// `raw` as a value of `key`; what it leaves out (a shadow's opacity…) stays as in `now`.
-    private static func parse(_ key: String, _ raw: String, _ now: StyleValue, _ target: Target) throws -> StyleValue {
+    private static func parse(_ key: String, _ raw: String, _ now: StyleValue, _ target: Target, _ doc: SceneDocument) throws -> StyleValue {
         let s = raw.lowercased(), unit = 0.0...1.0
         switch (key, now) {
         case ("opacity", _): return .number(try number(key, s, unit))
         case ("blend-mode", _):
             guard let b = IconFile.blend(s) else { throw Failure.usage("blend-mode is \(BlendMode.menuOrder.map(IconFile.blendName).joined(separator: ", ")), not “\(raw)”") }
             return .blend(b)
-        case ("fill", _): return .fill(try fill(raw, root: target == .icon))
+        case ("fill", _): return .fill(try fill(raw, root: target == .icon, in: doc, of: target))
         case ("hidden", _): return .bool(!(try onOff(key, s)))   // (the model keeps "visible")
         case ("glass", _): return .bool(try onOff(key, s))
         case ("lighting", _):
@@ -334,11 +381,11 @@ extension CLI {
     }
 
     /// A value as `parse` reads it.
-    private static func text(_ key: String, _ v: StyleValue, _ target: Target) -> String {
+    private static func text(_ key: String, _ v: StyleValue, _ target: Target, _ doc: SceneDocument) -> String {
         switch v {
         case .bool(let b): return key == "lighting" ? (b ? "individual" : "combined") : (key == "hidden" ? !b : b) ? "on" : "off"
         case .number(let n): return num(n)
-        case .fill(let f): return fillText(f, root: target == .icon)
+        case .fill(let f): return fillText(f, root: target == .icon, doc)
         case .blend(let b): return IconFile.blendName(b)
         case .specular(let k): return k == .automatic ? "on" : k.title.lowercased()
         case .toggle(let on, let n): return on ? num(n) : "off"
@@ -353,9 +400,28 @@ extension CLI {
 
     /// A fill: automatic, none, system-light, system-dark, a color, linear:TOP,BOTTOM or automatic-gradient:COLOR.
     /// Read through icon.json's own form, so it is exactly what a file with it would give.
-    static func fill(_ raw: String, root: Bool) throws -> Fill {
+    /// A layer's can also hold what only Vitro draws: more colors with positions, image:FILE and layer:GROUP/LAYER.
+    static func fill(_ raw: String, root: Bool, in doc: SceneDocument? = nil, of target: Target? = nil) throws -> Fill {
         let s = raw.trimmingCharacters(in: .whitespaces), lower = s.lowercased()
+        if lower.hasPrefix("image:") || lower.hasPrefix("layer:") {
+            guard !root, let doc else { throw Failure.usage("an icon's background is a color or a gradient; for a picture behind the artwork, add it as a layer (vitro add)") }
+            let name = String(s.dropFirst("image:".count))
+            var f = Fill(kind: .image)
+            if lower.hasPrefix("image:") {
+                let file = file(name)
+                guard isFile(name) else { throw Failure(message: "\(name): no such file") }
+                guard let size = Rasterizer.naturalSize(path: file.path), size.width > 0, size.height > 0 else { throw Failure(message: "\(file.lastPathComponent): not a picture Vitro can read") }
+                f.imagePath = file.path
+            } else {
+                guard case .layer(let g, let l) = try locate(group: nil, layer: name, in: doc) else { throw Failure.usage("fill=layer:GROUP/LAYER") }
+                guard .layer(g, l) != target else { throw Failure.usage("a layer can't be filled with itself") }
+                guard doc.groups[g].layers[l].highlight == nil else { throw Failure(message: "“\(doc.groups[g].layers[l].name)” is an edge highlight: it has no artwork to show") }
+                f.imageLayer = doc.groups[g].layers[l].id
+            }
+            return f
+        }
         let json: Any
+        var more: [GradientStop]?
         if ["automatic", "none", "system-light", "system-dark"].contains(lower) {
             guard !(root && lower == "none") else { throw Failure.usage("an icon always has a background: automatic, system-light, system-dark, a color or a gradient") }
             json = lower
@@ -364,8 +430,12 @@ extension CLI {
         } else if lower.hasPrefix("linear:") {
             let body = s.dropFirst("linear:".count).split(separator: "@", omittingEmptySubsequences: false)
             // Colors written with commas of their own (display-p3:1,0,0,1) are separated by a semicolon.
-            let colors = try body[0].split(separator: body[0].contains(";") ? ";" : ",").map { try color(String($0)) }
-            guard colors.count == 2, body.count <= 2 else { throw Failure.usage("a gradient is linear:COLOR,COLOR (top, bottom), not “\(raw)”") }
+            let stops = try stops(body[0].split(separator: body[0].contains(";") ? ";" : ",").map(String.init), raw)
+            guard body.count <= 2 else { throw Failure.usage("a gradient is linear:COLOR,COLOR (top, bottom), not “\(raw)”") }
+            let several = stops.count > 2 || stops[0].location != 0 || stops[1].location != 1
+            guard !(root && several) else { throw Failure.usage("a background's gradient has two colors, top and bottom") }
+            if several { more = stops }
+            let colors = [stops[0].color, stops[stops.count - 1].color]
             var o: [String: Any] = ["linear-gradient": colors.map(IconFile.colorString)]
             if body.count == 2 {
                 guard !root else { throw Failure.usage("a background's gradient always runs top to bottom (leave out @…)") }
@@ -377,7 +447,104 @@ extension CLI {
         } else {
             json = ["solid": IconFile.colorString(try color(s))]
         }
-        return root ? IconFile.background(["fill": json]) : IconFile.fill(json)
+        var f = root ? IconFile.background(["fill": json]) : IconFile.fill(json)
+        if let more { f.setStops(more) }
+        return f
+    }
+
+    /// `COLOR [POSITION]` each: a position is 0…1 or 40%, rising; colors without one lie evenly between their neighbors.
+    private static func stops(_ parts: [String], _ raw: String) throws -> [GradientStop] {
+        guard parts.count >= 2 else { throw Failure.usage("a gradient is linear:COLOR,COLOR (top, bottom), not “\(raw)”") }
+        var colors: [RGBA] = [], at: [Double?] = []
+        for p in parts {
+            let words = p.split(separator: " ").map(String.init)
+            guard (1...2).contains(words.count) else { throw Failure.usage("“\(p)”: a gradient's color is COLOR or COLOR POSITION, such as #FF0000 40%") }
+            colors.append(try color(words[0]))
+            at.append(words.count == 2 ? try number("a gradient color's position", words[1], 0...1) : nil)
+        }
+        if at[0] == nil { at[0] = 0 }
+        if at[at.count - 1] == nil { at[at.count - 1] = 1 }
+        var i = 0
+        while i < at.count - 1 {
+            var j = i + 1
+            while at[j] == nil { j += 1 }
+            for k in (i + 1)..<max(j, i + 1) { at[k] = at[i]! + (at[j]! - at[i]!) * Double(k - i) / Double(j - i) }
+            guard at[j]! > at[i]! else { throw Failure.usage("a gradient's positions rise from the first color to the last, not “\(raw)”") }
+            i = j
+        }
+        return zip(colors, at).map { GradientStop(color: $0, location: $1!) }
+    }
+
+    // MARK: What only Vitro draws
+
+    private static let directions: [(String, TranslucencyDirection)] = [("top-to-bottom", .topToBottom), ("bottom-to-top", .bottomToTop), ("outside-in", .outsideIn),
+                                                                        ("inside-out", .insideOut), ("uniform", .uniform), ("follow-light", .followLight)]
+    private static let curves: [(String, FadeCurve.Preset)] = [("default", .default), ("linear", .linear), ("ease-in", .easeIn), ("ease-out", .easeOut), ("ease-in-out", .easeInOut)]
+
+    /// `DIRECTION[:START,END[:CURVE]]`; what is left out is the default (0,1 and Icon Composer's own curve).
+    private static func fade(_ s: String) throws -> TranslucencyFade {
+        let p = s.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard p.count <= 3, let d = directions.first(where: { $0.0 == p[0] })?.1 else {
+            throw Failure.usage("translucency-fade is \(directions.map(\.0).joined(separator: ", ")), then :START,END and :CURVE if wanted, not “\(s)”")
+        }
+        var f = TranslucencyFade()
+        f.direction = d
+        guard d.usesRange || p.count == 1 else { throw Failure.usage("a uniform translucency has no range or curve") }
+        if p.count > 1 {
+            let r = try p[1].split(separator: ",", omittingEmptySubsequences: false).map { try number("translucency-fade's range", String($0), 0...1) }
+            guard r.count == 2, r[1] - r[0] >= TranslucencyFade.minimumSpan - 1e-9 else { throw Failure.usage("translucency-fade's range is START,END, at least \(num(TranslucencyFade.minimumSpan)) apart, not “\(p[1])”") }
+            f.start = r[0]
+            f.end = r[1]
+        }
+        if p.count > 2 {
+            if let c = curves.first(where: { $0.0 == p[2] })?.1 {
+                f.curve = c.curve
+            } else {
+                let c = p[2].split(separator: ",", omittingEmptySubsequences: false).compactMap { Double($0) }
+                guard c.count == 4, c.allSatisfy((0...1).contains) else { throw Failure.usage("translucency-fade's curve is \(curves.map(\.0).joined(separator: ", ")) or X1,Y1,X2,Y2, each 0…1, not “\(p[2])”") }
+                f.curve = FadeCurve(x1: c[0], y1: c[1], x2: c[2], y2: c[3])
+            }
+        }
+        return f
+    }
+
+    private static func fadeText(_ f: TranslucencyFade) -> String {
+        let d = directions.first { $0.1 == f.direction }!.0
+        guard f.direction.usesRange, f.start != 0 || f.end != 1 || f.curve != nil else { return d }
+        let curve = f.curve.map { c in curves.first { $0.1 == FadeCurve.preset(of: c) }?.0 ?? [c.x1, c.y1, c.x2, c.y2].map(num).joined(separator: ",") }
+        return "\(d):\(num(f.start)),\(num(f.end))" + (curve.map { ":" + $0 } ?? "")
+    }
+
+    /// A layer as --layer takes it: Group/Layer, with numbers from the top where names repeat.
+    static func address(_ id: UUID, _ doc: SceneDocument) -> String {
+        guard let (g, l) = doc.indices(ofLayer: id) else { return "a removed layer" }
+        func part(_ names: [String], _ i: Int) -> String { names.filter { $0 == names[i] }.count == 1 ? names[i] : String(names.count - 1 - i) }
+        return part(doc.groups.map(\.name), g) + "/" + part(doc.groups[g].layers.map(\.name), l)
+    }
+
+    /// Why a change may not show, and where Icon Composer won't show it.
+    private static func vitroNotes(_ changed: Set<String>, _ doc: SceneDocument, _ target: Target, _ variant: String) -> [String] {
+        var out: [String] = []
+        switch target {
+        case .icon: break
+        case .group(let gi):
+            let g = doc.groups[gi], keys = changed.intersection(effectKeys)
+            func on(_ key: String, _ test: (StyleValue) -> Bool) -> Bool { ([g.baseValue(key)] + (g.variants?.overrides(key).map { Optional($0.value) } ?? [])).contains { $0.map(test) ?? false } }
+            if keys.contains("dispersion"), g.dispersion > 0 {
+                if !on("refractivity", { if case .refraction(true, _, _) = $0 { true } else { false } }) { out.append("dispersion shows only with refraction (refractivity=0.5,0.5)") }
+                else { out.append("dispersion isn't shown in Clear and Tinted, or in Design Generation 26") }
+            }
+            if keys.contains("translucency-fade"), g.fade != TranslucencyFade(), !on("translucency", { if case .toggle(true, _) = $0 { true } else { false } }) {
+                out.append("the fade shows only with translucency on (translucency=0.5)")
+            }
+            let used = (keys.contains("dispersion") && g.dispersion > 0) || (keys.contains("translucency-fade") && g.fade != TranslucencyFade()) || (keys.contains("crossings") && g.crossings != .off)
+            if used, doc.bakeEffects != true { out.append("Icon Composer and the system leave this out unless it is baked in (vitro bake, or vitro set … bake-effects=on)") }
+        case .layer(let g, let l):
+            let m = doc.groups[g].layers[l]
+            let v = variant.isEmpty ? m.baseValue("fill") : m.variants?.specialized[variant]?["fill"]
+            if changed.contains("fill"), case .fill(let f)? = v, f.needsArtwork { out.append("icon.json has no such fill: the layer is saved as a picture of it, and Vitro keeps the original to edit") }
+        }
+        return out
     }
 
     /// #RGB, #RRGGBB, #RRGGBBAA (sRGB), or icon.json's own form (display-p3:r,g,b,a…).
@@ -393,7 +560,7 @@ extension CLI {
         return RGBA(r: Double(n >> 24) / 255, g: Double(n >> 16 & 255) / 255, b: Double(n >> 8 & 255) / 255, a: Double(n & 255) / 255)
     }
 
-    private static func fillText(_ f: Fill, root: Bool) -> String {
+    private static func fillText(_ f: Fill, root: Bool, _ doc: SceneDocument) -> String {
         func color(_ c: RGBA) -> String {
             let v = [c.r, c.g, c.b, c.a].map { $0 * 255 }
             guard v.allSatisfy({ $0 > -0.01 && $0 < 255.01 && abs($0 - $0.rounded()) < 0.01 }) else { return IconFile.colorString(c) }
@@ -406,13 +573,17 @@ extension CLI {
         case .systemLight: return root && f.isRootAutomatic ? "automatic" : "system-light"
         case .systemDark: return "system-dark"
         case .solid: return color(f.color)
-        case .gradient where f.isMultiStop: return "a gradient of several colors (Vitro only)"
+        case .gradient where f.isMultiStop:
+            let stops = f.allStops.map { "\(color($0.color)) \(num($0.location * 100))%" }
+            return "linear:" + stops.joined(separator: stops.contains { $0.contains(",") } ? ";" : ",")
+                + (f.axis.map { "@" + [$0.x0, $0.y0, $0.x1, $0.y1].map(num).joined(separator: ",") } ?? "")
         case .gradient where f.isAutomaticGradient: return "automatic-gradient:" + color(f.color2)
         case .gradient:
             let c = [color(f.color), color(f.color2)]
             return "linear:" + c.joined(separator: c.contains { $0.contains(",") } ? ";" : ",")
                 + (f.axis.map { "@" + [$0.x0, $0.y0, $0.x1, $0.y1].map(num).joined(separator: ",") } ?? "")
-        case .image, .video: return "a picture (Vitro only)"
+        case .image: return f.imageLayer.map { "layer:" + address($0, doc) } ?? "image:" + f.imagePath
+        case .video: return "a movie"
         }
     }
 
@@ -422,12 +593,12 @@ extension CLI {
         var all: [[String: Any]] = []
         func styled<M: Styled>(_ m: M, _ t: Target, _ key: String) -> (String, [(String, String)]) {
             let k = styleKey(key)
-            return (m.baseValue(k).map { text(key, $0, t) } ?? "", (m.variants?.overrides(k) ?? []).map { ($0.variant, text(key, $0.value, t)) })
+            return (m.baseValue(k).map { text(key, $0, t, doc) } ?? "", (m.variants?.overrides(k) ?? []).map { ($0.variant, text(key, $0.value, t, doc)) })
         }
         func show(_ t: Target, _ heading: String) {
             r.say(heading)
             var values: [String: Any] = [:]
-            for key in t.keys where key != "name" {
+            for key in t.keys where key != "name" && !(key == "follows" && plainText(key, doc, t) == "off") {
                 let v: (String, [(String, String)])
                 if plainKeys.contains(key) {
                     v = (plainText(key, doc, t), [])

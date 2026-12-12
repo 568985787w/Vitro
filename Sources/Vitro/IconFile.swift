@@ -497,7 +497,9 @@ enum IconFile {
         // Layers other layers point at keep their ids: those image fills show, and the sources edge highlights and
         // intersection layers follow (a plain image layer has none otherwise, and a new one each time it is opened: an
         // intersection of two such layers lost its link at the first edit after reopening).
-        let linked = doc.imageFillLayerIDs.union(doc.groups.flatMap { $0.layers.flatMap { ($0.highlight?.sources ?? []) + ($0.intersection?.sources ?? []) } })
+        // (The fills as they were before `WrittenFills` put them into the artwork: the layer kept beside it names its
+        // source too, and lost it when every appearance had the fill.)
+        let linked = doc.imageFillLayerIDs.union(settled.imageFillLayerIDs).union(doc.groups.flatMap { $0.layers.flatMap { ($0.highlight?.sources ?? []) + ($0.intersection?.sources ?? []) } })
         for g in doc.groups.reversed() {
             var o = groupJSON(g, canvas: doc.canvas)
             var layers: [[String: Any]] = []

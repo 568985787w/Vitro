@@ -236,7 +236,7 @@ extension CLI {
         try place(o, doc.groups[gi].layers.reversed().map(\.id), moving: moving) { try find($0, doc.groups[gi].layers.map(\.name), "layer in “\(doc.groups[gi].name)”") }
     }
 
-    private static func checked(_ name: String, _ option: String) throws -> String {
+    static func checked(_ name: String, _ option: String) throws -> String {
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { throw Failure.usage("\(option) needs a name") }
         return name
     }
