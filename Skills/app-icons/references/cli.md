@@ -17,6 +17,8 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 
 | Command | Purpose | Common options |
 |---|---|---|
+| `new` | Creates an .icon from SVG and picture files, one `--group [NAME=]FILE[,FILE…]` per group, groups and layers top to bottom | `--background FILL`, `--platform ios,macos`, `--squares unique`, `--link` so layers follow their files, `--vector` for Vitro vector layers |
+| `set` | Changes values of the icon, a group or a layer, named as in icon.json, for every appearance or one | `--group G`, `--layer L` (a name, or a number from the top), `KEY=VALUE…`, `--appearance dark` or `mono`, `--unset KEY`, `--list`, `--dry-run`; writes `X Edited.icon` (or `-o`, `--in-place`) |
 | `render` | Draws the icon to PNG | `--appearance all --overview -o out/`, `--size 64`, `--platform watchos`, `--generation 26`, `--plain` for the system's rendering, `--rtl`, `--tint POS,STR`, `--no-shape` / `--no-rim-highlights` / `--no-rim-edges` for the frame |
 | `export iconset` | PNG files at every size, like Icon Composer's Export To ▸ Icon Set | `--sizes all --overview`, `--icns`, `--mac-shadow`, `--direction both`, the same frame options as `render` |
 | `export svg-layers` | Vitro's shape, text and vector layers as SVG files for Icon Composer | |
@@ -39,6 +41,19 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 | `skill install` | Installs this skill for an agent | `--dir PATH`; the default is `~/.claude/skills` |
 
 ## Pipelines
+
+**Build an icon from exported artwork** and set its materials and appearances:
+
+```sh
+vitro new X.icon --group Subject=subject.svg --group Backdrop=hills.svg,sky.svg --background "linear:#8EC5FF,#1E5BD8"
+vitro set X.icon --list                                                    # every value, as set takes it
+vitro set X.icon --group Subject translucency=0.4 shadow=neutral:0.6 --in-place
+vitro set X.icon --layer Backdrop/sky glass=off --in-place
+vitro set X.icon --layer Subject/subject fill=#FFFFFF --appearance mono --in-place   # Clear and Tinted
+vitro render X.icon --appearance all --overview -o renders
+```
+
+`vitro help set` lists the keys and how fills, shadows and refractivity are written. Without `--appearance` the base value changes; an appearance with its own value keeps it, and the output says so.
 
 **Inspect an icon,** your own or a reference:
 
@@ -87,6 +102,8 @@ vitro render X.icon --generation 27 --appearance all --overview -o g27
 
 ## JSON output
 
+- `new --json`: `path`, `groups` (top to bottom, each with `index`, `name` and `layers`, whose `index` and `name` are what `set` takes), `notes` and `problems` as in `check`.
+- `set --json`: `target`, `variant` (null for the base), `changes` (each with `key`, `before` and `after`), `notes`, and `path` (null when nothing was written). `set --list --json`: `objects`, each with `target`, `name`, `group`, `layer` and `values` (`value` and the `variants` that override it).
 - `check --json`: `{"ok", "errors", "warnings", "problems": [{"code", "severity", "message", "fix"}]}`. The codes are `too-many-groups`, `missing-asset`, `empty-group`, `svg-strokes`, `upscaled-image`, `vitro-effects` and `stale-bake`; `fix` names the suggested command.
 - `passes --json`: `folder`, `layers` (bottom to top, each with `file` and `blend`), `groups` and `recomposeError8bit` with the `max` and `mean` difference of the passes stacked again, and `fromFilesMax` and `fromFilesMean` for the PNG files read back and stacked.
 - `maps --json`: `folder`, `canvas` and `groups` (bottom to top, each with `name` and `files`: `height`, `direction`, `shape` and `edgeBlur`; a group whose layers all have Liquid Glass off has none).

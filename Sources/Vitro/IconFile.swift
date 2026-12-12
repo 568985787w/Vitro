@@ -320,6 +320,14 @@ enum IconFile {
         return [i, a].compactMap { $0 }.joined(separator: "/")
     }
 
+    /// Titles of the values of `key` that Vitro keeps but does not edit (iOS's or macOS's own…).
+    static func otherVariants(_ o: [String: Any], _ key: String) -> [String] {
+        (o[key + "-specializations"] as? [[String: Any]] ?? []).filter { variantKey($0) == nil }.map { e in
+            let parts = [e["idiom"], e["appearance"]].compactMap { $0 as? String }
+            return parts.isEmpty ? "another variant" : parts.joined(separator: " ")
+        }
+    }
+
     private static func entry(_ variant: String, _ value: Any) -> [String: Any] {
         var e: [String: Any] = ["value": value]
         for part in variant.split(separator: "/").map(String.init) {

@@ -20,6 +20,8 @@ extension CLI {
 
     /// Keyed by the command, or “command subcommand”.
     nonisolated static let accepted: [String: Accepted] = [
+        "new": Accepted("output group background platform squares vector link force"),
+        "set": Accepted("group layer unset list appearance platform dry-run " + written, arguments: nil),
         "render": Accepted("output appearance size platform generation plain rtl tint overview " + frameOptions),
         "export iconset": Accepted("output appearance sizes icns overview plain direction subfolders mac-shadow tint " + frameOptions, arguments: 2),
         "export svg-layers": Accepted("output", arguments: 2),

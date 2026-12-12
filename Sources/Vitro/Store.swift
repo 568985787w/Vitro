@@ -1082,25 +1082,14 @@ final class Store: ObservableObject {
 
     func addImage(_ url: URL) {
         if url.pathExtension.lowercased() == "svg" { importSVG(url); return }
-        var layer = LayerModel(name: url.deletingPathExtension().lastPathComponent, kind: .image, x: center.x, y: center.y)
-        layer.path = url.path
-        if let image = Rasterizer.load(path: url.path) {
-            // An icon places it as Icon Composer does: its own size at scale 1 (the size a .icon's image layer reads
-            // at, `Rasterizer.naturalSize`). A scene fits it into 60% of the canvas.
-            let k = document.icon != nil ? 1
-                : min(1, min(document.canvasWidth * 0.6 / Double(image.width), document.canvasHeight * 0.6 / Double(image.height)))
-            layer.width = Double(image.width) * k
-            layer.height = Double(image.height) * k
-        }
-        insert(layer, groupName: url.deletingPathExtension().lastPathComponent)
+        let name = url.deletingPathExtension().lastPathComponent
+        insert(document.imageLayer(url.path, name: name, icon: document.icon != nil), groupName: name)
     }
 
     /// One vector layer per SVG element, into the selected group or a new one named after the file.
     func importSVG(_ url: URL) {
         do {
-            let svg = try SVGDocument.load(url)
-            let natural = document.icon != nil ? Rasterizer.naturalSize(path: url.path) : nil   // as Icon Composer: own size
-            let (layers, style) = SVGLayers.make(svg, canvas: document.canvas, natural: natural)
+            let (layers, style) = try document.vectorLayers(url, icon: document.icon != nil)   // in an icon, its own size
             guard !layers.isEmpty else { return }
             let name = url.deletingPathExtension().lastPathComponent
             if let gi = selectedGroupIndex {

@@ -36,6 +36,8 @@ extension SelfTest {
 
         // Command lines that would write if they ran.
         let lines: [String: [String]] = [
+            "new": ["new", "out.icon"],
+            "set": ["set", "In.icon", "fill=#FF0000", "--in-place"],
             "render": ["render", "In.icon", "--size", "64", "-o", "out.png"],
             "export iconset": ["export", "iconset", "In.icon", "--sizes", "64", "-o", "out"],
             "export svg-layers": ["export", "svg-layers", "In.icon", "-o", "out"],

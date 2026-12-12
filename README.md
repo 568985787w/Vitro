@@ -39,7 +39,7 @@ iOS 27 and macOS 27 on one canvas, then the Refraction view. -->
 - **Edit in Pixelmator Pro.** Split an appearance into blended layers, edit
   them in Pixelmator Pro and bring the changes back.
 - **Work from the command line or with an agent.** The `vitro` command
-  renders, checks, fixes and exports icons; the included app-icons skill
+  creates, edits, renders, checks and exports icons; the included app-icons skill
   guides an agent such as Claude Code from design to delivery.
 
 ## Requirements
@@ -87,7 +87,16 @@ sudo ln -s "$PWD/.build/Vitro.app/Contents/Resources/vitro" /usr/local/bin/vitro
 ```
 
 Run `vitro help` to see the commands, and `vitro help` followed by a command
-name for its options.
+name for its options. For example, to create an icon from two SVG files and
+give it a dark background of its own:
+
+```bash
+vitro new Sun.icon --group Sun=sun.svg --group Hills=hills.svg --background "#FFD27A"
+```
+
+```bash
+vitro set Sun.icon fill=system-dark --appearance dark --in-place
+```
 
 ### Install the agent skill
 

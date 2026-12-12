@@ -9,7 +9,7 @@ import GlassRenderer
 // reads unless told to (--in-place), nor over an existing output (--force moves the old one to the Trash).
 
 @MainActor enum CLI {
-    static let commands = ["render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
+    static let commands = ["new", "set", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
 
     /// Runs the command named on the command line and exits; returns at once when there is none (the app starts).
     static func runIfRequested() {
@@ -69,6 +69,8 @@ import GlassRenderer
             try checkArguments(command, options)   // before the command runs: it may write files
             switch command {
             case "version": version(report)
+            case "new": try new(&options, report)
+            case "set": try set(&options, report)
             case "render": try render(&options, report)
             case "export": try export(&options, report)
             case "passes": try passes(&options, report)
@@ -120,7 +122,7 @@ import GlassRenderer
     struct Options {
         static let flags: Set<String> = ["json", "plain", "rtl", "overview", "icns", "force", "list", "subfolders", "mac-shadow",
                                          "month", "black", "red", "second-hand", "in-place", "help", "strict", "keep", "dry-run", "pixelmator", "maps", "raw", "keep-reference", "bake", "unlink",
-                                         "no-shape", "no-rim-highlights", "no-rim-edges"]
+                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link"]
         var positional: [String] = []
         private var values: [String: String] = [:]
         private var repeated: [String: [String]] = [:]   // every value of an option given more than once (--spot)
@@ -781,6 +783,35 @@ import GlassRenderer
         let url = try iconURL(o.positional.first)
         let doc = try readIcon(url)
         let strict = o.flag("strict")
+        var problems = structureProblems(doc, url: url)
+        // Vitro's own effects: what Icon Composer and the system would not draw (measured, small).
+        let effects = try effectsDifference(doc)
+        let baked = !Residual.assets(in: url).isEmpty
+        if effects.max >= 3 {
+            let note = baked ? ", so they are baked into the file (the “\(Residual.groupName)” group; vitro verify compares it with Icon Composer)"
+                : doc.bakeEffects == true ? "; Vitro bakes them in when it saves the icon" : ""
+            problems.append(Problem(severity: baked ? .info : .warning, code: "vitro-effects",
+                                    message: String(format: "Vitro's own effects change %.1f%% of the icon (up to %d levels); Icon Composer and the system do not draw them",
+                                                    effects.share * 100, effects.max) + note,
+                                    fix: baked ? nil : "vitro bake (adds them to the icon as a group of pictures)"))
+        } else if baked {
+            problems.append(Problem(severity: .info, code: "stale-bake",
+                                    message: "the file has a “\(Residual.groupName)” group, but Vitro's own effects no longer change the icon",
+                                    fix: "vitro bake again, or remove the group"))
+        }
+        let errors = problems.filter { $0.severity == .error }.count
+        let warnings = problems.filter { $0.severity == .warning }.count
+        r.json["path"] = url.path
+        r.json["problems"] = problems.map(\.json)
+        r.json["errors"] = errors
+        r.json["warnings"] = warnings
+        if problems.isEmpty { r.say("\(url.lastPathComponent): no problems") }
+        for p in problems { r.say("\(p.severity.rawValue): \(p.message)" + (p.fix.map { "  (fix: \($0))" } ?? "")) }
+        if errors > 0 || (strict && warnings > 0) { r.code = 1 }
+    }
+
+    /// What check finds without rendering: too many groups, missing or soft pictures, SVG strokes.
+    static func structureProblems(_ doc: SceneDocument, url: URL) -> [Problem] {
         var problems: [Problem] = []
         let fm = FileManager.default
 
@@ -819,30 +850,7 @@ import GlassRenderer
                 }
             }
         }
-        // Vitro's own effects: what Icon Composer and the system would not draw (measured, small).
-        let effects = try effectsDifference(doc)
-        let baked = !Residual.assets(in: url).isEmpty
-        if effects.max >= 3 {
-            let note = baked ? ", so they are baked into the file (the “\(Residual.groupName)” group; vitro verify compares it with Icon Composer)"
-                : doc.bakeEffects == true ? "; Vitro bakes them in when it saves the icon" : ""
-            problems.append(Problem(severity: baked ? .info : .warning, code: "vitro-effects",
-                                    message: String(format: "Vitro's own effects change %.1f%% of the icon (up to %d levels); Icon Composer and the system do not draw them",
-                                                    effects.share * 100, effects.max) + note,
-                                    fix: baked ? nil : "vitro bake (adds them to the icon as a group of pictures)"))
-        } else if baked {
-            problems.append(Problem(severity: .info, code: "stale-bake",
-                                    message: "the file has a “\(Residual.groupName)” group, but Vitro's own effects no longer change the icon",
-                                    fix: "vitro bake again, or remove the group"))
-        }
-        let errors = problems.filter { $0.severity == .error }.count
-        let warnings = problems.filter { $0.severity == .warning }.count
-        r.json["path"] = url.path
-        r.json["problems"] = problems.map(\.json)
-        r.json["errors"] = errors
-        r.json["warnings"] = warnings
-        if problems.isEmpty { r.say("\(url.lastPathComponent): no problems") }
-        for p in problems { r.say("\(p.severity.rawValue): \(p.message)" + (p.fix.map { "  (fix: \($0))" } ?? "")) }
-        if errors > 0 || (strict && warnings > 0) { r.code = 1 }
+        return problems
     }
 
     /// How far the icon with Vitro's effects is from the plain one, Default and Dark at 256 px: the largest difference
@@ -1210,6 +1218,8 @@ enum Help {
     vitro: Vitro's icon tools on the command line (Icon Composer .icon files).
 
     Commands:
+      new      an .icon from SVG and picture files: groups, background, platforms
+      set      change an icon's, group's or layer's values (--list shows them), for every appearance or one
       render   draw the icon in appearances, at a size, to PNG
       export   iconset (PNG sizes, .icns) · svg-layers (for Icon Composer) · car (actool's Assets.car) · grid (blueprint grid SVG)
       passes   the render split into layered PNGs for Pixelmator Pro (body, shadows, dark edges, highlights)
@@ -1237,6 +1247,40 @@ enum Help {
 
     static func text(for topic: String?) -> String {
         switch topic {
+        case "new": return """
+            vitro new X.icon [--group [NAME=]FILE[,FILE…]]… [--background FILL] [--platform ios,macos,watchos]
+                      [--squares shared|unique] [--vector | --link] [--force]
+              An icon from artwork (-o X.icon works too). Each --group is a group, top to bottom, and its files are its
+              layers, top to bottom; named after the first file unless NAME= is given. Files are copied into the icon and
+              drawn at their own size, centered, as Icon Composer adds them. Without --group: an empty icon.
+              --background  a fill as in vitro set (default automatic: System Light)
+              --platform    default all three; --squares unique lets iOS and macOS differ
+              --vector      each SVG as Vitro vector layers, one per element (Insert ▸ Image…), not one image layer
+              --link        the layers follow their files (vitro refresh)
+            Prints the groups and layers with the numbers vitro set takes, and what vitro check finds without rendering.
+            """
+        case "set": return """
+            vitro set X.icon [--group G] [--layer L] KEY=VALUE… [--appearance dark|mono] [--platform watchos]
+                      [-o out.icon | --in-place] [--force] [--dry-run]
+            vitro set X.icon [--group G] [--layer L] --unset KEY --appearance dark|mono
+            vitro set X.icon [--group G] [--layer L] --list
+              Changes the icon itself, a group (--group) or a layer (--layer). G and L are names or numbers from the top
+              (0 first); --layer "Group/Layer" names both. Keys are icon.json's:
+                icon    fill (the background), platforms=ios,macos,watchos, squares=shared|unique, mirror-assets, svg-display-p3
+                group   name, opacity, blend-mode, lighting=individual|combined, specular=on|off|inside|outside,
+                        blur-material, translucency, refractivity=STRENGTH[,DEPTH], shadow=neutral|chromatic[:OPACITY],
+                        hidden, position, scale
+                layer   name, opacity, blend-mode, fill, glass, hidden, position, scale
+              Amounts are 0…1 or 50%; blur-material, translucency, refractivity and shadow also take off, switches on or
+              off. position is X,Y in points from the center of the 1024 pt canvas, y down.
+              fill is automatic, none, system-light, system-dark, a color (#RRGGBB, #RRGGBBAA, display-p3:r,g,b,a),
+              linear:TOP,BOTTOM (a ; between colors with commas; on a layer, @X0,Y0,X1,Y1 for its direction) or
+              automatic-gradient:COLOR.
+              Without --appearance the value for every appearance changes; appearances with their own keep it (noted).
+              --appearance dark or mono (Clear and Tinted) gives that appearance its own value, --platform watchos the
+              watch; --unset drops it. All values are checked before anything is written. --dry-run only prints the changes.
+              Default output: “X Edited.icon”.
+            """
         case "render": return """
             vitro render X.icon [-o out.png | -o folder] [options]
               --appearance LIST   default (default), a list such as default,dark, or all

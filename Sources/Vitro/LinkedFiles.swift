@@ -266,16 +266,7 @@ extension Store {
     func addLinkedImage() {
         guard let url = chooseImage() else { return }
         do {
-            let snap = try LinkedFiles.snapshot(url.path)
-            var layer = LayerModel(name: url.deletingPathExtension().lastPathComponent, kind: .image, x: center.x, y: center.y)
-            layer.path = snap.path
-            if let natural = Rasterizer.naturalSize(path: snap.path), natural.width > 0, natural.height > 0 {
-                // An icon places it at its own size, as Icon Composer does; a scene fits it into 60% of the canvas.
-                let k = isIcon ? 1 : min(1, min(document.canvasWidth * 0.6 / natural.width, document.canvasHeight * 0.6 / natural.height))
-                layer.width = natural.width * k
-                layer.height = natural.height * k
-            }
-            layer.link = LayerLink(file: url.path, stamp: snap.stamp, content: LinkedFiles.stamp(ofFile: snap.path))
+            let layer = try document.linkedImageLayer(url, icon: isIcon)
             insert(layer, groupName: layer.name)
         } catch { alert("This file can’t be linked.", error) }
     }

@@ -21,7 +21,7 @@ Vitro 是一款 Mac app，用于设计 Liquid Glass app 图标，也用于研究
 - **看清图标的内部。** 把 Mac 或 iOS 模拟器中的 app 图标拆成图层打开，在 3D 中分开各层，并在画布上叠加显示玻璃的高度、方向和折射。
 - **导出图标集。** 一次导出各外观的所有尺寸，附带 .icns 文件和总览图，小尺寸可以逐像素预览。
 - **在 Pixelmator Pro 中编辑。** 把一个外观拆成带混合模式的分层图像，在 Pixelmator Pro 中修改后再带回图标。
-- **使用命令行或 agent。** `vitro` 命令可以渲染、检查、修复和导出图标；随附的 app-icons skill 能引导 Claude Code 等 agent 从设计做到交付。
+- **使用命令行或 agent。** `vitro` 命令可以新建、修改、渲染、检查和导出图标；随附的 app-icons skill 能引导 Claude Code 等 agent 从设计做到交付。
 
 ## 系统要求
 
@@ -60,7 +60,15 @@ sudo mkdir -p /usr/local/bin
 sudo ln -s "$PWD/.build/Vitro.app/Contents/Resources/vitro" /usr/local/bin/vitro
 ```
 
-运行 `vitro help` 可查看全部命令；在 `vitro help` 后面加上命令名称，可查看该命令的选项。
+运行 `vitro help` 可查看全部命令；在 `vitro help` 后面加上命令名称，可查看该命令的选项。例如，用两个 SVG 文件新建图标，再给它单独设置深色外观的背景：
+
+```bash
+vitro new Sun.icon --group Sun=sun.svg --group Hills=hills.svg --background "#FFD27A"
+```
+
+```bash
+vitro set Sun.icon fill=system-dark --appearance dark --in-place
+```
 
 ### 安装 agent skill
 
