@@ -9,7 +9,7 @@ import GlassRenderer
 // reads unless told to (--in-place), nor over an existing output (--force moves the old one to the Trash).
 
 @MainActor enum CLI {
-    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "replace", "align", "distribute", "flip", "rotate", "highlight", "intersect", "draw", "combine", "outline", "crossings", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
+    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "replace", "align", "distribute", "flip", "rotate", "fit-grid", "highlight", "intersect", "draw", "combine", "outline", "crossings", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
 
     /// Runs the command named on the command line and exits; returns at once when there is none (the app starts).
     static func runIfRequested() {
@@ -81,6 +81,7 @@ import GlassRenderer
             case "distribute": try distribute(&options, report)
             case "flip": try flip(&options, report)
             case "rotate": try rotate(&options, report)
+            case "fit-grid": try fitGrid(&options, report)
             case "highlight": try highlight(&options, report)
             case "intersect": try intersect(&options, report)
             case "draw": try draw(&options, report)
@@ -138,7 +139,7 @@ import GlassRenderer
     struct Options {
         static let flags: Set<String> = ["json", "plain", "rtl", "overview", "icns", "force", "list", "subfolders", "mac-shadow",
                                          "month", "black", "red", "second-hand", "in-place", "help", "strict", "keep", "dry-run", "pixelmator", "maps", "raw", "keep-reference", "bake", "unlink",
-                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward", "together", "each", "only-edge", "weave", "reset"]
+                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward", "together", "each", "only-edge", "weave", "reset", "keep-center", "longest-side"]
         var positional: [String] = []
         private var values: [String: String] = [:]
         private var repeated: [String: [String]] = [:]   // every value of an option given more than once (--spot)
@@ -406,18 +407,25 @@ import GlassRenderer
             let list = try appearances(o.value("appearance"), default: Appearance.allCases)
             settings.custom = ""
             let sizes = o.value("sizes") ?? "full"
-            var pick: (ExportColumn) -> Bool
-            switch sizes.lowercased() {
-            case "full": pick = { $0.full }
-            case "all": pick = { _ in true }
-            default:
-                let px = sizes.split(whereSeparator: { ",; ".contains($0) }).compactMap { Int($0) }
-                guard !px.isEmpty, px.allSatisfy({ (8...4096).contains($0) }) else { throw Failure.usage("--sizes is full, all, or pixel sizes such as 1024,512,180") }
-                settings.custom = px.map(String.init).joined(separator: ",")
-                pick = { $0.id.hasPrefix("custom-") }
+            var px: [Int] = [], picks: [(word: String, test: (ExportColumn) -> Bool)] = []
+            for word in sizes.lowercased().split(whereSeparator: { ",; ".contains($0) }).map(String.init) {
+                switch word {
+                case "full": picks.append((word, { $0.full }))
+                case "all": picks.append((word, { !$0.id.hasPrefix("custom-") }))
+                case "mac", "macos": picks.append((word, { $0.device == .mac }))
+                case "ios": picks.append((word, { $0.device == .iPhone || $0.device == .iPad }))
+                case "watchos", "watch": picks.append((word, { $0.device == .watch }))
+                default:
+                    guard let n = Int(word), (8...4096).contains(n) else { throw Failure.usage("--sizes is full, all, mac, ios, watchos or pixel sizes, such as ios,1024,300; not “\(word)”") }
+                    px.append(n)
+                }
             }
+            if !px.isEmpty { picks.append(("", { $0.id.hasPrefix("custom-") })) }
+            guard !picks.isEmpty else { throw Failure.usage("--sizes is full, all, mac, ios, watchos or pixel sizes, such as ios,1024,300") }
+            settings.custom = px.map(String.init).joined(separator: ",")
             let columns = ExportColumn.all(for: doc, custom: settings.custom)
-            settings.cells = Set(list.flatMap { a in columns.filter(pick).map { ExportSettings.key(a, $0) } })
+            if let none = picks.first(where: { p in !columns.contains(where: p.test) }) { throw Failure(message: "“\(name)” isn't made for \(none.word): it has no such sizes (vitro set … platforms=)") }
+            settings.cells = Set(list.flatMap { a in columns.filter { c in picks.contains { $0.test(c) } }.map { ExportSettings.key(a, $0) } })
             settings.vitroEffects = !o.flag("plain")
             settings.overview = o.flag("overview")
             settings.icns = o.flag("icns")
@@ -1246,6 +1254,7 @@ enum Help {
       distribute  even gaps between layers
       flip     layers or whole groups, left to right or top to bottom
       rotate   layers or whole groups, by any angle
+      fit-grid  a layer, a group or all artwork scaled to one of the icon grid's squares or circles
       highlight  a group on top that draws only the edges of other layers, and follows them
       intersect  a layer where two layers overlap, which follows them
       draw     a shape, text, concentric ring or blueprint grid as a layer (vitro set changes it later)
@@ -1395,6 +1404,16 @@ enum Help {
               Icon Composer can't rotate a layer, so the turned artwork is written into the icon; Vitro keeps the
               original beside it. Default output: “X Edited.icon”.
             """
+        case "fit-grid": return """
+            vitro fit-grid X.icon TARGET [--layer L | --group G] [--keep-center] [--longest-side]
+                           [--ring-edge inside|center|outside] [-o out.icon | --in-place] [--force] [--dry-run]
+              Scales a layer, a group's artwork or (neither given) all that Default shows, evenly, until it is as big as
+              TARGET, and centers it on the icon grid: canvas, square:768, square:512, square:256, circle:820,
+              circle:512 or circle:204. In a square the longest side is the square's; in a circle all of the artwork
+              lies inside, or with --longest-side its longest side is the diameter. --keep-center scales it where it is.
+              A concentric ring (--layer) keeps its thickness and moves in or out, its outer edge on the line
+              (--ring-edge center: its middle, outside: its inner edge). Default output: “X Edited.icon”.
+            """
         case "highlight": return """
             vitro highlight X.icon [--layer L… | --group G…] [--each] [--only-edge] [--name NAME]
                             [-o out.icon | --in-place] [--force] [--dry-run]
@@ -1471,10 +1490,13 @@ enum Help {
             One appearance with -o x.png writes that file; otherwise a folder (default “X-renders”) of X-Appearance.png.
             """
         case "export": return """
-            vitro export iconset X.icon [-o folder] [--appearance LIST] [--sizes full|all|PX,PX…] [--icns] [--overview]
+            vitro export iconset X.icon [-o folder] [--appearance LIST] [--sizes LIST] [--icns] [--overview]
                                         [--plain] [--direction ltr|rtl|both] [--subfolders] [--mac-shadow] [--tint POS,STR]
                                         [--no-shape | --no-rim-highlights --no-rim-edges]
-              PNGs as File ▸ Export To ▸ Icon Set: “full” the canvas size (default), “all” every device size Icon Composer lists.
+              PNGs as File ▸ Export To ▸ Icon Set: --sizes is one or more of full
+              (the canvas size, the default), all (with every device size Icon Composer lists), mac, ios (iPhone and
+              iPad), watchos and pixel sizes: --sizes ios,300. The window's presets: App Store is --appearance default,
+              Mac Set --sizes mac --appearance default, iOS Set --sizes ios --appearance default.
               --no-shape and the rim options as in vitro render (not an icon the system shows: images for elsewhere).
             vitro export svg-layers X.icon [-o folder]
               Vitro's shapes, text and vector layers as SVGs to build the icon in Icon Composer (with Notes.txt).

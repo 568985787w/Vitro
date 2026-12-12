@@ -339,26 +339,30 @@ extension SceneDocument {
     }
 }
 
+extension SceneDocument {
+    /// Arrange ▸ Fit to Grid and `vitro fit-grid`: `fitted`, or for a concentric ring the ring moved in or out to the
+    /// target (`ConcentricRing.fitted`), its chosen edge on the line.
+    func fittedToGrid(_ subject: FitSubject, _ target: GridTarget, keepCentre: Bool, inside: Bool, ringEdge: RingEdge) -> SceneDocument? {
+        guard case .layer(let id) = subject, let (gi, li) = indices(ofLayer: id), groups[gi].layers[li].kind == .ring else {
+            return fitted(subject, to: target, keepCentre: keepCentre, inside: inside)
+        }
+        var doc = self
+        var l = groups[gi].layers[li]
+        l.ring = ConcentricRing.fitted(l.ring ?? RingSpec(), to: target, edge: ringEdge)
+        let size = l.contentSize
+        l.width = size.width; l.height = size.height
+        doc.groups[gi].layers[li] = l
+        return doc
+    }
+}
+
 extension Store {
     var canFitToGrid: Bool { FitSubject(selection).map { document.canFit($0) } ?? false }
 
-    /// Arrange ▸ Fit to Grid, or Option-click on the grid: one change, one undo step. A concentric ring is moved in
-    /// or out to the target instead (`ConcentricRing.fitted`), its chosen edge on the line.
+    /// Arrange ▸ Fit to Grid, or Option-click on the grid: one change, one undo step.
     func fitToGrid(_ target: GridTarget, keepCentre: Bool = false) {
-        if case .layer(let id) = selection, let (gi, li) = document.indices(ofLayer: id), document.groups[gi].layers[li].kind == .ring {
-            var doc = document
-            var l = doc.groups[gi].layers[li]
-            l.ring = ConcentricRing.fitted(l.ring ?? RingSpec(), to: target, edge: RingEdge.current)
-            let size = l.contentSize
-            l.width = size.width; l.height = size.height
-            doc.groups[gi].layers[li] = l
-            commitUndo()
-            document = doc
-            commitUndo()
-            return
-        }
         guard let subject = FitSubject(selection),
-              let doc = document.fitted(subject, to: target, keepCentre: keepCentre, inside: CircleFit.current == .inside) else { return }
+              let doc = document.fittedToGrid(subject, target, keepCentre: keepCentre, inside: CircleFit.current == .inside, ringEdge: RingEdge.current) else { return }
         commitUndo()   // its own step, not merged with an edit just before or after
         document = doc
         commitUndo()

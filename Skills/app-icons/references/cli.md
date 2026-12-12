@@ -28,6 +28,7 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 | `align` | Lines layers up by what they draw: one to the canvas, several to each other | `left`, `center` or `right`, and `top`, `middle` or `bottom`; `--layer L`, `--group G`, `--to canvas`, `--together` to move them as one piece |
 | `distribute` | Spreads three or more layers evenly between the first and the last | `horizontal` or `vertical`, `--layer L…` or `--group G`, `--by centers` |
 | `flip`, `rotate` | Mirrors or turns layers, each about its own center; a group, or layers with `--together`, as one piece | `flip X.icon horizontal` or `vertical`; `rotate X.icon 15` (clockwise) or `--to 0` |
+| `fit-grid` | Scales a layer, a group or all the artwork to one of the icon grid's squares or circles and centers it there | `canvas`, `square:768`, `square:512`, `square:256`, `circle:820`, `circle:512` or `circle:204`, `--layer L` or `--group G`, `--keep-center`, `--longest-side`; for a ring `--ring-edge` |
 | `highlight` | Adds a group on top that draws only the edges of other layers, and follows them | `--layer L`, `--group G` (default: every layer shown), `--each` for one per layer, `--only-edge` to turn off the specular highlight of the layers' own groups |
 | `intersect` | Adds a layer where two layers overlap, which follows both | `--layer A --layer B`, `--name NAME` |
 | `draw` | Adds a rectangle, ellipse, polygon, star, superellipse, text, ring or grid as a layer that stays editable with `set` | `KIND KEY=VALUE…` with `--group G` or `--new-group NAME`, placed as in `add`, `--name NAME` |
@@ -35,7 +36,7 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 | `outline` | Turns text layers into shapes, which need no font | `--layer L`, `--group G` |
 | `crossings` | Lists a group's crossings (`crossings=overlap`) or sets which stroke goes over | `--group G`, `--list`, `NUMBER=normal`, `flipped` or `merged`, `--weave`, `--reset` |
 | `render` | Draws the icon to PNG | `--appearance all --overview -o out/`, `--size 64`, `--platform watchos`, `--generation 26`, `--plain` for the system's rendering, `--rtl`, `--tint POS,STR`, `--no-shape` / `--no-rim-highlights` / `--no-rim-edges` for the frame |
-| `export iconset` | PNG files at every size, like Icon Composer's Export To ▸ Icon Set | `--sizes all --overview`, `--icns`, `--mac-shadow`, `--direction both`, the same frame options as `render` |
+| `export iconset` | PNG files at every size, like Icon Composer's Export To ▸ Icon Set | `--sizes all --overview`, `--sizes mac` or `ios,300` (`full`, `all`, `mac`, `ios`, `watchos` and pixels), `--icns`, `--mac-shadow`, `--direction both`, the same frame options as `render` |
 | `export svg-layers` | Vitro's shape, text and vector layers as SVG files for Icon Composer | |
 | `export car` | Compiles with `actool` into Assets.car, plus AppIcon.icns for macOS | `--platform macos` |
 | `passes` | One appearance's render as layered PNGs with blend modes, for Pixelmator Pro | `--appearance dark`, `--plain`, `--size 2048`, `--pixelmator` to stack them there, `--maps` to add the glass maps; see `layered-export.md` |
@@ -86,6 +87,7 @@ vitro merge X.icon --layer Backdrop/hills --layer Backdrop/trees --name land --i
 ```sh
 vitro align X.icon center middle --group Subject --together --in-place     # the whole subject, centered by what it draws
 vitro distribute X.icon horizontal --group Bars --in-place
+vitro fit-grid X.icon circle:820 --group Subject --in-place               # as big as the grid's large circle
 vitro rotate X.icon -12 --group Subject --in-place
 vitro replace X.icon moon.svg --layer Subject/sun --appearance dark --in-place
 ```
@@ -178,7 +180,7 @@ vitro render X.icon --generation 27 --appearance all --overview -o g27
 - `new --json`: `path`, `groups` (top to bottom, each with `index`, `name` and `layers`, whose `index` and `name` are what `set` takes), `notes` and `problems` as in `check`.
 - `set --json`: `target`, `variant` (null for the base), `changes` (each with `key`, `before` and `after`), `notes`, and `path` (null when nothing was written). `set --list --json`: `objects`, each with `target`, `name`, `group`, `layer` and `values` (`value` and the `variants` that override it).
 - `add`, `move`, `duplicate` and `merge --json`: `items` (each with `group`, `layer` and `name`, the numbers as they are now), `groups` as in `new`, `notes`, `problems`, and `path` (null when nothing was written). `remove` gives `removed` and `merge` also `merged`, the titles of what is gone.
-- `replace`, `highlight`, `intersect`, `draw`, `combine` (also `combined`) and `outline --json`: as `add`. `crossings --json`: `groups`, each with `group`, `name` and `crossings` (`number`, `over`, `under`, `center` in canvas points, `state`); after a change also `changes`, `notes` and `path`. `align`, `distribute`, `flip` and `rotate --json`: `changes` (each with `target`, and `before` and `after` with `center` and `size` of what the layer draws, in canvas points, `rotation` and `flipped`), `notes` and `path` (null when nothing was written).
+- `replace`, `highlight`, `intersect`, `draw`, `combine` (also `combined`) and `outline --json`: as `add`. `crossings --json`: `groups`, each with `group`, `name` and `crossings` (`number`, `over`, `under`, `center` in canvas points, `state`); after a change also `changes`, `notes` and `path`. `fit-grid --json`: `changes` (`target`, and `before` and `after` with the artwork's `center` and `size`, or a ring's `edge` and `distance`), `notes` and `path`. `align`, `distribute`, `flip` and `rotate --json`: `changes` (each with `target`, and `before` and `after` with `center` and `size` of what the layer draws, in canvas points, `rotation` and `flipped`), `notes` and `path` (null when nothing was written).
 - `check --json`: `{"ok", "errors", "warnings", "problems": [{"code", "severity", "message", "fix"}]}`. The codes are `too-many-groups`, `missing-asset`, `empty-group`, `svg-strokes`, `upscaled-image`, `vitro-effects` and `stale-bake`; `fix` names the suggested command.
 - `passes --json`: `folder`, `layers` (bottom to top, each with `file` and `blend`), `groups` and `recomposeError8bit` with the `max` and `mean` difference of the passes stacked again, and `fromFilesMax` and `fromFilesMean` for the PNG files read back and stacked.
 - `maps --json`: `folder`, `canvas` and `groups` (bottom to top, each with `name` and `files`: `height`, `direction`, `shape` and `edgeBlur`; a group whose layers all have Liquid Glass off has none).

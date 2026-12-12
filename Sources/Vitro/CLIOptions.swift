@@ -32,6 +32,7 @@ extension CLI {
         "distribute": Accepted("layer group by dry-run " + written, arguments: 2),
         "flip": Accepted("layer group together dry-run " + written, arguments: 2),
         "rotate": Accepted("layer group to together dry-run " + written, arguments: 2),
+        "fit-grid": Accepted("layer group keep-center longest-side ring-edge dry-run " + written, arguments: 2),
         "highlight": Accepted("layer group each only-edge name dry-run " + written),
         "intersect": Accepted("layer group name dry-run " + written),
         "draw": Accepted("group new-group above below front back name dry-run " + written, arguments: nil),

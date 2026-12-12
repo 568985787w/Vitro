@@ -76,10 +76,11 @@ vitro set Sun.icon fill=system-dark --appearance dark --in-place
 vitro move Sun.icon --group Hills --front --in-place
 ```
 
-`vitro replace` 用来更换图层的图片，可以在所有外观中更换，也可以只更换深色或单色外观。`vitro align`、`distribute`、`flip` 和 `rotate` 用来排列图层：
+`vitro replace` 用来更换图层的图片，可以在所有外观中更换，也可以只更换深色或单色外观。`vitro align`、`distribute`、`flip` 和 `rotate` 用来排列图层，`vitro fit-grid` 把图形缩放到图标网格的方形或圆形：
 
 ```bash
 vitro align Sun.icon center middle --group Sun --together --in-place
+vitro fit-grid Sun.icon circle:820 --group Sun --in-place
 ```
 
 `vitro set` 也能修改 Vitro 独有的设置，例如色散、半透明方向和多色渐变。`vitro highlight` 和 `vitro intersect` 用来添加跟随其他图层的图层：

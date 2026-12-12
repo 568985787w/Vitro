@@ -818,4 +818,107 @@ extension SelfTest {
         }
         b.finish()
     }
+
+    /// `--fitgridcheck folder`: `vitro fit-grid` against Arrange ▸ Fit to Grid, and `export iconset --sizes` by device
+    /// against the export window's presets. Headless.
+    @MainActor static func runFitGridCheck(folder: String) {
+        let b = Bench(folder, "fitgrid")
+        try? Bench.svg("<rect x=\"100\" y=\"200\" width=\"300\" height=\"100\" fill=\"#FF3B30\"/>", 1024).write(to: b.file("a.svg"), atomically: true, encoding: .utf8)
+        b.vitro("new", "S.icon", "--group", "G=a.svg,photo.png")
+        b.vitro("draw", "S.icon", "star", "size=300", "position=90,-60", "corner=10", "--group", "G", "--name", "star", "--in-place")
+        b.vitro("draw", "S.icon", "text", "text=Ag", "--new-group", "T", "--name", "text", "--in-place")
+        b.vitro("draw", "S.icon", "ring", "--new-group", "R", "--name", "ring", "--in-place")
+        b.vitro("highlight", "S.icon", "--layer", "star", "--in-place")
+        b.vitro("set", "S.icon", "--group", "G", "position=30,10", "scale=0.8", "--in-place")
+        func read(_ icon: String) -> SceneDocument { try! IconFile.read(b.file(icon)) }
+        func layer(_ d: SceneDocument, _ name: String) -> LayerModel { d.groups.flatMap(\.layers).first { $0.name == name }! }
+
+        /// Where everything lies, for comparing two documents.
+        func places(_ d: SceneDocument) -> [Double] {
+            d.groups.flatMap { g in [g.x, g.y, g.scale] + g.layers.flatMap { l -> [Double] in
+                let f = ArtworkExtent.bounds(l, in: g, document: d)
+                return [f.minX, f.minY, f.width, f.height, l.scale, l.radius, l.fontSize, l.ring?.distance ?? 0, l.ring?.thickness ?? 0]
+            } }
+        }
+        func alike(_ x: SceneDocument, _ y: SceneDocument) -> Bool { let p = places(x), q = places(y); return p.count == q.count && zip(p, q).allSatisfy { abs($0 - $1) < 0.01 } }
+        let targets: [(String, GridTarget)] = [("canvas", .canvas), ("square:768", .square768), ("square:512", .square512), ("square:256", .square256), ("circle:820", .circle820), ("circle:512", .circle512), ("circle:204", .circle204)]
+        func run(_ name: String, _ target: GridTarget, _ who: [String], _ options: [String] = []) {
+            let icon = "\(UUID().uuidString).icon"
+            let r = b.vitroList(["fit-grid", "S.icon", name] + who + options + ["-o", icon])
+            var doc = read("S.icon")
+            let subject: FitSubject = who.isEmpty ? .canvas : who[0] == "--group" ? .group(doc.groups.first { $0.name == who[1] }!.id) : .layer(layer(doc, who[1]).id)
+            let edge = options.firstIndex(of: "--ring-edge").flatMap { RingEdge(rawValue: options[$0 + 1]) } ?? .inside
+            doc = doc.fittedToGrid(subject, target, keepCentre: options.contains("--keep-center"), inside: !options.contains("--longest-side"), ringEdge: edge)!
+            doc.settleFollowers()
+            let what = "\(name) \((who + options).joined(separator: " "))"
+            guard r.code == 0, FileManager.default.fileExists(atPath: b.file(icon).path) else { b.check(false, "\(what): \(r.json["error"] ?? r.json)"); return }
+            b.check(alike(read(icon), doc), "\(what): the app's")
+            let bytes = b.data(icon)
+            let again = b.vitroList(["fit-grid", icon, name] + who + options + ["--in-place"])
+            b.check(again.code == 0 && again.json["path"] is NSNull && b.data(icon) == bytes, "\(what), again: nothing written")
+        }
+        for (name, target) in targets {
+            run(name, target, ["--layer", "star"])
+            run(name, target, ["--group", "G"])
+            run(name, target, [])
+            run(name, target, ["--layer", "ring"])
+        }
+        run("square:512", .square512, ["--layer", "a"])
+        run("circle:512", .circle512, ["--layer", "photo"])
+        run("square:512", .square512, ["--layer", "text"])
+        run("circle:512", .circle512, ["--group", "G"], ["--longest-side"])
+        run("square:512", .square512, ["--layer", "star"], ["--keep-center"])
+        for e in RingEdge.allCases { run("circle:820", .circle820, ["--layer", "ring"], ["--ring-edge", e.rawValue]) }
+
+        // The numbers themselves, without the model's help.
+        b.vitro("fit-grid", "S.icon", "square:512", "--group", "G", "-o", "N.icon")
+        let n = read("N.icon"), g = n.groups.first { $0.name == "G" }!
+        let box = g.layers.map { ArtworkExtent.bounds($0, in: g, document: n) }.reduce(CGRect.null) { $0.union($1) }
+        b.check(abs(max(box.width, box.height) - 512) < 0.1 && abs(box.midX - 512) < 0.1 && abs(box.midY - 512) < 0.1, "512 pt across, centered: \(box)")
+        let star = ArtworkExtent.bounds(layer(n, "star"), in: g, document: n), mark = n.drawnBox([layer(n, "star Highlight").id])
+        b.check(abs(star.midX - mark.midX) < 0.5 && abs(star.width - mark.width) < 0.5, "the star's highlight follows")
+
+        // An appearance's own place stays, and the others follow the base.
+        b.vitro("set", "S.icon", "--layer", "star", "position=0,200", "--appearance", "dark", "-o", "D.icon")
+        let d = b.vitro("fit-grid", "D.icon", "square:512", "--layer", "star", "--in-place")
+        let v = layer(read("D.icon"), "star").variants
+        var plain = read("S.icon")
+        plain = plain.fittedToGrid(.layer(layer(plain, "star").id), .square512, keepCentre: false, inside: true, ringEdge: .inside)!
+        let want = layer(plain, "star"), own = v?.specialized["dark"]?["position"]
+        if case .position(let x, let y, _)? = v?.base["position"], case .position(let dx, let dy, _)? = own {
+            b.check(abs(x - want.x) < 0.01 && abs(y - want.y) < 0.01 && dx == 512 && dy == 712 && (d.json["notes"] as? [String])?.count == 1, "Dark keeps its own position, noted")
+        } else { b.check(false, "Dark keeps its own position: \(String(describing: v))") }
+
+        // Sizes by device: the files of the window's presets.
+        func files(_ arguments: [String]) -> (code: Int32, names: Set<String>) {
+            let r = b.vitroList(["export", "iconset"] + arguments)
+            return (r.code, Set((r.json["files"] as? [String] ?? []).map { URL(fileURLWithPath: $0).lastPathComponent }))
+        }
+        let all = files(["E.icon", "-o", "none"]).code
+        b.vitro("new", "E.icon", "--group", "G=disc.svg")
+        let columns = ExportColumn.all(for: read("E.icon"), custom: "300")
+        let presets = ExportPreset.all(current: .default, platform: .square)
+        func count(_ id: String) -> Int { presets.first { $0.id == id }!.cells(ExportColumn.all(for: read("E.icon"), custom: "")).count }
+        func tokens(_ names: Set<String>, _ test: (ExportColumn) -> Bool) -> Bool { let t = columns.filter(test).map(\.token); return names.count == t.count && t.allSatisfy { k in names.contains { $0.contains(k + ".") || $0.hasSuffix(k + ".png") } } }
+        let mac = files(["E.icon", "--sizes", "mac", "--appearance", "default", "-o", "mac"]), ios = files(["E.icon", "--sizes", "ios", "--appearance", "default", "-o", "ios"])
+        b.check(all == 3 && mac.names.count == count("mac") && tokens(mac.names) { $0.device == .mac }, "--sizes mac: the Mac Set, \(mac.names.count) files")
+        b.check(ios.names.count == count("ios") && tokens(ios.names) { $0.device == .iPhone || $0.device == .iPad }, "--sizes ios: the iOS Set, \(ios.names.count) files")
+        let some = files(["E.icon", "--sizes", "full,mac,300", "--appearance", "default", "-o", "some"])
+        b.check(tokens(some.names) { $0.device == .mac || $0.full || $0.id == "custom-300" }, "--sizes full,mac,300: \(some.names.count) files")
+        b.check(files(["E.icon", "--sizes", "64,32", "--appearance", "default", "-o", "px"]).names.count == 2, "--sizes 64,32, as before")
+        b.vitro("new", "W.icon", "--group", "G=disc.svg", "--platform", "watchos")
+        b.check(files(["W.icon", "--sizes", "mac", "-o", "w"]).code == 3 && files(["E.icon", "--sizes", "64,big", "-o", "w"]).code == 2 && !FileManager.default.fileExists(atPath: b.file("w").path),
+                "sizes the icon has not, or no sizes, are refused, with no folder made")
+
+        // Refused, and nothing written.
+        let before = b.data("S.icon")
+        for (bad, code) in [("", 2), ("circle", 2), ("square:500", 2), ("square:512 --longest-side", 2), ("square:512 --ring-edge inside", 2), ("square:512 --ring-edge top --layer ring", 2), ("square:512 --keep-center --layer ring", 2),
+                            ("square:512 --layer star --layer a", 2), ("square:512 --layer none", 3), ("square:512 --group R", 3), ("square:512 --group R --layer ring --longest-side", 2)] as [(String, Int32)] {
+            let c = b.vitroList(["fit-grid", "S.icon"] + bad.split(separator: " ").map(String.init) + ["--in-place"]).code
+            b.check(c == code && b.data("S.icon") == before, "fit-grid \(bad): exit \(c), nothing written")
+        }
+        b.check(b.vitroList(["fit-grid", "S.icon", "square:512", "--layer", "star Highlight", "--in-place"]).code == 3 && b.data("S.icon") == before, "a highlight is refused")
+        if CLI.ictoolPath() != nil { b.check(b.vitro("verify", "N.icon", "--size", "512").code == 0, "ictool draws it as Vitro does") }
+        b.finish()
+    }
 }

@@ -48,6 +48,7 @@ extension SelfTest {
             "distribute": ["distribute", "In.icon", "horizontal", "--group", "0", "--in-place"],
             "flip": ["flip", "In.icon", "horizontal", "--group", "0", "--in-place"],
             "rotate": ["rotate", "In.icon", "15", "--group", "0", "--in-place"],
+            "fit-grid": ["fit-grid", "In.icon", "circle:512", "--in-place"],
             "highlight": ["highlight", "In.icon", "--in-place"],
             "intersect": ["intersect", "In.icon", "--group", "0", "--layer", "0", "--layer", "1", "--in-place"],
             "draw": ["draw", "In.icon", "star", "--new-group", "N", "--in-place"],

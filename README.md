@@ -106,10 +106,12 @@ vitro move Sun.icon --group Hills --front --in-place
 ```
 
 `vitro replace` changes a layer's image, in every appearance or only in Dark or
-Mono. `vitro align`, `distribute`, `flip` and `rotate` arrange layers:
+Mono. `vitro align`, `distribute`, `flip` and `rotate` arrange layers, and
+`vitro fit-grid` scales artwork to a square or circle of the icon grid:
 
 ```bash
 vitro align Sun.icon center middle --group Sun --together --in-place
+vitro fit-grid Sun.icon circle:820 --group Sun --in-place
 ```
 
 `vitro set` also changes what only Vitro has, such as dispersion, translucency
