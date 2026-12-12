@@ -70,6 +70,23 @@ struct ExplodeProjection {
         return p.transform(plane: 0)
     }
 
+    /// Whether Core Animation's trilinear filter shrinks a plane drawn with `m` (one of `transform`'s) about as much as
+    /// the plane is drawn smaller. It first reduces the contents along each axis to the length of the matrix's column
+    /// for that axis, without the perspective, and the perspective puts the plane's place in the window into those
+    /// columns: turned about 66° left and tilted 15° in a large window, the plane's own width cancels out, and its
+    /// contents came down to a few columns of pixels (the TV icon in blocks, 2026-12-13). `origin`: the view's top left
+    /// in the window (y up), where Core Animation's coordinates start.
+    func mipmapsFit(_ m: CATransform3D, origin: CGPoint) -> Bool {
+        func column(_ x: Double, _ y: Double, _ w: Double) -> Double { hypot(x + origin.x * w, origin.y * w - y) / abs(m.m44) }
+        // What the middle of the plane is really drawn at.
+        let u = canvas.width / 2, v = canvas.height / 2
+        let w = m.m14 * u + m.m24 * v + m.m44
+        let x = (m.m11 * u + m.m21 * v + m.m41) / w, y = (m.m12 * u + m.m22 * v + m.m42) / w
+        func drawn(_ a: Double, _ b: Double, _ c: Double) -> Double { hypot(a - x * c, b - y * c) / abs(w) }
+        return column(m.m11, m.m12, m.m14) >= 0.6 * drawn(m.m11, m.m12, m.m14)
+            && column(m.m21, m.m22, m.m24) >= 0.6 * drawn(m.m21, m.m22, m.m24)
+    }
+
     /// The canvas point of plane i under a view point.
     func unproject(_ p: CGPoint, plane i: Int) -> CGPoint? {
         let o = homogeneous(0, 0, plane: i), a = homogeneous(1, 0, plane: i), b = homogeneous(0, 1, plane: i)
@@ -2356,6 +2373,7 @@ final class ExplodedNSView: NSView {
     private var veilFilter = ExplodedRenderer.iconBlend(.clear)
     private var adding = Set<UUID>()   // planes that add light (Plus Lighter): composited with plusL
     private var planes: [UUID: CALayer] = [:]
+    private var mipmapped = Set<UUID>()   // planes that keep their texture: trilinear where it fits (filterPlanes)
     private var outlines: [UUID: CAShapeLayer] = [:]
     private var order: [UUID] = []                     // slot ids, bottom to top
     private var slots: [ExplodedRenderer.Slot] = []
@@ -2562,7 +2580,7 @@ final class ExplodedNSView: NSView {
         if ids != order {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            for (id, l) in planes where !ids.contains(id) { l.removeFromSuperlayer(); outlines[id]?.removeFromSuperlayer(); planes[id] = nil; outlines[id] = nil }
+            for (id, l) in planes where !ids.contains(id) { l.removeFromSuperlayer(); outlines[id]?.removeFromSuperlayer(); planes[id] = nil; outlines[id] = nil; mipmapped.remove(id) }
             for id in ids where planes[id] == nil {
                 let l = CALayer()
                 l.anchorPoint = .zero
@@ -2631,8 +2649,21 @@ final class ExplodedNSView: NSView {
         residualLayer.transform = p.transform(depth: (p.depths.last ?? 0) / 2)
         // Over the first part of the opening only: apart, its pieces float off the layers they belong to.
         residualLayer.opacity = Float(max(0, 1 - (camera?.amount ?? 1) / 0.3))
+        filterPlanes()
         CATransaction.commit()
         updateOutlines()
+    }
+
+    /// Planes that keep their texture get mipmaps (trilinear): fine lines of a plane seen at an angle shimmered with
+    /// linear filtering. Not from the views where Core Animation would shrink them far too much
+    /// (`ExplodeProjection.mipmapsFit`). Planes rendered for every frame stay linear.
+    private func filterPlanes() {
+        guard let p = shownProjection else { return }
+        let origin = convert(CGPoint.zero, to: nil)
+        for (id, l) in planes {
+            let filter: CALayerContentsFilter = mipmapped.contains(id) && p.mipmapsFit(l.transform, origin: origin) ? .trilinear : .linear
+            if l.minificationFilter != filter { l.minificationFilter = filter }
+        }
     }
 
     /// As the canvas's outlines (`ShapeOutlines`: around each layer's own shape, the background's the icon's edge, 4 pt
@@ -2793,9 +2824,7 @@ final class ExplodedNSView: NSView {
                     IOSurfaceSetValue(surface, kIOSurfaceColorSpace, list)
                 }
                 plane.contents = surface
-                // A plane that keeps its texture gets mipmaps once (trilinear): fine lines of a plane seen at an angle
-                // shimmered with linear filtering. Planes rendered for every frame stay linear.
-                plane.minificationFilter = frame.masks[i] == nil ? .trilinear : .linear
+                if frame.masks[i] == nil { mipmapped.insert(id) } else { mipmapped.remove(id) }
             }
             if let mask = frame.masks[i] {
                 if let m = plane.mask {
@@ -2813,6 +2842,7 @@ final class ExplodedNSView: NSView {
                 plane.mask = nil
             }
         }
+        filterPlanes()
         CATransaction.commit()
         if let stats = store?.stats {
             stats.renderMs = frame.renderMs
