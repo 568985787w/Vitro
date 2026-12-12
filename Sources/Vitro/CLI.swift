@@ -9,7 +9,7 @@ import GlassRenderer
 // reads unless told to (--in-place), nor over an existing output (--force moves the old one to the Trash).
 
 @MainActor enum CLI {
-    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
+    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "replace", "align", "distribute", "flip", "rotate", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
 
     /// Runs the command named on the command line and exits; returns at once when there is none (the app starts).
     static func runIfRequested() {
@@ -76,6 +76,11 @@ import GlassRenderer
             case "move": try move(&options, report)
             case "duplicate": try duplicate(&options, report)
             case "merge": try merge(&options, report)
+            case "replace": try replace(&options, report)
+            case "align": try align(&options, report)
+            case "distribute": try distribute(&options, report)
+            case "flip": try flip(&options, report)
+            case "rotate": try rotate(&options, report)
             case "render": try render(&options, report)
             case "export": try export(&options, report)
             case "passes": try passes(&options, report)
@@ -127,7 +132,7 @@ import GlassRenderer
     struct Options {
         static let flags: Set<String> = ["json", "plain", "rtl", "overview", "icns", "force", "list", "subfolders", "mac-shadow",
                                          "month", "black", "red", "second-hand", "in-place", "help", "strict", "keep", "dry-run", "pixelmator", "maps", "raw", "keep-reference", "bake", "unlink",
-                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward"]
+                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward", "together"]
         var positional: [String] = []
         private var values: [String: String] = [:]
         private var repeated: [String: [String]] = [:]   // every value of an option given more than once (--spot)
@@ -1230,6 +1235,11 @@ enum Help {
       move     reorder layers or groups, move layers to another or a new group
       duplicate  copy layers or groups in place
       merge    SVG layers of one group into one SVG layer (the reverse of split)
+      replace  another file in an image layer, in every appearance or only in Dark or Mono
+      align    layers to the canvas, to each other, or together to the canvas
+      distribute  even gaps between layers
+      flip     layers or whole groups, left to right or top to bottom
+      rotate   layers or whole groups, by any angle
       render   draw the icon in appearances, at a size, to PNG
       export   iconset (PNG sizes, .icns) · svg-layers (for Icon Composer) · car (actool's Assets.car) · grid (blueprint grid SVG)
       passes   the render split into layered PNGs for Pixelmator Pro (body, shadows, dark edges, highlights)
@@ -1328,6 +1338,41 @@ enum Help {
               topmost was: the reverse of vitro split. Shapes, text and vector layers can be merged too, bitmaps can't.
               One layer has one fill: layers with the same fill keep it; otherwise solid fills are written into the
               artwork, and gradient or image fills are lost. What is lost is listed. Default output: “X Edited.icon”.
+            """
+        case "replace": return """
+            vitro replace X.icon FILE --layer L [--appearance dark|mono] [-o out.icon | --in-place] [--force] [--dry-run]
+              Shows another SVG or picture in an image layer, which keeps its place, scale and style. With --appearance
+              only Dark, or only Mono (Clear and Tinted), shows it: icon.json has one image for a layer, so a copy
+              named “L (Dark)” is added above, shown only there, and L is hidden there. Replace that copy's image to
+              change it again. L as in vitro set (--group G where names repeat). Default output: “X Edited.icon”.
+            """
+        case "align": return """
+            vitro align X.icon [left|center|right] [top|middle|bottom] --layer L… | --group G… [--to canvas | --together]
+                        [-o out.icon | --in-place] [--force] [--dry-run]
+              Lines layers up by what they draw, not by their files' pages. One layer aligns to the canvas, several
+              (or a group's) to each other; --to canvas aligns each to the canvas, and --together moves them all as one
+              piece, so vitro align X.icon center middle --group G --together centers a whole group's artwork.
+              An appearance with a position of its own keeps it. Default output: “X Edited.icon”.
+            """
+        case "distribute": return """
+            vitro distribute X.icon horizontal|vertical --layer L… | --group G [--by space|centers]
+                             [-o out.icon | --in-place] [--force] [--dry-run]
+              Spreads three or more layers evenly between the first and the last, which stay: with even gaps, or with
+              --by centers even steps from center to center. Default output: “X Edited.icon”.
+            """
+        case "flip": return """
+            vitro flip X.icon horizontal|vertical --layer L… [--together] | --group G… [-o out.icon | --in-place] [--force] [--dry-run]
+              Mirrors layers left to right (horizontal) or top to bottom: each about its own center, or with --together
+              as one piece; a group always as one piece. Icon Composer can't flip a layer, so the flipped artwork is
+              written into the icon; Vitro keeps the original beside it. Default output: “X Edited.icon”.
+            """
+        case "rotate": return """
+            vitro rotate X.icon DEGREES --layer L… [--together] | --group G… [-o out.icon | --in-place] [--force] [--dry-run]
+            vitro rotate X.icon --to DEGREES --layer L…
+              Turns layers clockwise (a negative angle: counterclockwise), each about its own center, or with --together
+              as one piece; a group always as one piece. --to sets the angle instead of adding to it (0: upright).
+              Icon Composer can't rotate a layer, so the turned artwork is written into the icon; Vitro keeps the
+              original beside it. Default output: “X Edited.icon”.
             """
         case "render": return """
             vitro render X.icon [-o out.png | -o folder] [options]

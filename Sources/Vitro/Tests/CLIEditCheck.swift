@@ -381,4 +381,149 @@ extension SelfTest {
         }
         b.finish()
     }
+
+    /// `--arrangecheck folder`: `vitro replace`, `align`, `distribute`, `flip` and `rotate`. Where layers end up is read
+    /// from the saved icon without its "vitro" keys, as Icon Composer sees it. Headless.
+    @MainActor static func runArrangeCheck(folder: String) {
+        let b = Bench(folder, "arrange")
+        // Artwork off the middle of its page, so that a page's center and the artwork's differ.
+        try? Bench.svg("<rect x=\"100\" y=\"200\" width=\"200\" height=\"100\" fill=\"#FF3B30\"/>", 1024).write(to: b.file("a.svg"), atomically: true, encoding: .utf8)
+        try? Bench.svg("<rect x=\"500\" y=\"300\" width=\"100\" height=\"200\" fill=\"#34C759\"/>", 1024).write(to: b.file("b.svg"), atomically: true, encoding: .utf8)
+        try? Bench.svg("<rect x=\"700\" y=\"700\" width=\"50\" height=\"50\" fill=\"#007AFF\"/>", 1024).write(to: b.file("c.svg"), atomically: true, encoding: .utf8)
+        guard b.vitro("new", "S.icon", "--group", "G=a.svg,b.svg,c.svg", "--group", "H=disc.svg,photo.png").code == 0 else { print("FAIL setting up"); exit(3) }
+
+        /// What each layer draws, [x, y, width, height] on the canvas.
+        func boxes(_ icon: String) -> [String: [Double]] {
+            func plain(_ v: Any) -> Any {
+                if let d = v as? [String: Any] { return d.filter { $0.key != "vitro" }.mapValues(plain) }
+                return (v as? [Any])?.map(plain) ?? v
+            }
+            let copy = "plain-\(UUID().uuidString).icon"
+            guard (try? FileManager.default.copyItem(at: b.file(icon), to: b.file(copy))) != nil,
+                  let data = try? JSONSerialization.data(withJSONObject: plain(b.root(icon))),
+                  (try? data.write(to: b.file(copy).appendingPathComponent("icon.json"))) != nil,
+                  let doc = try? IconFile.read(b.file(copy)) else { return [:] }
+            var out: [String: [Double]] = [:]
+            for g in doc.groups { for l in g.layers { let f = doc.drawnFrame(of: l, in: g); out[l.name] = [f.minX, f.minY, f.width, f.height] } }
+            return out
+        }
+        func close(_ x: [Double]?, _ y: [Double]) -> Bool { x?.count == y.count && zip(x ?? [], y).allSatisfy { abs($0 - $1) < 1 } }
+        let start = boxes("S.icon")
+        b.check(close(start["a"], [100, 200, 200, 100]) && close(start["b"], [500, 300, 100, 200]) && close(start["c"], [700, 700, 50, 50]) && close(start["disc"], [332, 332, 360, 360]), "the icon to start from: \(start)")
+
+        func run(_ args: [String], from: String = "S.icon", _ expected: [String: [Double]], json: Bool = true) {
+            let out = "\(UUID().uuidString).icon"
+            let r = b.vitroList([args[0], from] + args.dropFirst() + ["-o", out])
+            let now = boxes(out), was = boxes(from)
+            let wrong = was.keys.filter { !close(now[$0], expected[$0] ?? was[$0]!) }.sorted()
+            b.check(r.code == 0 && now.count == was.count && wrong.isEmpty, args.joined(separator: " ") + wrong.map { " \($0) \(now[$0] ?? [])" }.joined() + " \(r.json["error"] ?? "")")
+        }
+        run(["align", "left", "--layer", "a"], ["a": [0, 200, 200, 100]])
+        run(["align", "center", "middle", "--layer", "a"], ["a": [412, 462, 200, 100]])
+        run(["align", "bottom", "--layer", "a", "--layer", "b"], ["a": [100, 400, 200, 100]])
+        run(["align", "right", "--group", "G"], ["a": [550, 200, 200, 100], "b": [650, 300, 100, 200]])
+        run(["align", "top", "--group", "G", "--to", "canvas"], ["a": [100, 0, 200, 100], "b": [500, 0, 100, 200], "c": [700, 0, 50, 50]])
+        run(["align", "center", "middle", "--group", "G", "--together"], ["a": [187, 237, 200, 100], "b": [587, 337, 100, 200], "c": [787, 737, 50, 50]])
+        run(["align", "middle", "--layer", "a", "--layer", "disc", "--to", "canvas"], ["a": [100, 462, 200, 100]])
+        run(["distribute", "horizontal", "--group", "G"], ["b": [450, 300, 100, 200]])
+        run(["distribute", "vertical", "--group", "G", "--by", "centers"], ["b": [500, 387.5, 100, 200]])
+        run(["flip", "horizontal", "--layer", "a"], [:])
+        run(["flip", "horizontal", "--group", "G"], ["a": [550, 200, 200, 100], "b": [250, 300, 100, 200], "c": [100, 700, 50, 50]])
+        run(["flip", "vertical", "--layer", "a", "--layer", "b", "--together"], ["a": [100, 400, 200, 100], "b": [500, 200, 100, 200]])
+        run(["rotate", "90", "--layer", "a"], ["a": [150, 150, 100, 200]])
+        run(["rotate", "90", "--group", "G"], ["a": [600, 150, 100, 200], "b": [400, 550, 200, 100], "c": [150, 750, 50, 50]])
+        run(["rotate", "-90", "--layer", "a", "--layer", "b", "--together"], ["a": [200, 400, 100, 200], "b": [300, 100, 200, 100]])
+
+        // In a group with a place and scale of its own the same holds on the canvas.
+        b.vitro("set", "S.icon", "--group", "G", "scale=0.5", "position=40,-30", "-o", "Off.icon")
+        let off = boxes("Off.icon")
+        if let a = off["a"], let bb = off["b"] {
+            run(["align", "center", "middle", "--layer", "a"], from: "Off.icon", ["a": [462, 487, 100, 50]])
+            run(["align", "left", "--layer", "a", "--layer", "b"], from: "Off.icon", ["b": [a[0], bb[1], bb[2], bb[3]]])
+            run(["align", "top", "--layer", "b", "--layer", "disc"], from: "Off.icon", bb[1] < 332 ? ["disc": [332, bb[1], 360, 360]] : ["b": [bb[0], 332, bb[2], bb[3]]])
+        } else { b.check(false, "a scaled group: \(off)") }
+
+        // Turned twice, set upright again, and flipped back: the original.
+        b.vitro("rotate", "S.icon", "30", "--layer", "a", "-o", "T.icon")
+        b.check((b.layer("T.icon", 0, 0)["vitro"] as? [String: Any])?["rotation"] as? Double == 30 && b.layer("T.icon", 0, 0)["image-name"] as? String == "a rotated.svg", "a turned layer shows a turned file")
+        b.vitro("rotate", "T.icon", "15.5", "--layer", "a", "--in-place")
+        b.check((b.layer("T.icon", 0, 0)["vitro"] as? [String: Any])?["rotation"] as? Double == 45.5, "turned again, from the original")
+        b.vitro("rotate", "T.icon", "--to", "0", "--layer", "a", "--in-place")
+        b.check(b.layer("T.icon", 0, 0)["image-name"] as? String == "a.svg" && close(boxes("T.icon")["a"], [100, 200, 200, 100]), "--to 0: the original file again")
+        b.vitro("flip", "S.icon", "horizontal", "--group", "G", "-o", "F.icon")
+        b.vitro("flip", "F.icon", "horizontal", "--group", "G", "--in-place")
+        let back = boxes("F.icon")
+        b.check(start.allSatisfy { close(back[$0.key], $0.value) } && b.assets("F.icon") == b.assets("S.icon"), "flipped twice: as it was")
+
+        // An appearance's own position stays, the others follow.
+        b.vitro("set", "S.icon", "--layer", "a", "position=5,5", "--appearance", "dark", "-o", "P.icon")
+        let dark = { (icon: String) in ((b.layer(icon, 0, 0)["position-specializations"] as? [[String: Any]])?.first { $0["appearance"] as? String == "dark" }) }
+        let own = dark("P.icon")
+        let r = b.vitro("align", "P.icon", "left", "--layer", "a", "--in-place")
+        b.check(own != nil && Self.same(own, dark("P.icon")) && close(boxes("P.icon")["a"], [0, 200, 200, 100]) && (r.json["notes"] as? [String])?.first?.contains("Dark") == true, "Dark's own position stays, and is said: \(r.json["notes"] ?? "")")
+
+        // Another image.
+        b.vitro("set", "S.icon", "--layer", "a", "opacity=0.5", "position=10,20", "-o", "R.icon")
+        var replaced = b.vitro("replace", "R.icon", "b.svg", "--layer", "a", "-o", "R1.icon")
+        let (old, new) = (b.layer("R.icon", 0, 0), b.layer("R1.icon", 0, 0))
+        b.check(replaced.code == 0 && new["image-name"] as? String != "a.svg" && Self.same(old.filter { $0.key != "image-name" }, new.filter { $0.key != "image-name" }), "replace: the image alone changes (\(new["image-name"] ?? ""))")
+        replaced = b.vitro("replace", "R.icon", "disc.svg", "--layer", "a", "--appearance", "dark", "-o", "R2.icon")
+        func hidden(_ l: [String: Any]) -> [String: Bool] {
+            var out: [String: Bool] = ["": l["hidden"] as? Bool ?? false]
+            for s in l["hidden-specializations"] as? [[String: Any]] ?? [] { out[s["appearance"] as? String ?? ""] = s["value"] as? Bool }
+            return out
+        }
+        let (twin, original) = (b.layer("R2.icon", 0, 0), b.layer("R2.icon", 0, 1))
+        b.check(replaced.code == 0 && twin["name"] as? String == "a (Dark)" && twin["opacity"] as? Double == 0.5 && hidden(twin) == ["": true, "dark": false] && hidden(original) == ["": false, "dark": true]
+                && (replaced.json["notes"] as? [String])?.count == 2, "replace for Dark: a copy shown only there, \(hidden(twin)) \(hidden(original))")
+        let before = b.data("R2.icon")
+        b.check(b.vitro("replace", "R2.icon", "b.svg", "--layer", "a", "--appearance", "dark", "--in-place").code == 3 && b.data("R2.icon") == before, "again on the original: refused, as it is hidden there")
+        b.vitro("replace", "R2.icon", "b.svg", "--layer", "a (Dark)", "--in-place")
+        b.check((b.group("R2.icon", 0)["layers"] as? [Any])?.count == 4 && Self.same(b.layer("R2.icon", 0, 1), original) && hidden(b.layer("R2.icon", 0, 0)) == ["": true, "dark": false], "the copy takes another image itself")
+        let moved = b.vitro("align", "R2.icon", "left", "--group", "G", "-o", "R3.icon")
+        b.check((moved.json["notes"] as? [String])?.contains { $0.contains("a (Dark)") } == true, "a layer only Dark shows is left out of a group's aligning, and said")
+        b.vitro("link", "S.icon", "a.svg", "--layer", "a", "-o", "L.icon")
+        let unlinked = b.vitro("replace", "L.icon", "b.svg", "--layer", "a", "--in-place").json["notes"] as? [String] ?? []
+        b.check(unlinked.contains { $0.contains("no longer follows") } && (b.layer("L.icon", 0, 0)["vitro"] as? [String: Any])?["link"] == nil, "a linked layer's link goes: \(unlinked)")
+
+        // Refused, and nothing written.
+        let untouched = b.data("S.icon")
+        for (bad, code) in [(["align", "--layer", "a"], 2), (["align", "sideways", "--layer", "a"], 2), (["align", "left", "right", "--layer", "a"], 2), (["align", "left"], 2), (["align", "left", "--layer", "a", "--to", "b"], 2),
+                            (["distribute", "--group", "G"], 2), (["distribute", "horizontal", "--layer", "a", "--layer", "b"], 3), (["distribute", "horizontal", "--group", "G", "--by", "eye"], 2),
+                            (["flip", "--layer", "a"], 2), (["rotate", "--layer", "a"], 2), (["rotate", "much", "--layer", "a"], 2), (["rotate", "10", "--to", "20", "--layer", "a"], 2), (["rotate", "--to", "20", "--group", "G"], 2),
+                            (["replace", "--layer", "a"], 2), (["replace", "none.svg", "--layer", "a"], 3), (["replace", "b.svg"], 2), (["replace", "b.svg", "--layer", "a", "--appearance", "default"], 2)] as [([String], Int32)] {
+            let c = b.vitroList([bad[0], "S.icon"] + bad.dropFirst() + ["--in-place"]).code
+            b.check(c == code && b.data("S.icon") == untouched, "\(bad.joined(separator: " ")): exit \(c), nothing written")
+        }
+        b.check(b.vitro("align", "S.icon", "center", "middle", "--layer", "disc", "--in-place").json["path"] is NSNull && b.data("S.icon") == untouched, "already there: nothing written")
+        b.check(b.vitro("rotate", "S.icon", "10", "--group", "G", "--dry-run", "--in-place").code == 0 && b.data("S.icon") == untouched, "--dry-run writes nothing")
+
+        // The Arrange menu, through Store.
+        let store = Store()
+        if let doc = try? IconFile.read(b.file("S.icon")) {
+            store.document = doc
+            let box = { (n: String) -> [Double] in
+                let d = store.document
+                for g in d.groups { for l in g.layers where l.name == n { let f = d.drawnFrame(of: l, in: g); return [f.minX, f.minY, f.width, f.height] } }
+                return []
+            }
+            let g = doc.groups.first { $0.name == "G" }!
+            store.selection = .group(g.id)
+            store.align(.right)
+            store.distribute(.verticalCenters)
+            b.check(close(box("a"), [550, 200, 200, 100]) && close(box("b"), [650, 387.5, 100, 200]), "the app: a group aligned and distributed")
+            store.selection = .layer(g.layers.first { $0.name == "a" }!.id)
+            store.align(.left)
+            store.flip(horizontal: false)
+            store.rotate(by: 90)
+            let a = store.document.groups.flatMap(\.layers).first { $0.name == "a" }!
+            b.check(a.rotation == -90 && a.flipped == true && close(box("a"), [50, 150, 100, 200]), "the app: a layer aligned, flipped and turned: \(a.rotation ?? 0)° \(box("a"))")
+        } else { b.check(false, "reading S.icon") }
+
+        if CLI.ictoolPath() != nil {
+            b.vitro("rotate", "S.icon", "25", "--group", "G", "-o", "V.icon")
+            for icon in ["V.icon", "R2.icon"] { b.check(b.vitro("verify", icon, "--size", "512").code == 0, "\(icon): actool compiles it and ictool draws it as Vitro does") }
+        }
+        b.finish()
+    }
 }

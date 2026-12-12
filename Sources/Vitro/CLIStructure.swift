@@ -191,7 +191,7 @@ extension CLI {
 
     /// The groups, or the layers, that --group and --layer (each repeatable) name. With --layer, one --group says where
     /// its layers are.
-    private static func items(_ o: Options, in doc: SceneDocument, _ verb: String) throws -> (groups: [UUID], layers: [UUID]) {
+    static func items(_ o: Options, in doc: SceneDocument, _ verb: String) throws -> (groups: [UUID], layers: [UUID]) {
         let groups = o.values("group"), layers = o.values("layer")
         guard !groups.isEmpty || !layers.isEmpty else { throw Failure.usage("\(verb) what? --layer L or --group G (both can be repeated)") }
         guard layers.isEmpty || groups.count < 2 else { throw Failure.usage("with --layer, one --group; for layers of several groups write --layer “Group/Layer”") }
@@ -254,7 +254,7 @@ extension CLI {
     }
 
     /// Says what was made of `items`, the icon's new outline and its problems, and writes it unless --dry-run.
-    private static func finish(_ doc: SceneDocument, _ o: Options, _ out: URL, _ inPlace: Bool, _ verb: String?, _ items: [Selection], _ notes: [String], _ r: Report) throws {
+    static func finish(_ doc: SceneDocument, _ o: Options, _ out: URL, _ inPlace: Bool, _ verb: String?, _ items: [Selection], _ notes: [String], _ r: Report) throws {
         if let verb {
             for i in items { r.say("\(verb) \(title(i, doc))") }
             r.json["items"] = items.compactMap { i -> [String: Any]? in

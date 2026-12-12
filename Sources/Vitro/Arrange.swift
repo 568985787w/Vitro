@@ -213,33 +213,13 @@ extension Store {
 
     func align(_ edge: AlignEdge) {
         var doc = document
-        func shift(_ f: CGRect, to box: CGRect) -> CGSize {
-            switch edge {
-            case .left: CGSize(width: box.minX - f.minX, height: 0)
-            case .center: CGSize(width: box.midX - f.midX, height: 0)
-            case .right: CGSize(width: box.maxX - f.maxX, height: 0)
-            case .top: CGSize(width: 0, height: box.minY - f.minY)
-            case .middle: CGSize(width: 0, height: box.midY - f.midY)
-            case .bottom: CGSize(width: 0, height: box.maxY - f.maxY)
-            }
-        }
         switch selection {
         case .layer(let id):
-            guard let (gi, li) = doc.indices(ofLayer: id) else { return }
-            let d = shift(doc.drawnFrame(of: doc.groups[gi].layers[li], in: doc.groups[gi]), to: CGRect(origin: .zero, size: doc.canvas))
-            let s = doc.groups[gi].scale
-            doc.groups[gi].layers[li].x += d.width / s
-            doc.groups[gi].layers[li].y += d.height / s
+            doc.align([id], edge, to: CGRect(origin: .zero, size: doc.canvas))
         case .group(let id):
             guard let gi = doc.groupIndex(id) else { return }
-            let g = doc.groups[gi]
-            let visible = g.layers.indices.filter { g.layers[$0].visible }
-            let box = visible.map { doc.drawnFrame(of: g.layers[$0], in: g) }.reduce(CGRect.null) { $0.union($1) }
-            for li in visible {
-                let d = shift(doc.drawnFrame(of: g.layers[li], in: g), to: box)
-                doc.groups[gi].layers[li].x += d.width / g.scale
-                doc.groups[gi].layers[li].y += d.height / g.scale
-            }
+            let visible = doc.groups[gi].layers.filter(\.visible).map(\.id)
+            doc.align(visible, edge, to: doc.drawnBox(visible))
         default:
             return
         }
@@ -249,34 +229,7 @@ extension Store {
     func distribute(_ how: Distribution) {
         guard case .group(let id) = selection, let gi = document.groupIndex(id) else { return }
         var doc = document
-        let g = doc.groups[gi]
-        let horizontal = how == .horizontalSpace || how == .horizontalCenters
-        var items = g.layers.indices.filter { g.layers[$0].visible }.map { ($0, doc.drawnFrame(of: g.layers[$0], in: g)) }
-        guard items.count >= 3 else { return }
-        items.sort { horizontal ? $0.1.midX < $1.1.midX : $0.1.midY < $1.1.midY }
-        let first = items.first!.1, last = items.last!.1
-        var targets: [CGFloat] = []   // new min edge (space) or centre (centres) per item, in order
-        switch how {
-        case .horizontalCenters, .verticalCenters:
-            let a = horizontal ? first.midX : first.midY, b = horizontal ? last.midX : last.midY
-            targets = items.indices.map { a + (b - a) * CGFloat($0) / CGFloat(items.count - 1) }
-        case .horizontalSpace, .verticalSpace:
-            let span = horizontal ? last.maxX - first.minX : last.maxY - first.minY
-            let sizes = items.map { horizontal ? $0.1.width : $0.1.height }
-            let gap = (span - sizes.reduce(0, +)) / CGFloat(items.count - 1)
-            var edge = horizontal ? first.minX : first.minY
-            for s in sizes { targets.append(edge); edge += s + gap }
-        }
-        for (k, (li, f)) in items.enumerated() {
-            let current: CGFloat = switch how {
-            case .horizontalCenters: f.midX
-            case .verticalCenters: f.midY
-            case .horizontalSpace: f.minX
-            case .verticalSpace: f.minY
-            }
-            let d = targets[k] - current
-            if horizontal { doc.groups[gi].layers[li].x += d / g.scale } else { doc.groups[gi].layers[li].y += d / g.scale }
-        }
+        doc.distribute(doc.groups[gi].layers.filter(\.visible).map(\.id), how)
         document = doc
     }
 

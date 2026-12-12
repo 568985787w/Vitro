@@ -105,6 +105,13 @@ groups:
 vitro move Sun.icon --group Hills --front --in-place
 ```
 
+`vitro replace` changes a layer's image, in every appearance or only in Dark or
+Mono. `vitro align`, `distribute`, `flip` and `rotate` arrange layers:
+
+```bash
+vitro align Sun.icon center middle --group Sun --together --in-place
+```
+
 ### Install the agent skill
 
 ```bash

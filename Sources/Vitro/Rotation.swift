@@ -293,10 +293,7 @@ extension Store {
     func flip(horizontal: Bool) {
         editLayers(selectedLayerIDs) { l in
             guard LayerRotation.rotatable(l) else { return }
-            let a = l.rotation ?? 0
-            let n = LayerRotation.normalized(horizontal ? -a : 180 - a)
-            l.rotation = abs(n) < 1e-9 ? nil : n
-            l.flipped = l.flipped == true ? nil : true
+            l.flip(horizontal: horizontal)
         }
     }
 
@@ -304,8 +301,7 @@ extension Store {
     func rotate(by degrees: Double) {
         editLayers(selectedLayerIDs) { l in
             guard LayerRotation.rotatable(l) else { return }
-            let a = LayerRotation.normalized((l.rotation ?? 0) + degrees)
-            l.rotation = abs(a) < 1e-9 ? nil : a
+            l.turn(by: degrees)
         }
     }
 }

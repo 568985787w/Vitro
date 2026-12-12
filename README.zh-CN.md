@@ -76,6 +76,12 @@ vitro set Sun.icon fill=system-dark --appearance dark --in-place
 vitro move Sun.icon --group Hills --front --in-place
 ```
 
+`vitro replace` 用来更换图层的图片，可以在所有外观中更换，也可以只更换深色或单色外观。`vitro align`、`distribute`、`flip` 和 `rotate` 用来排列图层：
+
+```bash
+vitro align Sun.icon center middle --group Sun --together --in-place
+```
+
 ### 安装 agent skill
 
 ```bash
