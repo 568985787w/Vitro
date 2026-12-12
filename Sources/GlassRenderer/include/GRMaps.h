@@ -15,7 +15,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSInteger output;         // texture id written; 0: none
 @property (nonatomic, readonly) NSInteger width, height;
 @property (nonatomic, readonly) NSUInteger pixelFormat;   // MTLPixelFormat
-/// The written pixels, tightly packed rows; only for RGBA16Float (115), BGRA8Unorm (80) and R8Unorm (10) outputs.
+/// The written pixels, tightly packed rows; only for RGBA16Float (115), RGB10A2Unorm (90), BGRA8Unorm (80) and
+/// R8Unorm (10) outputs.
 @property (nonatomic, readonly, nullable) NSData *pixels;
 @end
 

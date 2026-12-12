@@ -67,6 +67,7 @@ static NSUInteger bytesPerPixel(MTLPixelFormat f) {
     switch (f) {
         case MTLPixelFormatRGBA16Float: return 8;
         case MTLPixelFormatBGRA8Unorm: return 4;
+        case MTLPixelFormatRGB10A2Unorm: return 4;   // the glass maps at 256 px
         case MTLPixelFormatR8Unorm: return 1;
         default: return 0;   // structure only
     }

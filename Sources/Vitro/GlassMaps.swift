@@ -21,6 +21,9 @@ import GlassRenderer
 /// - With the renderer's old insetting (Vitro turns it off: `useLegacyInsetting`), the maps were about 0.81 of the
 ///   canvas; the placement below follows the map's own size, so both work.
 ///
+/// - At 256 px (257 is already as above; less was not measured) the renderer saves memory: the maps are RGB10A2 (ten bits a channel,
+///   alpha two) and the shapes and fields before them an undocumented format, 550; the passes are otherwise the same.
+///
 /// The passes are recognised by their shape (formats and which texture feeds which), not by shader names, which are
 /// hashes that change with the system.
 enum GlassMaps {
@@ -51,7 +54,7 @@ enum GlassMaps {
         let passes: Int
     }
 
-    static let rgba16Float: UInt = 115, bgra8: UInt = 80, rg16Float: UInt = 65, r8: UInt = 10
+    static let rgba16Float: UInt = 115, rgb10a2: UInt = 90, packedWide: UInt = 550, bgra8: UInt = 80, rg16Float: UInt = 65, r8: UInt = 10
 
     /// Swaps Metal's methods for recording ones (GRMaps): only `vitro maps` calls this, before it renders anything.
     static func install() throws {
@@ -81,7 +84,7 @@ enum GlassMaps {
     static func identify(_ r: GRFinalizeRecord) throws -> Capture {
         let passes = r.passes
         if getenv("VITRO_MAPSLOG") != nil {   // the pass structure, to see what changed after a system update
-            let names: [UInt: String] = [rgba16Float: "RGBA16F", bgra8: "BGRA8", rg16Float: "RG16F", r8: "R8", 25: "R16F"]
+            let names: [UInt: String] = [rgba16Float: "RGBA16F", rgb10a2: "RGB10A2", bgra8: "BGRA8", rg16Float: "RG16F", r8: "R8", 25: "R16F"]
             for p in passes {
                 if let dir = getenv("VITRO_MAPSDUMP").map({ String(cString: $0) }), let d = p.pixels {
                     try? d.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(p.index)_\(p.pixelFormat)_\(p.width)x\(p.height).bin"))
@@ -93,15 +96,32 @@ enum GlassMaps {
         var foundOutputs: [Int] = []   // the texture each of `found` was written to
         var open = 0   // found[open...]: maps whose group's edge blur hasn't started, which a merge may still join
         var written = Set<Int>()   // every texture drawn into so far
-        // A distance field's result: an RGBA16F pass that reads the RG16F one just before it. A group's layers each get
+        // A distance field's result: an RGBA16F (or packed) pass that reads the RG16F one just before it. A group's layers each get
         // one (Image Capture's two-layer platter: two, then a pass merging them).
         var fields = Set<Int>()
         let mapW = Int(r.pixelSize.width) + 2, mapH = Int(r.pixelSize.height) + 2
-        func decode(_ data: Data) -> [Float] { data.withUnsafeBytes { Array($0.bindMemory(to: Float16.self)).map(Float.init) } }
+        func isWide(_ p: GRCapturedPass) -> Bool { [rgba16Float, rgb10a2, packedWide].contains(p.pixelFormat) }
+        /// A map's pixels, when they were kept whole (format 550's are not).
+        func mapPixels(_ p: GRCapturedPass) -> Data? {
+            guard let data = p.pixels, data.count == p.width * p.height * (p.pixelFormat == rgb10a2 ? 4 : 8) else { return nil }
+            return data
+        }
+        func decode(_ p: GRCapturedPass, _ data: Data) -> [Float] {
+            data.withUnsafeBytes { raw in
+                guard p.pixelFormat == rgb10a2 else { return raw.bindMemory(to: Float16.self).map(Float.init) }
+                var out: [Float] = []
+                out.reserveCapacity(p.width * p.height * 4)
+                for v in raw.bindMemory(to: UInt32.self) {   // red in the lowest bits
+                    out.append(Float(v & 1023) / 1023); out.append(Float(v >> 10 & 1023) / 1023)
+                    out.append(Float(v >> 20 & 1023) / 1023); out.append(Float(v >> 30) / 3)
+                }
+                return out
+            }
+        }
         for (k, p) in passes.enumerated() {
             defer { written.insert(p.output) }
             if p.pixelFormat == bgra8 || p.pixelFormat == r8 { open = found.count; continue }
-            if k > 0, p.pixelFormat == rgba16Float, passes[k - 1].pixelFormat == rg16Float,
+            if k > 0, isWide(p), passes[k - 1].pixelFormat == rg16Float,
                p.inputs.contains(NSNumber(value: passes[k - 1].output)) {
                 fields.insert(p.output)
                 continue
@@ -110,7 +130,7 @@ enum GlassMaps {
             // A smaller pass made from a field counts as one: at 1024 px Create ML's two-layer group fits each layer's
             // field into a texture its own size (passes 79 and 95), merges those (96) and only then draws the
             // canvas-sized map (97), which reads no field itself.
-            if p.pixelFormat == rgba16Float, !mapSized, p.inputs.contains(where: { fields.contains($0.intValue) }) {
+            if isWide(p), !mapSized, p.inputs.contains(where: { fields.contains($0.intValue) }) {
                 fields.insert(p.output)
                 continue
             }
@@ -126,8 +146,7 @@ enum GlassMaps {
             // but not the third group's, found after them; its groups have no edge-blur passes between). And it draws
             // into a new texture, a map or a field: iCloud's pass 121 at 1024 px reads its last two groups' maps into
             // the composite that passes 112–120 have drawn.
-            if p.pixelFormat == rgba16Float, mapSized,
-               let data = p.pixels, data.count == p.width * p.height * 8 {
+            if isWide(p), mapSized, let data = mapPixels(p) {
                 let read = Set(p.inputs.map(\.intValue))
                 let merged = foundOutputs.indices.filter { $0 >= open && read.contains(foundOutputs[$0]) }
                 let into = foundOutputs.indices.filter { $0 >= open && foundOutputs[$0] == p.output && !merged.contains($0) }
@@ -140,7 +159,7 @@ enum GlassMaps {
                    parts == Array((found.count - parts.count)..<found.count) {
                     fields.removeAll()
                     var m = found[parts[0]]
-                    m = Native(w: p.width, h: p.height, rgba: decode(data), edgeW: m.edgeW, edgeH: m.edgeH,
+                    m = Native(w: p.width, h: p.height, rgba: decode(p, data), edgeW: m.edgeW, edgeH: m.edgeH,
                                edgeChannels: m.edgeChannels, edge: m.edge)
                     for i in parts.reversed() { found.remove(at: i); foundOutputs.remove(at: i) }
                     found.insert(m, at: parts[0]); foundOutputs.insert(p.output, at: parts[0])
@@ -150,16 +169,16 @@ enum GlassMaps {
             }
             // The group's map: canvas-sized with a 1-pixel border (a watch icon's 1088 canvas: 1087 and a border),
             // made from the fields since the last one.
-            guard p.pixelFormat == rgba16Float, mapSized, !fields.isEmpty,
+            guard isWide(p), mapSized, !fields.isEmpty,
                   p.inputs.contains(where: { fields.contains($0.intValue) }),
-                  let data = p.pixels, data.count == p.width * p.height * 8 else { continue }
+                  let data = mapPixels(p) else { continue }
             fields.removeAll()
-            let rgba = decode(data)
+            let rgba = decode(p, data)
             // The edge blur ends the chain of small passes that follows: the first canvas-sized R8 or BGRA8 output,
             // before the next group's shape.
             var edge: GRCapturedPass?
             for e in passes[(k + 1)...] {
-                if e.pixelFormat == rgba16Float && e.inputs.isEmpty { break }
+                if isWide(e) && e.inputs.isEmpty { break }
                 if e.pixelFormat == r8 || e.pixelFormat == bgra8, e.width >= mapW - 8, e.height >= mapH - 8, e.pixels != nil { edge = e; break }
             }
             found.append(Native(w: p.width, h: p.height, rgba: rgba, edgeW: edge?.width ?? 0, edgeH: edge?.height ?? 0,

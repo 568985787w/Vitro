@@ -79,19 +79,25 @@ extension CLI {
 
         // vitro maps reads the renderer's GPU work, the part most likely to change with a system update: in its own
         // process, the test disc's shape map must be the disc (centre 512, 512, radius 300).
-        let (json, problem) = mapsInOwnProcess(icon, folder: work.appendingPathComponent("Maps"))
-        if let problem {
-            check("maps", "vitro maps reads the glass maps", false, problem)
-        } else if let groups = json?["groups"] as? [[String: Any]], let files = groups.first?["files"] as? [String: String],
-                  let shape = files["shape"], let m = GlassMaps.readGray(work.appendingPathComponent("Maps").appendingPathComponent(shape)) {
-            var area = 0.0, cx = 0.0, cy = 0.0
-            for y in 0..<m.h { for x in 0..<m.w { let v = Double(m.v[y * m.w + x]); area += v; cx += v * (Double(x) + 0.5); cy += v * (Double(y) + 0.5) } }
-            let off = area > 0 ? hypot(cx / area - 512, cy / area - 512) : .infinity
-            let areaErr = abs(area / (Double.pi * 300 * 300) - 1) * 100
-            check("maps", "vitro maps reads the glass maps", off < 0.5 && areaErr < 2,
-                  String(format: "the disc's shape map: centre off by %.2f px, area off by %.2f%%", off, areaErr))
-        } else {
-            check("maps", "vitro maps reads the glass maps", false, "no shape map for the test disc")
+        // At 256 px too, where the renderer uses other pixel formats.
+        for (id, size) in [("maps", 1024), ("maps-256", 256)] {
+            let label = "vitro maps reads the glass maps at \(size) px"
+            let folder = work.appendingPathComponent("Maps \(size)")
+            let (json, problem) = mapsInOwnProcess(icon, folder: folder, options: ["--size", String(size)])
+            if let problem {
+                check(id, label, false, problem)
+            } else if let groups = json?["groups"] as? [[String: Any]], let files = groups.first?["files"] as? [String: String],
+                      let shape = files["shape"], let m = GlassMaps.readGray(folder.appendingPathComponent(shape)) {
+                var area = 0.0, cx = 0.0, cy = 0.0
+                for y in 0..<m.h { for x in 0..<m.w { let v = Double(m.v[y * m.w + x]); area += v; cx += v * (Double(x) + 0.5); cy += v * (Double(y) + 0.5) } }
+                let k = Double(size) / 1024
+                let off = area > 0 ? hypot(cx / area - 512 * k, cy / area - 512 * k) : .infinity
+                let areaErr = abs(area / (Double.pi * 300 * 300 * k * k) - 1) * 100
+                check(id, label, off < 0.5 && areaErr < 2,
+                      String(format: "the disc's shape map: centre off by %.2f px, area off by %.2f%%", off, areaErr))
+            } else {
+                check(id, label, false, "no shape map for the test disc")
+            }
         }
 
         let pixelmator = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.pixelmator")
