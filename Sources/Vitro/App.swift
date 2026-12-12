@@ -1250,7 +1250,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first else { return }
-        if let store = Self.store { store.open(url) } else { Self.pending = url }
+        guard let store = Self.store else { Self.pending = url; return }
+        guard NSApp.modalWindow != nil else { store.open(url); return }
+        // A question or a panel is up: opened once it is answered (default mode does not run until then), and only the
+        // last file asked for. Opening now put another question on top of it for every file.
+        let waiting = Self.pending != nil
+        Self.pending = url
+        NSApp.activate()
+        guard !waiting else { return }
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated {
+                guard let url = Self.pending else { return }
+                Self.pending = nil
+                Self.store?.open(url)
+            }
+        }
     }
 
     // SwiftUI answers the Open Documents event itself by opening another WindowGroup window for each file (on top of

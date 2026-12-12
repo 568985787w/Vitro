@@ -870,6 +870,10 @@ extension SelfTest {
         run("square:512", .square512, ["--layer", "star"], ["--keep-center"])
         for e in RingEdge.allCases { run("circle:820", .circle820, ["--layer", "ring"], ["--ring-edge", e.rawValue]) }
 
+        // What the menu offers: a ring too, but not a highlight.
+        let menu = read("S.icon")
+        b.check(["star", "text", "ring"].allSatisfy { menu.canFit(.layer(layer(menu, $0).id)) } && !menu.canFit(.layer(layer(menu, "star Highlight").id)), "Fit to Grid is offered for layers and a ring, not for a highlight")
+
         // The numbers themselves, without the model's help.
         b.vitro("fit-grid", "S.icon", "square:512", "--group", "G", "-o", "N.icon")
         let n = read("N.icon"), g = n.groups.first { $0.name == "G" }!

@@ -242,7 +242,11 @@ extension SceneDocument {
         }
     }
 
-    func canFit(_ subject: FitSubject) -> Bool { fitItems(subject) != nil }
+    /// A concentric ring follows the icon's edge, but can be moved in or out to the grid's lines (`fittedToGrid`).
+    func canFit(_ subject: FitSubject) -> Bool {
+        if case .layer(let id) = subject, let (gi, li) = indices(ofLayer: id), groups[gi].layers[li].kind == .ring { return true }
+        return fitItems(subject) != nil
+    }
 
     /// The extent of what a fit measures (canvas units), and the farthest its edge reaches from that extent's centre.
     func fitExtent(_ subject: FitSubject) -> (box: CGRect, reach: CGFloat)? {
