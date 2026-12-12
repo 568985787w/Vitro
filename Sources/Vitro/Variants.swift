@@ -155,12 +155,16 @@ extension Styled {
     /// black SVG in Dark: base System Light, Dark "automatic" → System Light's grey, not the black artwork; base blue,
     /// System Dark, red or None likewise; Automatic everywhere stays the artwork's colours, and a Dark "none" is None).
     private func shown(_ key: String, _ chain: VariantChain) -> StyleValue? {
-        for c in chain.keys {
-            guard let value = variants?.specialized[c]?[key] else { continue }
-            if case .fill(let f) = value, f.kind == .automatic { continue }
-            return value
+        drawnVariant(key, chain).flatMap { variants?.specialized[$0]?[key] }
+    }
+
+    /// The variant that value is from (nil: the base). Unlike `source`, not one whose own fill is Automatic.
+    func drawnVariant(_ key: String, _ chain: VariantChain) -> String? {
+        chain.keys.first { c in
+            guard let value = variants?.specialized[c]?[key] else { return false }
+            if case .fill(let f) = value, f.kind == .automatic { return false }
+            return true
         }
-        return nil
     }
 
     /// Records where the fields changed since `old` (both showing `chain`) belong: see the top of this file.

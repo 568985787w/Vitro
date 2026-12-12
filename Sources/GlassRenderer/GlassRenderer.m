@@ -20,6 +20,7 @@ typedef void (*StepsSetter)(const intptr_t *, void * __attribute__((swift_contex
 - (void)setGradientStartPoint:(CGPoint)point;
 - (void)setGradientEndPoint:(CGPoint)point;
 - (void)setGradientType:(NSInteger)type;
+- (void)setAppearance:(NSString *)name;
 - (void)setCGColor:(CGColorRef)color;
 - (void)setScale:(double)value;
 - (void)setOpacity:(double)value;
@@ -271,6 +272,10 @@ static NSObject *GRLayerGradient(GRLayer *l) {
         [(id)fill setCGColor:clear]; CGColorRelease(clear);
     }
     [stack addLayer:fill]; // CoreUI expects an icon-plate fill first; the step mask leaves it out of the image
+    // A Dark plate is the icon's own Dark background only in a stack marked as Dark, as a compiled icon's Dark stack is.
+    // Unmarked, the renderer takes the icon for one without a Dark version and draws System Dark over any plate
+    // (against ictool: a red Dark background 55.20 → 0.14 grey levels, System Light 150.30 → 0.33).
+    if (scene.dark && plate.count > 0) [(id)stack setAppearance:@"NSAppearanceNameDarkAqua"];
 
     for (GRGroup *g in scene.groups) {
         NSObject *group = [[NSClassFromString(@"CUIMutableNamedIconLayerGroup") alloc] init];

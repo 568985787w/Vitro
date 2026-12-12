@@ -930,23 +930,35 @@ final class RenderEngine {
     /// over the layer like a layer fill. Light: an Automatic fill on an SVG that paints in light colours only
     /// (`Rasterizer.svgIsLight`; Vitro's shapes and text are white), or a fill of the layer's own whose colours are all
     /// light (`Rasterizer.isLight`: HSL lightness 0.85 in Display P3). A fill of None, bitmaps and coloured artwork keep
-    /// their colours. Audio MIDI Setup's white keys on its black fill stayed white there and turned black here.
+    /// their colours, and so does a layer with a Dark fill of its own. Audio MIDI Setup's white keys on its black fill
+    /// stayed white there and turned black here.
     static func appearanceRules(_ d: SceneDocument) -> SceneDocument {
         let chain = d.chain
-        guard d.icon != nil, d.appearance == .dark, !(d.source("fill", chain)?.hasSuffix("dark") ?? false) else { return d }
+        guard d.icon != nil, d.appearance == .dark else { return d }
         var out = d
+        if d.source("fill", chain)?.hasSuffix("dark") == true {
+            // A Dark fill of its own is the background, and layers keep their colours; one left Automatic is System Dark
+            // (measured), not the System Light that Automatic is in Default.
+            if d.background.isRootAutomatic { out.background = Fill(kind: .systemDark) }
+            return out
+        }
         out.background = Fill(kind: .systemDark)
         let colors = fillColors(d.background)
         guard !colors.isEmpty, colors.map(Rasterizer.lightness).reduce(0, +) / Double(colors.count) >= 0.2 else { return out }
         var fill = d.background
         fill.axis = nil
         for gi in out.groups.indices {
+            // A Dark opacity or blend mode of the layer's own, or of its group's, also keeps its colours (measured; a Dark
+            // visibility, glass or position does not, nor any other value of a group's).
+            let g = out.groups[gi]
+            guard !["opacity", "blend-mode"].contains(where: { g.source($0, chain)?.hasSuffix("dark") ?? false }) else { continue }
             for li in out.groups[gi].layers.indices {
                 let l = out.groups[gi].layers[li]
-                // A Dark opacity or blend mode of the layer's own also keeps its colours (measured; a Dark visibility,
-                // glass or position does not).
                 let own = { (key: String) in l.source(key, chain)?.hasSuffix("dark") ?? false }
                 guard !own("opacity"), !own("blend-mode") else { continue }
+                // So does a Dark fill of its own, light or not (an icon's white letters turned its background's red:
+                // 11.03 grey levels from ictool, now 0.3). One left Automatic draws the fill below it, which is replaced.
+                guard !(l.drawnVariant("fill", chain)?.hasSuffix("dark") ?? false) else { continue }
                 let light: Bool
                 var alpha = 1.0
                 switch l.fill.kind {
