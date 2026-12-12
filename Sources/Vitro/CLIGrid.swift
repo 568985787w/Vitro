@@ -28,7 +28,6 @@ extension CLI {
         }
         let url = outputURL(o.value("output") ?? o.positional.first, default: "Blueprint Grid.svg")
         guard url.pathExtension.lowercased() == "svg" else { throw Failure.usage("\(url.lastPathComponent): the output must end in .svg") }
-        try o.finish()
         let svg = BlueprintGrid.svg(spec).replacingOccurrences(of: "fill=\"#FFFFFF\"", with: "fill=\"\(color.uppercased())\"")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try svg.write(to: url, atomically: true, encoding: .utf8)

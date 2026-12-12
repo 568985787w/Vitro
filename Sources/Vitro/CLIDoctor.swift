@@ -7,7 +7,6 @@ import Metal
 /// the disc's glass maps.
 extension CLI {
     static func doctor(_ o: inout Options, _ r: Report) throws {
-        try o.finish()
         var checks: [[String: Any]] = []
         var failed = 0
         func check(_ id: String, _ label: String, _ ok: Bool, _ detail: String = "", required: Bool = true) {

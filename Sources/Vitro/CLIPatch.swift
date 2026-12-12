@@ -26,7 +26,6 @@ extension CLI {
         let force = o.flag("force")
         let (out, same) = try destination(o.value("output"), source: url, inPlace: false, suffix: " Patched", force: force)
         guard !same else { throw Failure.usage("patch writes a new .icon: -o must not be the original") }
-        try o.finish()
         try prepareIconOutput(out, force: force)
 
         let work = try scratchFolder("patch")

@@ -20,7 +20,6 @@ extension CLI {
         // --raw (the app's canvas overlay): per group one file of half floats, w × h × (height, x, y, edge blur),
         // instead of the PNGs.
         let raw = o.flag("raw")
-        try o.finish()
 
         // As Icon Composer and the system draw it: Vitro's own effects would split groups into pieces.
         doc = try plain(doc)

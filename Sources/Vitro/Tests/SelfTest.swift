@@ -1087,6 +1087,7 @@ enum SelfTest {
         if let input = value("--fillcheck"), let out = value("--fillout") { MainActor.assumeIsolated { runFillCheck(input, folder: out) }; return true }
         if let input = value("--framecheck"), let out = value("--frameout") { MainActor.assumeIsolated { IconFrame.runFrameCheck(input, folder: out) }; return true }
         if let input = value("--shapecheck"), let out = value("--shapeout") { MainActor.assumeIsolated { runShapeCheck(input, folder: out) }; return true }
+        if let input = value("--clioptionscheck"), let out = value("--clioptionsout") { MainActor.assumeIsolated { runCLIOptionsCheck(input, folder: out) }; return true }
         if let input = value("--splitcheck") { MainActor.assumeIsolated { runSplitCheck(input) }; return true }
         if let out = value("--cursorsheet") { MainActor.assumeIsolated { runCursorSheet(out) }; return true }
         if arguments.contains("--transformcheck") { MainActor.assumeIsolated { runTransformCheck() }; return true }

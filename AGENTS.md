@@ -10,7 +10,8 @@ draws them with the system's own icon renderer.
   `CGImage` comes out. Keep private API out of `Sources/Vitro`.
 - `Sources/Vitro`: the app and the `vitro` command line, one executable. The
   binary runs the CLI when its first argument is a command listed in
-  `CLI.commands` (`CLI.swift`); otherwise it starts the app.
+  `CLI.commands` (`CLI.swift`); otherwise it starts the app. The options each
+  command takes are listed in `CLIOptions.swift` and checked before it runs.
 - `Sources/Vitro/Tests`: the self-tests (see below).
 - `SimGlass`: the helper that draws iOS glass inside an iOS simulator runtime.
 - `Skills/app-icons`: the agent skill shipped with Vitro.

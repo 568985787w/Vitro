@@ -66,6 +66,7 @@ import GlassRenderer
         }
         let report = Report()
         do {
+            try checkArguments(command, options)   // before the command runs: it may write files
             switch command {
             case "version": version(report)
             case "render": try render(&options, report)
@@ -88,7 +89,6 @@ import GlassRenderer
             case "skill": try skill(&options, report)
             default: throw Failure.usage("unknown command “\(command)”. Try: vitro help")
             }
-            try options.finish()
         } catch let f as Failure {
             return fail(f, json: options.json)
         } catch {
@@ -116,7 +116,7 @@ import GlassRenderer
 
     // MARK: Arguments
 
-    /// `--name value`, `--flag`, `-o value` and the rest in order. Every option a command does not take is an error.
+    /// `--name value`, `--flag`, `-o value` and the rest in order. What each command takes is in `CLI.accepted`.
     struct Options {
         static let flags: Set<String> = ["json", "plain", "rtl", "overview", "icns", "force", "list", "subfolders", "mac-shadow",
                                          "month", "black", "red", "second-hand", "in-place", "help", "strict", "keep", "dry-run", "pixelmator", "maps", "raw", "keep-reference", "bake", "unlink",
@@ -125,7 +125,6 @@ import GlassRenderer
         private var values: [String: String] = [:]
         private var repeated: [String: [String]] = [:]   // every value of an option given more than once (--spot)
         private var given: Set<String> = []
-        private var used: Set<String> = ["json", "help"]
 
         init(_ args: [String]) throws {
             var i = 0
@@ -134,10 +133,15 @@ import GlassRenderer
                 if a == "-o" || a.hasPrefix("--") && a.count > 2 {
                     var name = a == "-o" ? "output" : String(a.dropFirst(2))
                     if let eq = name.firstIndex(of: "=") {
-                        let key = String(name[..<eq]), v = String(name[name.index(after: eq)...])
+                        var key = String(name[..<eq])
+                        let v = String(name[name.index(after: eq)...])
+                        if key == "out" { key = "output" }
+                        guard CLI.allOptions.contains(key) else { throw Failure.usage("there is no option --\(key) (vitro help)") }
+                        guard !Self.flags.contains(key) else { throw Failure.usage("--\(key) takes no value") }
                         values[key] = v; repeated[key, default: []].append(v); i += 1; continue
                     }
                     if name == "out" { name = "output" }
+                    guard CLI.allOptions.contains(name) else { throw Failure.usage("there is no option \(a) (vitro help)") }
                     if Self.flags.contains(name) { given.insert(name); i += 1; continue }
                     guard i + 1 < args.count else { throw Failure.usage("\(a) needs a value") }
                     values[name] = args[i + 1]
@@ -151,19 +155,16 @@ import GlassRenderer
         }
 
         var json: Bool { given.contains("json") }
-        mutating func flag(_ name: String) -> Bool { used.insert(name); return given.contains(name) }
-        mutating func value(_ name: String) -> String? { used.insert(name); return values[name] }
+        /// Every option given, by name.
+        var names: Set<String> { Set(values.keys).union(given) }
+        func flag(_ name: String) -> Bool { given.contains(name) }
+        func value(_ name: String) -> String? { values[name] }
         /// Every value given for a repeatable option, in order.
-        mutating func values(_ name: String) -> [String] { used.insert(name); return repeated[name] ?? [] }
-        mutating func number(_ name: String) throws -> Double? {
+        func values(_ name: String) -> [String] { repeated[name] ?? [] }
+        func number(_ name: String) throws -> Double? {
             guard let v = value(name) else { return nil }
             guard let d = Double(v) else { throw Failure.usage("--\(name) takes a number, not “\(v)”") }
             return d
-        }
-        /// After the command: options it did not read are mistakes (a typo would otherwise be ignored).
-        func finish() throws {
-            let unknown = Set(values.keys).union(given).subtracting(used)
-            if let u = unknown.sorted().first { throw Failure.usage("this command does not take --\(u == "output" ? "output (-o)" : u)") }
         }
     }
 
@@ -383,7 +384,6 @@ import GlassRenderer
         switch what.lowercased() {
         case "iconset", "icon-set", "set":
             let folder = outputURL(o.value("output"), default: name + " Icon Set")
-            try makeFolder(folder)
             var settings = ExportSettings()
             let list = try appearances(o.value("appearance"), default: Appearance.allCases)
             settings.custom = ""
@@ -413,6 +413,7 @@ import GlassRenderer
             default: throw Failure.usage("--direction is ltr, rtl or both")
             }
             if let t = o.value("tint") { settings.tint = try tint(t, doc: doc) }
+            try makeFolder(folder)
             let started = Date()
             let exporter = IconSetExporter()
             var finished: String?
@@ -596,6 +597,8 @@ import GlassRenderer
                 let found = matches(apps, query: query, title: \.0, also: \.1)
                 if list { listing(found.map { ($0.0, $0.1) }, r); return }
                 url = URL(fileURLWithPath: try pick(found, query: query, title: \.0, also: \.1, what: "app").1)
+            } else if o.positional.count > 1 {
+                throw Failure.usage("unexpected argument “\(o.positional[1])” (vitro help import)")
             }
             let source = try IconImport.source(for: url)
             let names = try IconImport.stackNames(source.catalog)

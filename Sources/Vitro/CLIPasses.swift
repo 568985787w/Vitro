@@ -19,7 +19,6 @@ extension CLI {
         let withMaps = o.flag("maps")
         let suffix = appearance == .default ? "" : "-" + cliName(appearance)
         let folder = outputURL(o.value("output"), default: name + suffix + " Passes")
-        try o.finish()
 
         let (shown, groups) = Passes.prepare(doc, appearance: appearance, platform: platform, tint: tint)
         let started = CFAbsoluteTimeGetCurrent()

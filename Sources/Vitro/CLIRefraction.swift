@@ -265,7 +265,6 @@ extension CLI {
         let folder = outputURL(o.value("output"), default: name + " Refraction")
         // --raw (the app's canvas overlay): per group one file of half floats, w × h × (x, y, T), instead of the PNGs.
         let raw = o.flag("raw")
-        try o.finish()
 
         doc = try plain(doc)
         let fileOrder = doc.groups.map(\.id)
