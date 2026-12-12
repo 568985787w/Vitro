@@ -22,28 +22,12 @@ extension CLI {
         for given in o.values("group") {
             let (name, files) = try groupFiles(given)
             var group = GroupModel(name: name)
-            for file in files.reversed() {
+            for file in files {
                 guard !file.path.hasPrefix(out.path + "/") else { throw Failure.usage("\(file.path) is inside the icon being made") }
-                let title = file.lastPathComponent
-                guard let size = Rasterizer.naturalSize(path: file.path), size.width > 0, size.height > 0 else {
-                    throw Failure(message: "\(title): not a picture Vitro can read")
-                }
-                if vector && file.pathExtension.lowercased() == "svg" {
-                    let made: (layers: [LayerModel], crossings: CrossingStyle)
-                    do { made = try doc.vectorLayers(file, icon: true) } catch { throw Failure(message: "\(title): \(error.localizedDescription)") }
-                    guard !made.layers.isEmpty else { throw Failure(message: "\(title) draws nothing") }
-                    group.layers += made.layers
-                    if group.crossingStyle != .overlap { group.crossings = made.crossings }
-                } else if link {
-                    do { group.layers.append(try doc.linkedImageLayer(file, icon: true)) } catch { throw Failure(message: "\(title): \(error.localizedDescription)") }
-                } else {
-                    group.layers.append(doc.imageLayer(file.path, name: file.deletingPathExtension().lastPathComponent, icon: true))
-                }
-                if size.width > doc.canvasWidth || size.height > doc.canvasHeight {
-                    notes.append(String(format: "%@ is %g × %g, larger than the %g pt canvas it is drawn on at scale 1 (vitro set … scale=%.3g)",
-                                        title, size.width, size.height, doc.canvasWidth, doc.canvasWidth / max(size.width, size.height)))
-                }
             }
+            let made = try layers(files, in: doc, vector: vector, link: link, &notes)
+            group.layers = made.layers
+            if let c = made.crossings { group.crossings = c }
             doc.groups.insert(group, at: 0)
         }
 
@@ -53,40 +37,78 @@ extension CLI {
         let made = try readIcon(out)
         r.say(out.path)
         r.json["path"] = out.path
-        r.json["groups"] = outline(made)
-        for (gi, g) in made.groups.reversed().enumerated() {
+        sayOutline(made, r)
+        sayNotes(notes, structureProblems(made, url: out), r)
+    }
+
+    /// The layers the files make (given top to bottom, returned bottom to top), and the crossings `vector` suggests.
+    static func layers(_ files: [URL], in doc: SceneDocument, vector: Bool, link: Bool, _ notes: inout [String]) throws -> (layers: [LayerModel], crossings: CrossingStyle?) {
+        var out: [LayerModel] = [], crossings: CrossingStyle?
+        for file in files.reversed() {
+            let title = file.lastPathComponent
+            guard let size = Rasterizer.naturalSize(path: file.path), size.width > 0, size.height > 0 else {
+                throw Failure(message: "\(title): not a picture Vitro can read")
+            }
+            do {
+                if vector && file.pathExtension.lowercased() == "svg" {
+                    let made = try doc.vectorLayers(file, icon: true)
+                    guard !made.layers.isEmpty else { throw Failure(message: "\(title) draws nothing") }
+                    out += made.layers
+                    if crossings != .overlap { crossings = made.crossings }
+                } else if link {
+                    out.append(try doc.linkedImageLayer(file, icon: true))
+                } else {
+                    out.append(doc.imageLayer(file.path, name: file.deletingPathExtension().lastPathComponent, icon: true))
+                }
+            } catch let e as Failure { throw e } catch { throw Failure(message: "\(title): \(error.localizedDescription)") }
+            if size.width > doc.canvasWidth || size.height > doc.canvasHeight {
+                notes.append(String(format: "%@ is %g × %g, larger than the %g pt canvas it is drawn on at scale 1 (vitro set … scale=%.3g)",
+                                    title, size.width, size.height, doc.canvasWidth, doc.canvasWidth / max(size.width, size.height)))
+            }
+        }
+        return (out, crossings)
+    }
+
+    /// The groups and layers with the numbers --group and --layer take.
+    static func sayOutline(_ doc: SceneDocument, _ r: Report) {
+        r.json["groups"] = outline(doc)
+        for (gi, g) in doc.groups.reversed().enumerated() {
             r.say("group \(gi) “\(g.name)”")
             for (li, l) in g.layers.reversed().enumerated() {
                 r.say("    layer \(li) “\(l.name)” \(l.kind.rawValue)" + (l.kind == .image ? " \(URL(fileURLWithPath: l.path).lastPathComponent)" : "")
                       + String(format: ", %g × %g", l.width, l.height) + (l.link.map { ", follows \($0.file)" } ?? ""))
             }
         }
-        let problems = structureProblems(made, url: out)
+    }
+
+    static func sayNotes(_ notes: [String], _ problems: [Problem], _ r: Report) {
         for n in notes { r.say("note: " + n) }
         for p in problems { r.say("\(p.severity.rawValue): \(p.message)" + (p.fix.map { "  (fix: \($0))" } ?? "")) }
         r.json["notes"] = notes
         r.json["problems"] = problems.map(\.json)
     }
 
+    /// A file given on the command line.
+    static func file(_ s: String) -> URL { URL(fileURLWithPath: (s as NSString).expandingTildeInPath).standardizedFileURL }
+    static func isFile(_ s: String) -> Bool {
+        var dir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: file(s).path, isDirectory: &dir) && !dir.boolValue
+    }
+
     /// `[NAME=]FILE[,FILE…]`. A path that exists as it stands is taken whole, whatever commas or = it holds.
     private static func groupFiles(_ given: String) throws -> (name: String, files: [URL]) {
-        func url(_ s: String) -> URL { URL(fileURLWithPath: (s as NSString).expandingTildeInPath).standardizedFileURL }
-        func exists(_ s: String) -> Bool {
-            var dir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: url(s).path, isDirectory: &dir) && !dir.boolValue
-        }
         var name: String?, list = given
-        if !exists(given), let eq = given.firstIndex(of: "=") {
+        if !isFile(given), let eq = given.firstIndex(of: "=") {
             name = String(given[..<eq])
             list = String(given[given.index(after: eq)...])
             guard name?.isEmpty == false else { throw Failure.usage("--group \(given): the group's name is missing before =") }
         }
-        let parts = exists(list) ? [list] : list.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        let parts = isFile(list) ? [list] : list.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
         for p in parts {
             guard !p.isEmpty else { throw Failure.usage("--group takes [NAME=]FILE[,FILE…], not “\(given)”") }
-            guard exists(p) else { throw Failure(message: "\(p): no such file") }
+            guard isFile(p) else { throw Failure(message: "\(p): no such file") }
         }
-        let files = parts.map(url)
+        let files = parts.map(file)
         return (name ?? files[0].deletingPathExtension().lastPathComponent, files)
     }
 

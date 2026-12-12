@@ -22,6 +22,11 @@ extension CLI {
     nonisolated static let accepted: [String: Accepted] = [
         "new": Accepted("output group background platform squares vector link force"),
         "set": Accepted("group layer unset list appearance platform dry-run " + written, arguments: nil),
+        "add": Accepted("group new-group above below front back vector link dry-run " + written, arguments: nil),
+        "remove": Accepted("layer group dry-run " + written),
+        "move": Accepted("layer group to new-group above below front back forward backward dry-run " + written),
+        "duplicate": Accepted("layer group name dry-run " + written),
+        "merge": Accepted("layer group name dry-run " + written),
         "render": Accepted("output appearance size platform generation plain rtl tint overview " + frameOptions),
         "export iconset": Accepted("output appearance sizes icns overview plain direction subfolders mac-shadow tint " + frameOptions, arguments: 2),
         "export svg-layers": Accepted("output", arguments: 2),

@@ -29,7 +29,7 @@ extension Store {
         if isMultiSelection {
             // Every selected group and layer, front first (as the sidebar lists them).
             let groups = document.groups.reversed().filter { selectedGroupIDs.contains($0.id) }.map { CopiedItem.group($0) }
-            let layers = Store.frontToBack(selectedLayerIDs, in: document).compactMap { id in
+            let layers = document.frontToBack(selectedLayerIDs).compactMap { id in
                 document.indices(ofLayer: id).map { CopiedItem.layer(document.groups[$0.group].layers[$0.layer]) }
             }
             guard let data = try? JSONEncoder().encode(groups + layers) else { return }
@@ -84,9 +84,8 @@ extension Store {
 
     private func paste(_ item: CopiedItem) {
         switch item {
-        case .group(var g):
-            g.id = UUID()
-            g.layers = g.layers.map { var l = $0; l.id = UUID(); return l }
+        case .group(let copied):
+            let g = copied.copied()
             let at = selectedGroupIndex.map { $0 + 1 } ?? document.groups.count
             document.groups.insert(g, at: at)
             expanded.insert(g.id)

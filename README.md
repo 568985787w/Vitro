@@ -98,6 +98,13 @@ vitro new Sun.icon --group Sun=sun.svg --group Hills=hills.svg --background "#FF
 vitro set Sun.icon fill=system-dark --appearance dark --in-place
 ```
 
+`vitro add`, `remove`, `move`, `duplicate` and `merge` change its layers and
+groups:
+
+```bash
+vitro move Sun.icon --group Hills --front --in-place
+```
+
 ### Install the agent skill
 
 ```bash

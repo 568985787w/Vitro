@@ -71,6 +71,8 @@ extension CLI {
         case .layer(let g, let l): try apply(styled, unset: unset, variant, to: &doc.groups[g].layers[l], root: doc.groups[g].layers[l].icon, target, &changes, &notes)
         }
         doc.showCurrent()
+        // Rings, edge highlights and intersections follow what they lie on, as after an edit in Vitro.
+        if changes.contains(where: { styleKey($0.key) == "position" }) { doc.settleFollowers() }
 
         let place = variant.isEmpty ? "" : " (\(StyleVariants.title(variant)))"
         for c in changes { r.say("\(title) \(c.key)\(place): \(c.before) → \(c.after)") }
@@ -83,10 +85,15 @@ extension CLI {
         guard !changes.isEmpty else { r.say("nothing to change: the values are already set"); return }
         if o.flag("dry-run") { r.say("dry run: nothing written"); return }
 
-        if !inPlace { try prepareIconOutput(out, force: o.flag("force")) }
+        try writeEdited(doc, out, inPlace: inPlace, force: o.flag("force"), r)
+    }
+
+    /// Writes an edited icon. One saved with Vitro's effects baked in gets them anew, as in Vitro (writing leaves the old
+    /// pictures out).
+    static func writeEdited(_ doc: SceneDocument, _ out: URL, inPlace: Bool, force: Bool, _ r: Report) throws {
+        if !inPlace { try prepareIconOutput(out, force: force) }
         try IconFile.write(doc, to: out)
         r.json["path"] = out.path
-        // An icon saved with Vitro's effects baked in gets them anew, as in Vitro (writing leaves the old pictures out).
         if doc.bakeEffects == true {
             let baked = try Residual.bake(doc, into: out, engine: RenderEngine())
             if let p = baked.problem {
@@ -108,17 +115,24 @@ extension CLI {
 
     /// --group and --layer: a name, a number counted from the top, or “Group/Layer”.
     private static func target(_ o: Options, in doc: SceneDocument) throws -> Target {
-        func find(_ value: String, _ names: [String], _ what: String) throws -> Int {
-            let hits = names.indices.filter { names[$0] == value }
-            let numbered = names.enumerated().map { "\(names.count - 1 - $0.offset) “\($0.element)”" }.reversed().joined(separator: ", ")
-            if hits.count > 1 { throw Failure.usage("more than one \(what) is named “\(value)”: use its number (\(numbered))") }
-            if let i = hits.first { return i }
-            if let n = Int(value), names.indices.contains(n) { return names.count - 1 - n }
-            throw Failure(message: "no \(what) “\(value)”" + (names.isEmpty ? "" : "; there are: \(numbered)"))
-        }
+        guard o.values("group").count < 2, o.values("layer").count < 2 else { throw Failure.usage("one --group and one --layer at a time") }
+        return try locate(group: o.value("group"), layer: o.value("layer"), in: doc)
+    }
+
+    /// The index in `names` (bottom to top) of a name or a number from the top.
+    static func find(_ value: String, _ names: [String], _ what: String) throws -> Int {
+        let hits = names.indices.filter { names[$0] == value }
+        let numbered = names.enumerated().map { "\(names.count - 1 - $0.offset) “\($0.element)”" }.reversed().joined(separator: ", ")
+        if hits.count > 1 { throw Failure.usage("more than one \(what) is named “\(value)”: use its number (\(numbered))") }
+        if let i = hits.first { return i }
+        if let n = Int(value), names.indices.contains(n) { return names.count - 1 - n }
+        throw Failure(message: "no \(what) “\(value)”" + (names.isEmpty ? "" : "; there are: \(numbered)"))
+    }
+
+    static func locate(group: String?, layer: String?, in doc: SceneDocument) throws -> Target {
         let groupNames = doc.groups.map(\.name)
-        let group = try o.value("group").map { try find($0, groupNames, "group") }
-        guard let layer = o.value("layer") else { return group.map { .group($0) } ?? .icon }
+        let group = try group.map { try find($0, groupNames, "group") }
+        guard let layer else { return group.map { .group($0) } ?? .icon }
         if let g = group { return .layer(g, try find(layer, doc.groups[g].layers.map(\.name), "layer")) }
         var hits: [(Int, Int)] = []
         for g in doc.groups.indices { for l in doc.groups[g].layers.indices where doc.groups[g].layers[l].name == layer { hits.append((g, l)) } }

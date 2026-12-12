@@ -1182,8 +1182,7 @@ final class Store: ObservableObject {
         let groups = Set(selectedGroupIDs), layers = Set(selectedLayerIDs)
         guard !groups.isEmpty || !layers.isEmpty else { return }
         var doc = document
-        doc.groups.removeAll { groups.contains($0.id) }
-        for gi in doc.groups.indices { doc.groups[gi].layers.removeAll { layers.contains($0.id) } }
+        doc.remove(groups: groups, layers: layers)
         document = doc
         selection = nil
     }
@@ -1192,20 +1191,16 @@ final class Store: ObservableObject {
         if isMultiSelection { duplicateAll(); return }
         switch selection {
         case .group(let id):
-            guard let gi = document.groupIndex(id) else { return }
-            var copy = document.groups[gi]
-            copy.id = UUID()
-            copy.layers = copy.layers.map { var l = $0; l.id = UUID(); return l }
-            document.groups.insert(copy, at: gi + 1)
-            expanded.insert(copy.id)
-            selection = .group(copy.id)
+            var doc = document
+            guard let copy = doc.duplicateGroup(id) else { return }
+            document = doc
+            expanded.insert(copy)
+            selection = .group(copy)
         case .layer(let id):
-            guard let (gi, li) = document.indices(ofLayer: id) else { return }
-            var copy = document.groups[gi].layers[li]
-            copy.id = UUID()
-            copy.x += 40; copy.y += 40
-            document.groups[gi].layers.insert(copy, at: li + 1)
-            selection = .layer(copy.id)
+            var doc = document
+            guard let copy = doc.duplicateLayer(id, offset: 40) else { return }
+            document = doc
+            selection = .layer(copy)
         default:
             return
         }

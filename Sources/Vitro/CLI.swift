@@ -9,7 +9,7 @@ import GlassRenderer
 // reads unless told to (--in-place), nor over an existing output (--force moves the old one to the Trash).
 
 @MainActor enum CLI {
-    static let commands = ["new", "set", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
+    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
 
     /// Runs the command named on the command line and exits; returns at once when there is none (the app starts).
     static func runIfRequested() {
@@ -71,6 +71,11 @@ import GlassRenderer
             case "version": version(report)
             case "new": try new(&options, report)
             case "set": try set(&options, report)
+            case "add": try add(&options, report)
+            case "remove": try remove(&options, report)
+            case "move": try move(&options, report)
+            case "duplicate": try duplicate(&options, report)
+            case "merge": try merge(&options, report)
             case "render": try render(&options, report)
             case "export": try export(&options, report)
             case "passes": try passes(&options, report)
@@ -122,7 +127,7 @@ import GlassRenderer
     struct Options {
         static let flags: Set<String> = ["json", "plain", "rtl", "overview", "icns", "force", "list", "subfolders", "mac-shadow",
                                          "month", "black", "red", "second-hand", "in-place", "help", "strict", "keep", "dry-run", "pixelmator", "maps", "raw", "keep-reference", "bake", "unlink",
-                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link"]
+                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward"]
         var positional: [String] = []
         private var values: [String: String] = [:]
         private var repeated: [String: [String]] = [:]   // every value of an option given more than once (--spot)
@@ -1220,6 +1225,11 @@ enum Help {
     Commands:
       new      an .icon from SVG and picture files: groups, background, platforms
       set      change an icon's, group's or layer's values (--list shows them), for every appearance or one
+      add      put SVG and picture files into an icon, in a group or a new one
+      remove   take layers or groups out
+      move     reorder layers or groups, move layers to another or a new group
+      duplicate  copy layers or groups in place
+      merge    SVG layers of one group into one SVG layer (the reverse of split)
       render   draw the icon in appearances, at a size, to PNG
       export   iconset (PNG sizes, .icns) · svg-layers (for Icon Composer) · car (actool's Assets.car) · grid (blueprint grid SVG)
       passes   the render split into layered PNGs for Pixelmator Pro (body, shadows, dark edges, highlights)
@@ -1280,6 +1290,44 @@ enum Help {
               --appearance dark or mono (Clear and Tinted) gives that appearance its own value, --platform watchos the
               watch; --unset drops it. All values are checked before anything is written. --dry-run only prints the changes.
               Default output: “X Edited.icon”.
+            """
+        case "add": return """
+            vitro add X.icon FILE… (--group G | --new-group NAME) [--above X | --below X | --front | --back]
+                      [--vector | --link] [-o out.icon | --in-place] [--force] [--dry-run]
+              Puts files into an icon as layers, in the order given, top to bottom, sized as vitro new does (--vector,
+              --link: see vitro help new). They go to the top of the group, or where --above or --below a layer of it,
+              --front or --back says. --new-group makes a group for them, on top of the others unless placed
+              (--above and --below then name a group). Default output: “X Edited.icon”.
+            """
+        case "remove": return """
+            vitro remove X.icon --layer L… | --group G… [-o out.icon | --in-place] [--force] [--dry-run]
+              Takes layers or whole groups out. A group left empty stays, as in Icon Composer. Layers that followed a
+              removed one (edge highlights, intersections, image fills) are listed.
+              G and L are names or numbers from the top, or --layer "Group/Layer", as in vitro set; repeat them for
+              several. Numbers count in the icon as it was. Default output: “X Edited.icon”.
+            """
+        case "move": return """
+            vitro move X.icon --layer L… [--to G | --new-group NAME] [--front | --back | --forward | --backward | --above X | --below X]
+            vitro move X.icon --group G… --front | --back | --forward | --backward | --above X | --below X
+                      [-o out.icon | --in-place] [--force] [--dry-run]
+              Reorders layers in their group, or moves them to another (--to; to its top unless placed). Several keep
+              their order and end up together. --new-group puts them in a new group with the settings of the group the
+              topmost came from, just above it unless placed. --group moves whole groups.
+              Layers keep their position values: when the new group has another position or scale they are drawn
+              elsewhere, and the output says by how much. Default output: “X Edited.icon”.
+            """
+        case "duplicate": return """
+            vitro duplicate X.icon --layer L… | --group G… [--name NAME] [-o out.icon | --in-place] [--force] [--dry-run]
+              A copy of each, just above its original and exactly over it, named “NAME copy” unless --name is given.
+              In a copied group, edge highlights, intersections and image fills follow the copied layers.
+              Default output: “X Edited.icon”.
+            """
+        case "merge": return """
+            vitro merge X.icon --layer L --layer L… | --group G [--name NAME] [-o out.icon | --in-place] [--force] [--dry-run]
+              Two or more SVG layers of one group (or, with --group, all of it) become one SVG image layer where the
+              topmost was: the reverse of vitro split. Shapes, text and vector layers can be merged too, bitmaps can't.
+              One layer has one fill: layers with the same fill keep it; otherwise solid fills are written into the
+              artwork, and gradient or image fills are lost. What is lost is listed. Default output: “X Edited.icon”.
             """
         case "render": return """
             vitro render X.icon [-o out.png | -o folder] [options]

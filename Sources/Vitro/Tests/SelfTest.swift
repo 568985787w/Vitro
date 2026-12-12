@@ -1090,6 +1090,7 @@ enum SelfTest {
         if let input = value("--clioptionscheck"), let out = value("--clioptionsout") { MainActor.assumeIsolated { runCLIOptionsCheck(input, folder: out) }; return true }
         if let out = value("--newcheck") { MainActor.assumeIsolated { runNewCheck(folder: out) }; return true }
         if let out = value("--setcheck") { MainActor.assumeIsolated { runSetCheck(folder: out) }; return true }
+        if let out = value("--structurecheck") { MainActor.assumeIsolated { runStructureCheck(folder: out) }; return true }
         if let out = value("--darkcheck") { MainActor.assumeIsolated { runDarkCheck(folder: out) }; return true }
         if let input = value("--splitcheck") { MainActor.assumeIsolated { runSplitCheck(input) }; return true }
         if let out = value("--cursorsheet") { MainActor.assumeIsolated { runCursorSheet(out) }; return true }

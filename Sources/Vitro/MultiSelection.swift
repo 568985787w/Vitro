@@ -75,89 +75,44 @@ extension Store {
 
     /// Moves layers into a group, before its `frontIndex`th layer (front first), keeping their order front to back.
     func moveLayers(_ ids: [UUID], toGroup gid: UUID, frontIndex: Int) {
+        let ordered = document.frontToBack(ids)
+        guard !ordered.isEmpty, document.groupIndex(gid) != nil else { return }
         var doc = document
-        let ordered = Self.frontToBack(ids, in: doc)
-        guard !ordered.isEmpty, let target = doc.groupIndex(gid) else { return }
-        // Where to insert, counted among the target's layers that stay.
-        let targetFront = Array(doc.groups[target].layers.reversed())
-        let before = targetFront.prefix(max(0, min(frontIndex, targetFront.count))).filter { !ordered.contains($0.id) }.count
-        var moved: [LayerModel] = []
-        for id in ordered {
-            guard let (gi, li) = doc.indices(ofLayer: id) else { continue }
-            moved.append(doc.groups[gi].layers.remove(at: li))
-        }
-        guard let ti = doc.groupIndex(gid) else { return }
-        var front = Array(doc.groups[ti].layers.reversed())
-        front.insert(contentsOf: moved, at: min(before, front.count))
-        doc.groups[ti].layers = front.reversed()
+        doc.moveLayers(ids, toGroup: gid, frontIndex: frontIndex)
         commit(doc)
         expanded.insert(gid)
-        select(moved.map { .layer($0.id) }, primary: selection)
+        select(ordered.map { .layer($0) }, primary: selection)
     }
 
     /// Moves layers into a new group placed `frontIndex`th among the groups (front first): below them all when it is
     /// the number of groups. The group takes the settings of the group the frontmost of them came from.
     func moveLayersToNewGroup(_ ids: [UUID], frontIndex: Int) {
+        let ordered = document.frontToBack(ids)
         var doc = document
-        let ordered = Self.frontToBack(ids, in: doc)
-        guard let first = ordered.first, let (sg, _) = doc.indices(ofLayer: first) else { return }
-        var group = doc.groups[sg]
-        group.id = UUID()
-        group.name = "Group"
-        group.overrides = []   // (crossings of the layers it had)
-        group.layers = []
-        // Placed among the groups as they are now (none is removed: a group left empty stays, as in Icon Composer).
-        let frontGroups = Array(doc.groups.reversed())
-        let anchor: UUID? = frontIndex < frontGroups.count ? frontGroups[max(0, frontIndex)].id : nil
-        var moved: [LayerModel] = []
-        for id in ordered {
-            guard let (gi, li) = doc.indices(ofLayer: id) else { continue }
-            moved.append(doc.groups[gi].layers.remove(at: li))
-        }
-        group.layers = moved.reversed()   // bottom to top
-        // Front first, inserted before `anchor` (above it in the stack): in the document, just after it.
-        if let anchor, let ai = doc.groupIndex(anchor) { doc.groups.insert(group, at: ai + 1) } else { doc.groups.insert(group, at: 0) }
+        guard let group = doc.moveLayersToNewGroup(ids, frontIndex: frontIndex) else { return }
         commit(doc)
-        expanded.insert(group.id)
-        select(moved.map { .layer($0.id) }, primary: selection)
+        expanded.insert(group)
+        select(ordered.map { .layer($0) }, primary: selection)
     }
 
     /// Moves groups to `frontIndex` among the groups (front first), keeping their order.
     func moveGroups(_ ids: [UUID], toFrontIndex frontIndex: Int) {
-        var doc = document
-        var front = Array(doc.groups.reversed())
-        let before = front.prefix(max(0, min(frontIndex, front.count))).filter { !ids.contains($0.id) }.count
-        let moved = front.filter { ids.contains($0.id) }
+        let moved = document.groups.reversed().map(\.id).filter(ids.contains)
         guard !moved.isEmpty else { return }
-        front.removeAll { ids.contains($0.id) }
-        front.insert(contentsOf: moved, at: min(before, front.count))
-        doc.groups = front.reversed()
+        var doc = document
+        doc.moveGroups(ids, toFrontIndex: frontIndex)
         commit(doc)
-        select(moved.map { .group($0.id) }, primary: selection)
+        select(moved.map { .group($0) }, primary: selection)
     }
 
     /// Duplicate with several selected: each selected group and layer gets a copy next to it (a layer's 40 points
     /// down and right, as one alone), and the copies are selected.
     func duplicateAll() {
         var doc = document
-        var made: [Selection] = []
-        for id in selectedGroupIDs {
-            guard let gi = doc.groupIndex(id) else { continue }
-            var copy = doc.groups[gi]
-            copy.id = UUID()
-            copy.layers = copy.layers.map { var l = $0; l.id = UUID(); return l }
-            doc.groups.insert(copy, at: gi + 1)
-            expanded.insert(copy.id)
-            made.append(.group(copy.id))
-        }
-        for id in selectedLayerIDs {
-            guard let (gi, li) = doc.indices(ofLayer: id) else { continue }
-            var copy = doc.groups[gi].layers[li]
-            copy.id = UUID()
-            copy.x += 40; copy.y += 40
-            doc.groups[gi].layers.insert(copy, at: li + 1)
-            made.append(.layer(copy.id))
-        }
+        let groups = selectedGroupIDs.compactMap { doc.duplicateGroup($0) }
+        let layers = selectedLayerIDs.compactMap { doc.duplicateLayer($0, offset: 40) }
+        expanded.formUnion(groups)
+        let made = groups.map { Selection.group($0) } + layers.map { Selection.layer($0) }
         commit(doc)
         select(made, primary: made.first)
     }
@@ -167,11 +122,5 @@ extension Store {
         commitUndo()
         document = doc
         commitUndo()
-    }
-
-    /// `ids` in the sidebar's order: front group first, front layer first.
-    static func frontToBack(_ ids: [UUID], in doc: SceneDocument) -> [UUID] {
-        let set = Set(ids)
-        return doc.groups.reversed().flatMap { $0.layers.reversed().map(\.id) }.filter { set.contains($0) }
     }
 }

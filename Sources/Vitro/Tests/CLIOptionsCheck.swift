@@ -38,6 +38,11 @@ extension SelfTest {
         let lines: [String: [String]] = [
             "new": ["new", "out.icon"],
             "set": ["set", "In.icon", "fill=#FF0000", "--in-place"],
+            "add": ["add", "In.icon", "a.svg", "--new-group", "N", "--in-place"],
+            "remove": ["remove", "In.icon", "--group", "0", "--in-place"],
+            "move": ["move", "In.icon", "--group", "0", "--back", "--in-place"],
+            "duplicate": ["duplicate", "In.icon", "--group", "0", "--in-place"],
+            "merge": ["merge", "In.icon", "--group", "0", "--in-place"],
             "render": ["render", "In.icon", "--size", "64", "-o", "out.png"],
             "export iconset": ["export", "iconset", "In.icon", "--sizes", "64", "-o", "out"],
             "export svg-layers": ["export", "svg-layers", "In.icon", "-o", "out"],

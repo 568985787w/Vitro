@@ -70,6 +70,12 @@ vitro new Sun.icon --group Sun=sun.svg --group Hills=hills.svg --background "#FF
 vitro set Sun.icon fill=system-dark --appearance dark --in-place
 ```
 
+`vitro add`、`remove`、`move`、`duplicate` 和 `merge` 用来增删和调整图层与组：
+
+```bash
+vitro move Sun.icon --group Hills --front --in-place
+```
+
 ### 安装 agent skill
 
 ```bash

@@ -234,4 +234,151 @@ extension SelfTest {
         }
         b.finish()
     }
+
+    /// `--structurecheck folder`: `vitro add`, `remove`, `move`, `duplicate` and `merge`, and what a copied group's layers
+    /// refer to. Headless.
+    @MainActor static func runStructureCheck(folder: String) {
+        let b = Bench(folder, "structure")
+        for n in ["a", "b", "c", "d"] { try? Bench.svg("<circle cx=\"200\" cy=\"200\" r=\"150\" fill=\"#3366CC\"/>", 400).write(to: b.file(n + ".svg"), atomically: true, encoding: .utf8) }
+        guard b.vitro("new", "S.icon", "--group", "One=a.svg,b.svg,c.svg", "--group", "Two=disc.svg,photo.png").code == 0,
+              b.vitro("set", "S.icon", "--group", "One", "--in-place", "translucency=0.7", "shadow=chromatic:0.4").code == 0,
+              b.vitro("set", "S.icon", "--layer", "One/b", "--in-place", "opacity=0.4", "--appearance", "dark").code == 0,
+              b.vitro("set", "S.icon", "--layer", "One/b", "--in-place", "position=30,-20", "fill=#FF0000").code == 0 else { print("FAIL setting up"); exit(3) }
+
+        func groups(_ icon: String) -> [[String: Any]] { b.root(icon)["groups"] as? [[String: Any]] ?? [] }
+        func outline(_ icon: String) -> String {
+            groups(icon).map { "\($0["name"] ?? "")(" + ($0["layers"] as? [[String: Any]] ?? []).map { "\($0["name"] ?? "")" }.joined(separator: ",") + ")" }.joined(separator: " ")
+        }
+        func layers(_ icon: String) -> [String: [String: Any]] {
+            groups(icon).flatMap { $0["layers"] as? [[String: Any]] ?? [] }.reduce(into: [:]) { $0["\($1["name"] ?? "")"] = $1 }
+        }
+        func settings(_ g: [String: Any]?) -> [String: Any] { (g ?? [:]).filter { $0.key != "layers" && $0.key != "name" } }
+        let start = "One(a,b,c) Two(disc,photo)"
+        b.check(outline("S.icon") == start, "the icon to start from: \(outline("S.icon"))")
+
+        /// One command on the same icon each time: its outline, and every layer and group that was there unchanged.
+        func run(_ args: [String], _ expected: String, gone: Set<String> = [], code: Int32 = 0) {
+            let out = "\(UUID().uuidString).icon"
+            let r = b.vitroList([args[0], "S.icon"] + args.dropFirst() + ["-o", out])
+            let was = layers("S.icon"), now = layers(out)
+            let same = was.allSatisfy { gone.contains($0.key) ? now[$0.key] == nil : Self.same(now[$0.key], $0.value) }
+            let kept = groups("S.icon").allSatisfy { g in groups(out).first { $0["name"] as? String == g["name"] as? String }.map { Self.same(settings($0), settings(g)) } ?? gone.contains("\(g["name"] ?? "")") }
+            b.check(r.code == code && outline(out) == expected && same && kept,
+                    "\(args.joined(separator: " ")) → \(outline(out))\(same && kept ? "" : ", something else changed") \(r.json["error"] ?? "")")
+        }
+        run(["move", "--layer", "a", "--backward"], "One(b,a,c) Two(disc,photo)")
+        run(["move", "--layer", "a", "--back"], "One(b,c,a) Two(disc,photo)")
+        run(["move", "--layer", "c", "--forward"], "One(a,c,b) Two(disc,photo)")
+        run(["move", "--layer", "c", "--front"], "One(c,a,b) Two(disc,photo)")
+        run(["move", "--layer", "a", "--below", "b"], "One(b,a,c) Two(disc,photo)")
+        run(["move", "--layer", "c", "--above", "b"], "One(a,c,b) Two(disc,photo)")
+        run(["move", "--layer", "a", "--layer", "c", "--back"], "One(b,a,c) Two(disc,photo)")
+        run(["move", "--layer", "One/b", "--to", "Two"], "One(a,c) Two(b,disc,photo)")
+        run(["move", "--group", "0", "--layer", "1", "--to", "1", "--below", "disc"], "One(a,c) Two(disc,b,photo)")
+        run(["move", "--layer", "a", "--layer", "disc", "--new-group", "New"], "New(a,disc) One(b,c) Two(photo)")
+        run(["move", "--layer", "photo", "--new-group", "New", "--back"], "One(a,b,c) Two(disc) New(photo)")
+        run(["move", "--group", "One", "--back"], "Two(disc,photo) One(a,b,c)")
+        run(["move", "--group", "Two", "--above", "One"], "Two(disc,photo) One(a,b,c)")
+        run(["remove", "--layer", "a", "--layer", "Two/photo"], "One(b,c) Two(disc)", gone: ["a", "photo"])
+        run(["remove", "--layer", "disc", "--layer", "photo"], "One(a,b,c) Two()", gone: ["disc", "photo"])
+        run(["remove", "--group", "0"], "Two(disc,photo)", gone: ["One", "a", "b", "c"])
+        run(["add", "d.svg", "--group", "Two"], "One(a,b,c) Two(d,disc,photo)")
+        run(["add", "d.svg", "--group", "One", "--below", "a"], "One(a,d,b,c) Two(disc,photo)")
+        run(["add", "d.svg", "--new-group", "New"], "New(d) One(a,b,c) Two(disc,photo)")
+        run(["add", "d.svg", "--new-group", "New", "--below", "One"], "One(a,b,c) New(d) Two(disc,photo)")
+        run(["duplicate", "--layer", "b"], "One(a,b copy,b,c) Two(disc,photo)")
+        run(["duplicate", "--layer", "b", "--name", "glow"], "One(a,glow,b,c) Two(disc,photo)")
+        run(["duplicate", "--group", "Two"], "One(a,b,c) Two copy(disc,photo) Two(disc,photo)")
+        run(["merge", "--layer", "b", "--layer", "c", "--name", "m"], "One(a,m) Two(disc,photo)", gone: ["b", "c"])
+
+        b.vitro("duplicate", "S.icon", "--layer", "b", "-o", "Copy.icon")
+        let strip = { (l: [String: Any]?) in (l ?? [:]).filter { $0.key != "name" } }
+        b.check(Self.same(strip(layers("Copy.icon")["b copy"]), strip(layers("S.icon")["b"])), "a copied layer has every value of its original, Dark's too")
+        b.vitro("move", "S.icon", "--layer", "c", "--new-group", "New", "-o", "New.icon")
+        b.check(Self.same(settings(groups("New.icon").first), settings(groups("S.icon").first)), "a new group has the settings of the one its layers came from")
+        b.vitro("add", "S.icon", "a.svg", "d.svg", "--new-group", "Files", "-o", "Files.icon")
+        b.check(outline("Files.icon") == "Files(a,d) " + start && b.assets("Files.icon").count == 7, "several files, top to bottom, one named as a file already there: \(outline("Files.icon")), \(b.assets("Files.icon").count) assets")
+
+        // Positions stay as they are written; being drawn elsewhere is said.
+        b.vitro("set", "S.icon", "--group", "Two", "scale=0.5", "position=100,0", "-o", "Off.icon")
+        let notes = b.vitro("move", "Off.icon", "--layer", "a", "--to", "Two", "--in-place").json["notes"] as? [String] ?? []
+        b.check(notes.count == 1 && notes[0].contains("100.0, 0.0") && notes[0].contains("400.0 → 200.0"), "to a group placed elsewhere: \(notes)")
+
+        // Split and merged again: the same picture.
+        b.vitro("new", "P.icon", "--group", "G=two, parts.svg")
+        b.vitro("split", "P.icon", "-o", "Split.icon")
+        let merge = b.vitro("merge", "Split.icon", "--group", "G", "-o", "Merged.icon")
+        b.vitro("render", "P.icon", "--size", "512", "-o", "p.png"); b.vitro("render", "Merged.icon", "--size", "512", "-o", "m.png")
+        func pixels(_ f: String) -> [UInt8] {
+            guard let im = Rasterizer.load(path: b.file(f).path) else { return [] }
+            var d = [UInt8](repeating: 0, count: im.width * im.height * 4)
+            let ctx = CGContext(data: &d, width: im.width, height: im.height, bitsPerComponent: 8, bytesPerRow: im.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            ctx?.draw(im, in: CGRect(x: 0, y: 0, width: im.width, height: im.height))
+            return d
+        }
+        let (p, m) = (pixels("p.png"), pixels("m.png"))
+        let most = zip(p, m).map { abs(Int($0) - Int($1)) }.max() ?? 255
+        b.check(merge.code == 0 && !p.isEmpty && p.count == m.count && most <= 2, "split, then merged: at most \(most) levels from the original")
+        b.vitro("new", "F.icon", "--group", "G=a.svg,b.svg")
+        b.vitro("set", "F.icon", "--layer", "a", "fill=linear:#FF0000,#0000FF", "--in-place")
+        let lost = b.vitro("merge", "F.icon", "--group", "G", "-o", "FM.icon").json["notes"] as? [String] ?? []
+        b.check(lost.contains { $0.contains("“a”") && $0.contains("fill") }, "a gradient that is lost is said: \(lost)")
+
+        // Refused, and nothing written.
+        let before = b.data("S.icon")
+        for (bad, code) in [(["move", "--layer", "a"], 2), (["move", "--layer", "a", "--above", "a"], 2), (["move", "--layer", "a", "--front", "--back"], 2), (["move", "--group", "One", "--to", "Two"], 2),
+                            (["move", "--layer", "a", "--layer", "disc", "--back"], 2), (["move", "--layer", "a", "--to", "Nope"], 3), (["move", "--layer", "a", "--to", "Two", "--forward"], 2),
+                            (["remove"], 2), (["remove", "--layer", "nope"], 3), (["remove", "--layer", "a", "--layer", "a"], 2), (["add", "d.svg"], 2), (["add", "--group", "One"], 2),
+                            (["add", "none.svg", "--group", "One"], 3), (["add", "d.svg", "--group", "One", "--new-group", "N"], 2), (["merge", "--layer", "a"], 2),
+                            (["merge", "--layer", "a", "--layer", "disc"], 3), (["merge", "--group", "Two"], 3), (["duplicate", "--group", "One", "--group", "Two", "--name", "x"], 2)] as [([String], Int32)] {
+            let c = b.vitroList([bad[0], "S.icon"] + bad.dropFirst() + ["--in-place"]).code
+            b.check(c == code && b.data("S.icon") == before, "\(bad.joined(separator: " ")): exit \(c), nothing written")
+        }
+        b.check(b.vitro("move", "S.icon", "--layer", "a", "--front", "--in-place").json["path"] is NSNull && b.data("S.icon") == before, "already there: nothing written")
+        b.check(b.vitro("remove", "S.icon", "--layer", "a", "--dry-run", "--in-place").code == 0 && b.data("S.icon") == before, "--dry-run writes nothing")
+
+        // A copied group's layers refer to each other, not to the originals (a highlight, an image fill, a crossing).
+        var g = GroupModel(name: "G"), s1 = LayerModel(name: "s1", kind: .shape, x: 400, y: 512), s2 = LayerModel(name: "s2", kind: .shape, x: 600, y: 512)
+        var h = LayerModel(name: "h", kind: .vector, x: 512, y: 512)
+        h.highlight = EdgeHighlight(sources: [s1.id])
+        s1.width = 300; s1.height = 300; s2.width = 300; s2.height = 300
+        s2.fill = Fill(kind: .image); s2.fill.imageLayer = s1.id
+        g.layers = [s1, s2, h]
+        g.overrides = [CrossingOverride(a: s1.id, b: s2.id, x: 500, y: 512, state: .flipped)]
+        let c = g.copied(), ids = c.layers.map(\.id)
+        b.check(Set(ids).isDisjoint(with: g.layers.map(\.id)) && c.id != g.id && c.layers[2].highlight?.sources == [ids[0]] && c.layers[1].fill.imageLayer == ids[0]
+                && c.overrides.first?.a == ids[0] && c.overrides.first?.b == ids[1], "a copied group's layers refer to the copies")
+        var doc = IconFile.newDocument()
+        doc.groups = [g]
+        doc.settleFollowers()
+        try? IconFile.write(doc, to: b.file("H.icon"))
+        let gone = b.vitro("remove", "H.icon", "--layer", "s1", "--in-place").json["notes"] as? [String] ?? []
+        b.check(gone.contains { $0.contains("“h”") && $0.contains("edge highlight") } && gone.contains { $0.contains("“s2”") && $0.contains("fill") }, "removing a layer others follow: \(gone)")
+
+        // The same edits from the sidebar and menus, through Store.
+        let store = Store()
+        store.document = doc
+        let names = { store.document.groups.reversed().map { "\($0.name)(" + $0.layers.reversed().map(\.name).joined(separator: ",") + ")" }.joined(separator: " ") }
+        let source = { (g: Int) in store.document.groups[g].layers.first { $0.name == "h" }?.highlight?.sources ?? [] }
+        store.selection = .group(doc.groups[0].id)
+        store.duplicateSelection()
+        b.check(names() == "G(h,s2,s1) G(h,s2,s1)" && source(1) == [store.document.groups[1].layers[0].id] && source(0) == [store.document.groups[0].layers[0].id]
+                && store.selection == .group(store.document.groups[1].id), "Duplicate on a group in the app: \(names())")
+        store.deleteSelection()
+        b.check(names() == "G(h,s2,s1)" && store.selection == nil, "Delete: \(names())")
+        store.selection = .layer(doc.groups[0].layers[0].id)
+        store.duplicateSelection()
+        b.check(names() == "G(h,s2,s1,s1)" && store.document.groups[0].layers[1].x == 440, "Duplicate on a layer moves it 40 points: \(names())")
+        store.moveLayersToNewGroup([doc.groups[0].layers[0].id], frontIndex: 1)
+        b.check(names() == "G(h,s2,s1) Group(s1)" && store.document.groups[0].overrides.isEmpty, "dragged below the groups: \(names())")
+        store.moveLayers([doc.groups[0].layers[0].id], toGroup: doc.groups[0].id, frontIndex: 1)
+        store.moveGroups([store.document.groups[0].id], toFrontIndex: 0)
+        b.check(names() == "Group() G(h,s1,s2,s1)", "layers and groups dragged: \(names())")
+
+        if CLI.ictoolPath() != nil {
+            for icon in ["New.icon", "Merged.icon", "Copy.icon"] { b.check(b.vitro("verify", icon, "--size", "512").code == 0, "\(icon): actool compiles it and ictool draws it as Vitro does") }
+        }
+        b.finish()
+    }
 }

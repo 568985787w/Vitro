@@ -19,6 +19,11 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 |---|---|---|
 | `new` | Creates an .icon from SVG and picture files, one `--group [NAME=]FILE[,FILE…]` per group, groups and layers top to bottom | `--background FILL`, `--platform ios,macos`, `--squares unique`, `--link` so layers follow their files, `--vector` for Vitro vector layers |
 | `set` | Changes values of the icon, a group or a layer, named as in icon.json, for every appearance or one | `--group G`, `--layer L` (a name, or a number from the top), `KEY=VALUE…`, `--appearance dark` or `mono`, `--unset KEY`, `--list`, `--dry-run`; writes `X Edited.icon` (or `-o`, `--in-place`) |
+| `add` | Puts SVG and picture files into an icon as layers, top to bottom | `FILE…` with `--group G` or `--new-group NAME`, `--above X`, `--below X`, `--front`, `--back`, `--link`, `--vector` |
+| `remove` | Takes layers or groups out; lists what followed them | `--layer L`, `--group G` (both repeatable) |
+| `move` | Reorders layers or groups, or moves layers to another group | `--layer L` or `--group G` (repeatable), `--front`, `--back`, `--forward`, `--backward`, `--above X`, `--below X`, `--to G`, `--new-group NAME` |
+| `duplicate` | Copies layers or groups just above, and exactly over, their originals | `--layer L`, `--group G`, `--name NAME` |
+| `merge` | Makes one SVG layer of several in a group, the reverse of `split`; bitmaps can't be merged | `--layer L --layer L…` or `--group G`, `--name NAME` |
 | `render` | Draws the icon to PNG | `--appearance all --overview -o out/`, `--size 64`, `--platform watchos`, `--generation 26`, `--plain` for the system's rendering, `--rtl`, `--tint POS,STR`, `--no-shape` / `--no-rim-highlights` / `--no-rim-edges` for the frame |
 | `export iconset` | PNG files at every size, like Icon Composer's Export To ▸ Icon Set | `--sizes all --overview`, `--icns`, `--mac-shadow`, `--direction both`, the same frame options as `render` |
 | `export svg-layers` | Vitro's shape, text and vector layers as SVG files for Icon Composer | |
@@ -54,6 +59,17 @@ vitro render X.icon --appearance all --overview -o renders
 ```
 
 `vitro help set` lists the keys and how fills, shadows and refractivity are written. Without `--appearance` the base value changes; an appearance with its own value keeps it, and the output says so.
+
+**Rearrange an icon's layers and groups:**
+
+```sh
+vitro add X.icon badge.svg --new-group Badge --in-place
+vitro move X.icon --layer Backdrop/sky --new-group Sky --back --in-place
+vitro move X.icon --group Badge --below Subject --dry-run
+vitro merge X.icon --layer Backdrop/hills --layer Backdrop/trees --name land --in-place
+```
+
+`add`, `remove`, `move`, `duplicate` and `merge` name groups and layers as `set` does and print the new outline. Numbers count in the icon as it was before the command, so read the outline again before the next one, or use names. They write `X Edited.icon` unless `-o` or `--in-place` is given. Read the notes: a layer moved to a group with another position or scale is drawn elsewhere, and `merge` drops gradient fills that differ.
 
 **Inspect an icon,** your own or a reference:
 
@@ -104,6 +120,7 @@ vitro render X.icon --generation 27 --appearance all --overview -o g27
 
 - `new --json`: `path`, `groups` (top to bottom, each with `index`, `name` and `layers`, whose `index` and `name` are what `set` takes), `notes` and `problems` as in `check`.
 - `set --json`: `target`, `variant` (null for the base), `changes` (each with `key`, `before` and `after`), `notes`, and `path` (null when nothing was written). `set --list --json`: `objects`, each with `target`, `name`, `group`, `layer` and `values` (`value` and the `variants` that override it).
+- `add`, `move`, `duplicate` and `merge --json`: `items` (each with `group`, `layer` and `name`, the numbers as they are now), `groups` as in `new`, `notes`, `problems`, and `path` (null when nothing was written). `remove` gives `removed` and `merge` also `merged`, the titles of what is gone.
 - `check --json`: `{"ok", "errors", "warnings", "problems": [{"code", "severity", "message", "fix"}]}`. The codes are `too-many-groups`, `missing-asset`, `empty-group`, `svg-strokes`, `upscaled-image`, `vitro-effects` and `stale-bake`; `fix` names the suggested command.
 - `passes --json`: `folder`, `layers` (bottom to top, each with `file` and `blend`), `groups` and `recomposeError8bit` with the `max` and `mean` difference of the passes stacked again, and `fromFilesMax` and `fromFilesMean` for the PNG files read back and stacked.
 - `maps --json`: `folder`, `canvas` and `groups` (bottom to top, each with `name` and `files`: `height`, `direction`, `shape` and `edgeBlur`; a group whose layers all have Liquid Glass off has none).
