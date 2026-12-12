@@ -123,7 +123,9 @@ struct CrossingMarker: Equatable {
 
 extension SceneDocument {
     /// Moves a crossing to its next state (layer order → flipped → merged → layer order).
-    mutating func cycleCrossing(_ m: CrossingMarker) {
+    mutating func cycleCrossing(_ m: CrossingMarker) { setCrossing(m, to: m.state.next) }
+
+    mutating func setCrossing(_ m: CrossingMarker, to state: CrossingState) {
         guard let gi = groupIndex(m.group) else { return }
         let g = groups[gi]
         let p = CrossingFinder.stored(CrossingFinder.local(m.center, in: g, document: self), m.lower, m.upper,
@@ -132,8 +134,7 @@ extension SceneDocument {
         var overrides = g.overrides.filter { o in
             !(Set([o.a, o.b]) == Set([m.lower, m.upper]) && hypot(o.x - p.x, o.y - p.y) < tolerance)
         }
-        let next = m.state.next
-        if next != .normal { overrides.append(CrossingOverride(a: m.lower, b: m.upper, x: p.x, y: p.y, state: next)) }
+        if state != .normal { overrides.append(CrossingOverride(a: m.lower, b: m.upper, x: p.x, y: p.y, state: state)) }
         groups[gi].overrides = overrides
     }
 }

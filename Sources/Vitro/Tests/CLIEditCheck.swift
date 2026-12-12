@@ -670,4 +670,152 @@ extension SelfTest {
         }
         b.finish()
     }
+
+    /// `--drawcheck folder`: `vitro draw`, `combine`, `outline` and `crossings`, and the keys a drawn layer has in
+    /// `vitro set`: each as the app makes it, read back, and what --list shows set back unchanged. Headless.
+    @MainActor static func runDrawCheck(folder: String) {
+        let b = Bench(folder, "draw")
+        b.vitro("new", "E.icon", "--background", "#1E3A8A")
+        func read(_ icon: String) -> SceneDocument? { try? IconFile.read(b.file(icon)) }
+        func layer(_ icon: String, _ name: String) -> LayerModel? { read(icon)?.groups.flatMap(\.layers).first { $0.name == name } }
+        func values(_ icon: String, _ name: String) -> [String: String] {
+            let v = (b.vitroList(["set", icon, "--layer", name, "--list"]).json["objects"] as? [[String: Any]])?.first?["values"] as? [String: Any] ?? [:]
+            return v.compactMapValues { ($0 as? [String: Any])?["value"] as? String }
+        }
+        func plain(_ l: LayerModel?) -> LayerModel? { l.map { var m = $0; m.id = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!; m.icon = nil; m.name = ""; return m } }
+
+        // Each kind as Insert makes it, saved and opened again as what it is.
+        for kind in CLI.drawKinds {
+            let r = b.vitro("draw", "E.icon", kind, "--new-group", "G", "--name", "L", "-o", "\(kind).icon")
+            let store = Store()
+            store.document = read("E.icon")!
+            store.selection = nil
+            switch kind {
+            case "text": store.addText()
+            case "ring": store.addConcentricRing()
+            case "grid": store.addBlueprintGrid()
+            default: store.addShape(ShapeSpec.Kind(rawValue: kind)!)
+            }
+            let app = store.document.groups.last?.layers.last
+            b.check(r.code == 0 && plain(layer("\(kind).icon", "L")) != nil && plain(layer("\(kind).icon", "L")) == plain(app), "draw \(kind): the app's \(r.json["error"] ?? "")")
+
+            // What is listed, set back one by one and all at once.
+            let before = b.data("\(kind).icon"), all = values("\(kind).icon", "L")
+            let own = layer("\(kind).icon", "L").map(CLI.contentKeys) ?? []
+            b.check(!own.isEmpty && own.allSatisfy { all[$0] != nil }, "\(kind): \(own.map { "\($0)=\(all[$0] ?? "?")" }.joined(separator: " "))")
+            let again = b.vitroList(["set", "\(kind).icon", "--layer", "L"] + own.map { "\($0)=\(all[$0] ?? "")" } + ["--in-place"])
+            b.check(again.code == 0 && again.json["path"] is NSNull && b.data("\(kind).icon") == before, "\(kind): the listed values set back change nothing \(again.json["error"] ?? "")")
+        }
+
+        /// Draws with values, and gives those of them that are not listed as given.
+        func differing(_ kind: String, _ given: [String: String], _ icon: String) -> String {
+            let r = b.vitroList(["draw", "E.icon", kind] + given.map { "\($0.key)=\($0.value)" } + ["--new-group", "G", "--name", "L", "-o", icon])
+            let now = values(icon, "L")
+            return ((r.json["error"] as? String).map { [$0] } ?? []).joined() + given.filter { now[$0.key] != $0.value }.map { "\($0.key)=\(now[$0.key] ?? "?")" }.joined(separator: " ")
+        }
+        for (kind, given) in [("rectangle", ["size": "300x200", "corner": "40", "continuous": "on", "position": "10,-20", "opacity": "0.5"]),
+                              ("ellipse", ["size": "300x200.5"]), ("polygon", ["size": "300x200", "sides": "8", "corner": "12"]),
+                              ("star", ["size": "300x200", "points": "7", "inner": "0.3", "corner": "5", "fill": "#FFD60A"]), ("superellipse", ["size": "500x500", "exponent": "4.5"]),
+                              ("text", ["text": "One\\nTwo \\\\ 三", "font": "New York", "weight": "bold", "font-size": "180", "italic": "on", "underline": "on", "strikethrough": "on", "tracking": "0.05", "line-height": "0.9", "align": "left"]),
+                              ("text", ["text": "Aa", "font": "Helvetica Neue", "weight": "Condensed Bold"]),
+                              ("ring", ["distance": "100", "thickness": "20", "corners": "equal-gap", "min-corner": "30"]), ("ring", ["edge": "circle", "distance": "-10"]),
+                              ("grid", ["line-width": "4", "edge": "circle"])] as [(String, [String: String])] {
+            let wrong = differing(kind, given, "v-\(kind)-\(given.count).icon")
+            b.check(wrong.isEmpty, "draw \(kind) \(given.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " ")) \(wrong)")
+        }
+        b.check(layer("v-text-10.icon", "L")?.text == "One\nTwo \\ 三", "a text's lines and backslash")
+        b.vitro("draw", "E.icon", "star", "points=6", "size=500", "--new-group", "G", "--name", "L", "-o", "Six.icon")
+        let six = layer("Six.icon", "L")
+        b.check(six?.height == 500 && six?.width == (500 * Shapes.regularAspect(ShapeSpec(kind: .star, sides: 6))).rounded(), "one size number: the regular star for its points, \(six?.width ?? 0) × \(six?.height ?? 0)")
+
+        // Changing them, and what follows.
+        b.vitro("draw", "E.icon", "rectangle", "size=400x200", "--new-group", "G", "--name", "a", "-o", "S.icon")
+        b.vitro("draw", "S.icon", "rectangle", "size=200x400", "--group", "G", "--name", "b", "--in-place")
+        b.vitro("draw", "S.icon", "ellipse", "size=100", "--group", "G", "--back", "--name", "c", "--in-place")
+        b.check(read("S.icon")?.groups.first?.layers.map(\.name) == ["c", "a", "b"], "placed as add places")
+        b.vitro("highlight", "S.icon", "--layer", "a", "-o", "H.icon")
+        b.vitro("set", "H.icon", "--layer", "a", "shape=ellipse", "size=600x300", "--in-place")
+        let h = read("H.icon"), hl = h?.groups.last?.layers.first
+        b.check(hl.map { h!.drawnBox([$0.id]).width.rounded() } == 600 && layer("H.icon", "a")?.shapeKind == .ellipse, "shape= and size=, and a highlight follows")
+
+        // Combine: as the model's, which the app calls.
+        for op in PathOperation.allCases {
+            let r = b.vitro("combine", "S.icon", op.rawValue, "--layer", "a", "--layer", "b", "-o", "c-\(op.rawValue).icon")
+            var doc = read("S.icon")!
+            let ids = doc.groups[0].layers.filter { ["a", "b"].contains($0.name) }.map(\.id)
+            _ = try? doc.combineLayers(ids, op)
+            let now = read("c-\(op.rawValue).icon")?.groups.first?.layers ?? []
+            b.check(r.code == 0 && now.map(\.name) == doc.groups[0].layers.map(\.name) && now.map(\.vector?.d) == doc.groups[0].layers.map(\.vector?.d), "combine \(op.rawValue): \(now.map(\.name))")
+        }
+        b.vitro("combine", "S.icon", "union", "--group", "G", "--name", "All", "-o", "All.icon")
+        b.check(read("All.icon")?.groups.first?.layers.map(\.name) == ["All"], "a whole group, with a name")
+        let wide = values("All.icon", "All")["size"]
+        b.vitro("set", "All.icon", "--layer", "All", "size=200", "--in-place")
+        b.check(wide == "400x400" && values("All.icon", "All")["size"] == "200x200", "vector art has a size: \(wide ?? "?")")
+
+        // Text into shapes: drawn in the same place, and the same but for the edges' antialiasing (the two layers' bitmaps
+        // start at different fractions of a pixel: 0.26 levels at 512 px, 0.10 at 1024, 0.08 at 2048).
+        func box(_ icon: String) -> CGRect { read(icon).flatMap { d in EdgeHighlights.outline(d.groups[0].layers[0], in: d.groups[0], document: d)?.boundingBoxOfPath } ?? .null }   // (a text's own box has room around its glyphs)
+        let was = box("v-text-10.icon")
+        b.vitro("render", "v-text-10.icon", "--size", "1024", "-o", "t1.png")
+        b.vitro("outline", "v-text-10.icon", "--layer", "L", "--in-place")
+        b.vitro("render", "v-text-10.icon", "--size", "1024", "-o", "t2.png")
+        func pixels(_ name: String) -> [UInt8] {
+            guard let s = CGImageSourceCreateWithURL(b.file(name) as CFURL, nil), let i = CGImageSourceCreateImageAtIndex(s, 0, nil),
+                  let c = CGContext(data: nil, width: i.width, height: i.height, bitsPerComponent: 8, bytesPerRow: i.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+            c.draw(i, in: CGRect(x: 0, y: 0, width: i.width, height: i.height))
+            return Array(UnsafeRawBufferPointer(start: c.data, count: i.width * 4 * i.height))
+        }
+        let t1 = pixels("t1.png"), t2 = pixels("t2.png")
+        let mean = t1.isEmpty || t1.count != t2.count ? 255 : zip(t1, t2).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(t1.count)
+        b.check(layer("v-text-10.icon", "L")?.kind == .vector && mean < 0.2, "outline: a vector layer drawn as the text was (\(mean) levels)")
+        let now = box("v-text-10.icon")
+        b.check(max(abs(was.minX - now.minX), abs(was.minY - now.minY), abs(was.maxX - now.maxX), abs(was.maxY - now.maxY)) < 0.01, "and where it was: \(was), \(now)")
+
+        // Crossings: a # of four bars.
+        b.vitro("new", "X.icon")
+        for (n, (name, size, at)) in [("left", "80x600", "-120,0"), ("right", "80x600", "120,0"), ("top", "600x80", "0,-120"), ("bottom", "600x80", "0,120")].enumerated() {
+            b.vitroList(["draw", "X.icon", "rectangle", "size=\(size)", "corner=0", "position=\(at)", "--name", name, "--in-place"] + (n == 0 ? ["--new-group", "G"] : ["--group", "G"]))
+        }
+        b.check(b.vitro("crossings", "X.icon", "--group", "G").code == 3, "a group whose crossings are off is refused")
+        b.vitro("set", "X.icon", "--group", "G", "crossings=overlap", "--in-place")
+        func crossings(_ icon: String) -> [[String: Any]] { (b.vitro("crossings", icon, "--list").json["groups"] as? [[String: Any]])?.first?["crossings"] as? [[String: Any]] ?? [] }
+        func states(_ icon: String) -> [String] { crossings(icon).map { "\($0["over"] ?? "") \($0["state"] ?? "")" } }
+        b.check(states("X.icon") == ["top normal", "top normal", "bottom normal", "bottom normal"]
+                && crossings("X.icon").map { ($0["center"] as? [Double] ?? []).map { Int($0.rounded()) } } == [[392, 392], [632, 392], [392, 632], [632, 632]], "numbered from the top, then the left: \(states("X.icon"))")
+        b.vitro("crossings", "X.icon", "1=flipped", "2=merged", "--in-place")
+        b.check(states("X.icon") == ["top normal", "right flipped", "bottom merged", "bottom normal"], "set one by one: \(states("X.icon"))")
+        let set = b.data("X.icon")
+        b.check(b.vitro("crossings", "X.icon", "1=flipped", "--in-place").json["path"] is NSNull && b.data("X.icon") == set, "set again: nothing written")
+        b.vitro("crossings", "X.icon", "1=normal", "--in-place")
+        b.check(states("X.icon")[1] == "top normal", "back to normal")
+        b.vitro("crossings", "X.icon", "--reset", "--in-place")
+        b.vitro("crossings", "X.icon", "--weave", "-o", "W.icon")
+        var woven = read("X.icon")!
+        woven.groups[0].overrides = woven.woven(woven.groups[0].id) ?? []
+        b.check(read("W.icon")?.groups[0].overrides == woven.groups[0].overrides && Set(states("W.icon").map { $0.split(separator: " ").first ?? "" }).count == 4, "--weave: the app's, each bar over once: \(states("W.icon"))")
+
+        // Refused, and nothing written.
+        b.vitro("draw", "S.icon", "ring", "--new-group", "R", "--in-place")
+        b.vitro("draw", "S.icon", "ellipse", "size=20", "position=400,400", "--group", "G", "--name", "far", "--in-place")
+        let before = b.data("S.icon"), x = b.data("X.icon")
+        for (bad, code) in [("draw S.icon", 2), ("draw S.icon blob --group G", 2), ("draw S.icon star", 2), ("draw S.icon star --group None", 3), ("draw S.icon star sides=5 --group G", 2), ("draw S.icon star points=2 --group G", 2),
+                            ("draw S.icon star points=5.5 --group G", 2), ("draw S.icon star size=3x4x5 --group G", 2), ("draw S.icon star size=0 --group G", 2), ("draw S.icon star size=x --group G", 2), ("draw S.icon star name=x --group G", 2),
+                            ("draw S.icon star size=5 size=6 --group G", 2), ("draw S.icon ellipse corner=5 --group G", 2), ("draw S.icon text text= --group G", 2), ("draw S.icon text font=Nonesuch --group G", 3),
+                            ("draw S.icon text weight=huge --group G", 2), ("draw S.icon ring position=5,5 --group G", 3), ("draw S.icon ring edge=circle corners=concentric --group G", 2), ("draw S.icon grid edge=oval --group G", 2),
+                            ("set S.icon --layer a points=5", 2), ("set S.icon --layer a corner=5 --appearance dark", 2), ("set S.icon --layer a shape=blob", 2), ("set S.icon --group G size=5", 2),
+                            ("combine S.icon --group G", 2), ("combine S.icon weld --group G", 2), ("combine S.icon union --layer a", 2), ("combine S.icon intersect --layer a --layer far", 3), ("combine S.icon divide --layer a --layer b --name n", 2),
+                            ("combine S.icon union --layer G/a --layer R/0", 3), ("outline S.icon --layer a", 3), ("outline S.icon --group G", 3),
+                            ("crossings X.icon 9=flipped", 3), ("crossings X.icon 1=over", 2), ("crossings X.icon 1=flipped 1=merged", 2), ("crossings X.icon 1=flipped --weave", 2), ("crossings X.icon --weave --list", 2), ("crossings S.icon --weave", 3)] as [(String, Int32)] {
+            let c = b.vitroList(bad.split(separator: " ").map(String.init) + ["--in-place"]).code
+            b.check(c == code && b.data("S.icon") == before && b.data("X.icon") == x, "\(bad): exit \(c), nothing written")
+        }
+
+        if CLI.ictoolPath() != nil {
+            for icon in ["v-star-5.icon", "v-text-10.icon", "v-ring-4.icon", "grid.icon", "c-exclude.icon", "c-divide.icon"] {
+                b.check(b.vitro("verify", icon, "--size", "512").code == 0, "\(icon): ictool draws it as Vitro does")
+            }
+        }
+        b.finish()
+    }
 }

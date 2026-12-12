@@ -14,10 +14,7 @@ extension CLI {
         guard !names.isEmpty else { throw Failure.usage("add what? vitro add X.icon artwork.svg --group G (or --new-group NAME)") }
         let vector = o.flag("vector"), link = o.flag("link")
         guard !(vector && link) else { throw Failure.usage("--vector or --link: only image layers follow a file") }
-        guard o.values("group").count < 2 else { throw Failure.usage("one --group: the group the layers go into") }
-        guard (o.value("group") == nil) != (o.value("new-group") == nil) else {
-            throw Failure.usage("into which group? --group G (\(groupList(doc))) or --new-group NAME")
-        }
+        try checkHome(o, doc)
         let (out, inPlace) = try destination(o.value("output"), source: url, inPlace: o.flag("in-place"), suffix: " Edited", force: o.flag("force"))
         for n in names where !isFile(n) { throw Failure(message: "\(n): no such file") }
         let files = names.map(file)
@@ -25,20 +22,34 @@ extension CLI {
 
         var notes: [String] = []
         let made = try layers(files, in: doc, vector: vector, link: link, &notes)
+        try insert(made.layers, crossings: made.crossings, o, &doc, &notes)
+        doc.settleFollowers()
+        try finish(doc, o, out, inPlace, "added", made.layers.reversed().map { .layer($0.id) }, notes, r)
+    }
+
+    private static func checkHome(_ o: Options, _ doc: SceneDocument) throws {
+        guard o.values("group").count < 2 else { throw Failure.usage("one --group: the group the layers go into") }
+        guard (o.value("group") == nil) != (o.value("new-group") == nil) else {
+            throw Failure.usage("into which group? --group G (\(groupList(doc))) or --new-group NAME")
+        }
+    }
+
+    /// Puts new layers (bottom to top) into the group --group or --new-group names, where --above, --below, --front or
+    /// --back says.
+    static func insert(_ layers: [LayerModel], crossings: CrossingStyle? = nil, _ o: Options, _ doc: inout SceneDocument, _ notes: inout [String]) throws {
+        try checkHome(o, doc)
         if let name = o.value("new-group") {
             let at = try groupPlace(o, doc, moving: []) ?? 0
-            var group = GroupModel(name: try checked(name, "--new-group"), layers: made.layers)
-            if let c = made.crossings { group.crossings = c }
+            var group = GroupModel(name: try checked(name, "--new-group"), layers: layers)
+            if let crossings { group.crossings = crossings }
             doc.groups.insert(group, at: doc.groups.count - at)
         } else {
             let gi = try find(o.value("group")!, doc.groups.map(\.name), "group")
             let at = try layerPlace(o, doc, group: gi, moving: []) ?? 0
-            doc.groups[gi].layers.insert(contentsOf: made.layers, at: doc.groups[gi].layers.count - at)
+            doc.groups[gi].layers.insert(contentsOf: layers, at: doc.groups[gi].layers.count - at)
             let g = doc.groups[gi]
-            if g.x != 0 || g.y != 0 || g.scale != 1 { notes.append("“\(g.name)” is moved or scaled, and the new layers with it") }
+            if g.x != 0 || g.y != 0 || g.scale != 1, layers.contains(where: { !$0.followsOthers }) { notes.append("“\(g.name)” is moved or scaled, and the new layers with it") }
         }
-        doc.settleFollowers()
-        try finish(doc, o, out, inPlace, "added", made.layers.reversed().map { .layer($0.id) }, notes, r)
     }
 
     // MARK: remove
@@ -245,7 +256,7 @@ extension CLI {
         doc.groups.isEmpty ? "the icon has none yet" : doc.groups.reversed().enumerated().map { "\($0.offset) “\($0.element.name)”" }.joined(separator: ", ")
     }
 
-    private static func title(_ s: Selection, _ doc: SceneDocument) -> String {
+    static func title(_ s: Selection, _ doc: SceneDocument) -> String {
         switch s {
         case .canvas: return "icon"
         case .group(let id): return doc.groupIndex(id).map { Target.group($0).title(doc) } ?? ""

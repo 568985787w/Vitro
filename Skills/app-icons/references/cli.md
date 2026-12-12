@@ -30,6 +30,10 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 | `flip`, `rotate` | Mirrors or turns layers, each about its own center; a group, or layers with `--together`, as one piece | `flip X.icon horizontal` or `vertical`; `rotate X.icon 15` (clockwise) or `--to 0` |
 | `highlight` | Adds a group on top that draws only the edges of other layers, and follows them | `--layer L`, `--group G` (default: every layer shown), `--each` for one per layer, `--only-edge` to turn off the specular highlight of the layers' own groups |
 | `intersect` | Adds a layer where two layers overlap, which follows both | `--layer A --layer B`, `--name NAME` |
+| `draw` | Adds a rectangle, ellipse, polygon, star, superellipse, text, ring or grid as a layer that stays editable with `set` | `KIND KEY=VALUE…` with `--group G` or `--new-group NAME`, placed as in `add`, `--name NAME` |
+| `combine` | Makes one shape of layers of a group, styled as the bottom one; `divide` makes a layer per piece | `union`, `subtract`, `intersect`, `exclude` or `divide`, `--layer L --layer L…` or `--group G`, `--name NAME` |
+| `outline` | Turns text layers into shapes, which need no font | `--layer L`, `--group G` |
+| `crossings` | Lists a group's crossings (`crossings=overlap`) or sets which stroke goes over | `--group G`, `--list`, `NUMBER=normal`, `flipped` or `merged`, `--weave`, `--reset` |
 | `render` | Draws the icon to PNG | `--appearance all --overview -o out/`, `--size 64`, `--platform watchos`, `--generation 26`, `--plain` for the system's rendering, `--rtl`, `--tint POS,STR`, `--no-shape` / `--no-rim-highlights` / `--no-rim-edges` for the frame |
 | `export iconset` | PNG files at every size, like Icon Composer's Export To ▸ Icon Set | `--sizes all --overview`, `--icns`, `--mac-shadow`, `--direction both`, the same frame options as `render` |
 | `export svg-layers` | Vitro's shape, text and vector layers as SVG files for Icon Composer | |
@@ -87,6 +91,29 @@ vitro replace X.icon moon.svg --layer Subject/sun --appearance dark --in-place
 ```
 
 `align` centers by the artwork's bounds; check the result by eye, as `centering.md` explains. icon.json has no rotation, flip or per-appearance image: turned artwork is written as a file of its own, and an image for Dark becomes a layer named “sun (Dark)” that only Dark shows. Change that layer, not the original, to adjust it later. An appearance with its own position keeps it; the notes say so.
+
+**Draw simple artwork** without an SVG file:
+
+```sh
+vitro draw X.icon rectangle size=560 corner=140 continuous=on --new-group Subject --name plate --in-place
+vitro draw X.icon star points=6 inner=0.4 size=300 --group Subject --name star --in-place
+vitro combine X.icon subtract --layer Subject/plate --layer Subject/star --name badge --in-place
+vitro draw X.icon text text=A font="SF Pro Rounded" weight=heavy font-size=400 --new-group Letter --in-place
+vitro outline X.icon --group Letter --in-place
+```
+
+`vitro help draw` lists each kind's keys. Sizes are points of the 1024 pt canvas. Draw detailed or irregular artwork as an SVG and `add` it. Blueprint grids are for design work; leave them out of the delivered icon unless they are part of the design.
+
+**Weave crossing strokes** that are layers of one group:
+
+```sh
+vitro set X.icon --group Knot crossings=overlap --in-place
+vitro crossings X.icon --group Knot --weave --in-place
+vitro crossings X.icon --group Knot --list
+vitro crossings X.icon --group Knot 2=flipped --in-place
+```
+
+Crossing numbers change when layers move, so list them again before changing one. Like the group effects below, crossings need baking.
 
 **Use what only Vitro has,** when the native properties are not enough:
 
@@ -151,7 +178,7 @@ vitro render X.icon --generation 27 --appearance all --overview -o g27
 - `new --json`: `path`, `groups` (top to bottom, each with `index`, `name` and `layers`, whose `index` and `name` are what `set` takes), `notes` and `problems` as in `check`.
 - `set --json`: `target`, `variant` (null for the base), `changes` (each with `key`, `before` and `after`), `notes`, and `path` (null when nothing was written). `set --list --json`: `objects`, each with `target`, `name`, `group`, `layer` and `values` (`value` and the `variants` that override it).
 - `add`, `move`, `duplicate` and `merge --json`: `items` (each with `group`, `layer` and `name`, the numbers as they are now), `groups` as in `new`, `notes`, `problems`, and `path` (null when nothing was written). `remove` gives `removed` and `merge` also `merged`, the titles of what is gone.
-- `replace`, `highlight` and `intersect --json`: as `add`. `align`, `distribute`, `flip` and `rotate --json`: `changes` (each with `target`, and `before` and `after` with `center` and `size` of what the layer draws, in canvas points, `rotation` and `flipped`), `notes` and `path` (null when nothing was written).
+- `replace`, `highlight`, `intersect`, `draw`, `combine` (also `combined`) and `outline --json`: as `add`. `crossings --json`: `groups`, each with `group`, `name` and `crossings` (`number`, `over`, `under`, `center` in canvas points, `state`); after a change also `changes`, `notes` and `path`. `align`, `distribute`, `flip` and `rotate --json`: `changes` (each with `target`, and `before` and `after` with `center` and `size` of what the layer draws, in canvas points, `rotation` and `flipped`), `notes` and `path` (null when nothing was written).
 - `check --json`: `{"ok", "errors", "warnings", "problems": [{"code", "severity", "message", "fix"}]}`. The codes are `too-many-groups`, `missing-asset`, `empty-group`, `svg-strokes`, `upscaled-image`, `vitro-effects` and `stale-bake`; `fix` names the suggested command.
 - `passes --json`: `folder`, `layers` (bottom to top, each with `file` and `blend`), `groups` and `recomposeError8bit` with the `max` and `mean` difference of the passes stacked again, and `fromFilesMax` and `fromFilesMean` for the PNG files read back and stacked.
 - `maps --json`: `folder`, `canvas` and `groups` (bottom to top, each with `name` and `files`: `height`, `direction`, `shape` and `edgeBlur`; a group whose layers all have Liquid Glass off has none).

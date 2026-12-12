@@ -1093,6 +1093,7 @@ enum SelfTest {
         if let out = value("--structurecheck") { MainActor.assumeIsolated { runStructureCheck(folder: out) }; return true }
         if let out = value("--arrangecheck") { MainActor.assumeIsolated { runArrangeCheck(folder: out) }; return true }
         if let out = value("--effectscheck") { MainActor.assumeIsolated { runEffectsCheck(folder: out) }; return true }
+        if let out = value("--drawcheck") { MainActor.assumeIsolated { runDrawCheck(folder: out) }; return true }
         if let out = value("--darkcheck") { MainActor.assumeIsolated { runDarkCheck(folder: out) }; return true }
         if let input = value("--splitcheck") { MainActor.assumeIsolated { runSplitCheck(input) }; return true }
         if let out = value("--cursorsheet") { MainActor.assumeIsolated { runCursorSheet(out) }; return true }

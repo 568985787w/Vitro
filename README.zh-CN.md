@@ -88,6 +88,13 @@ vitro align Sun.icon center middle --group Sun --together --in-place
 vitro highlight Sun.icon --group Sun --in-place
 ```
 
+`vitro draw` 用来添加形状、文字、同心圆环和蓝图网格，之后可以用 `vitro set` 修改。`vitro combine` 对形状做布尔运算，`vitro outline` 把文字转换为形状，`vitro crossings` 设置每个交叉处哪一笔在上：
+
+```bash
+vitro draw Sun.icon star points=8 size=500 --group Sun --name Rays --in-place
+vitro set Sun.icon --layer Rays points=12 inner=0.6 --in-place
+```
+
 ### 安装 agent skill
 
 ```bash

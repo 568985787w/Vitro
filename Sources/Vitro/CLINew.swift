@@ -76,7 +76,7 @@ extension CLI {
             r.say("group \(gi) “\(g.name)”")
             for (li, l) in g.layers.reversed().enumerated() {
                 r.say("    layer \(li) “\(l.name)” \(l.kind.rawValue)" + (l.kind == .image ? " \(URL(fileURLWithPath: l.path).lastPathComponent)" : "")
-                      + String(format: ", %g × %g", l.width, l.height) + (l.link.map { ", follows \($0.file)" } ?? ""))
+                      + String(format: ", %.6g × %.6g", l.contentSize.width, l.contentSize.height) + (l.link.map { ", follows \($0.file)" } ?? ""))
             }
         }
     }

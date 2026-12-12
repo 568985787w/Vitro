@@ -212,17 +212,58 @@ enum Shapes {
     }
 }
 
-extension Store {
-    /// Insert ▸ a shape: centred, 420 pt across, a polygon or star at its regular proportions.
-    func addShape(_ kind: ShapeSpec.Kind = .rectangle) {
-        var layer = LayerModel(name: kind == .rectangle ? "Shape" : kind.title, kind: .shape, x: document.canvasWidth / 2, y: document.canvasHeight / 2,
+extension Shapes {
+    /// A shape's frame, `side` points along its longer side, in its regular proportions (to whole points).
+    static func regularSize(_ spec: ShapeSpec, _ side: Double) -> CGSize {
+        let aspect = regularAspect(spec)
+        return aspect > 1 ? CGSize(width: side, height: max(1, (side / aspect).rounded()))
+            : aspect < 1 ? CGSize(width: max(1, (side * aspect).rounded()), height: side) : CGSize(width: side, height: side)
+    }
+}
+
+extension SceneDocument {
+    /// The layers Insert makes, centred on the canvas. A shape is 420 pt across, a polygon or star at its regular
+    /// proportions.
+    func newShape(_ kind: ShapeSpec.Kind) -> LayerModel {
+        var layer = LayerModel(name: kind == .rectangle ? "Shape" : kind.title, kind: .shape, x: canvasWidth / 2, y: canvasHeight / 2,
                                width: 420, height: 420, radius: kind == .rectangle ? 120 : 0)
         if kind != .rectangle {
-            let spec = ShapeSpec(kind: kind)
+            let spec = ShapeSpec(kind: kind), size = Shapes.regularSize(spec, 420)
             layer.shape = spec
-            let aspect = Shapes.regularAspect(spec)
-            if aspect > 1 { layer.height = (420 / aspect).rounded() } else { layer.width = (420 * aspect).rounded() }
+            layer.width = size.width
+            layer.height = size.height
         }
+        return layer
+    }
+
+    func newText() -> LayerModel { LayerModel(name: "Text", kind: .text, x: canvasWidth / 2, y: canvasHeight / 2) }
+
+    /// A concentric ring along the icon's edge, the watch's circle or the rounded square.
+    func newRing(circle: Bool) -> LayerModel {
+        var layer = LayerModel(name: "Concentric Ring", kind: .ring, x: canvasWidth / 2, y: canvasHeight / 2)
+        layer.ring = RingSpec(outline: circle ? .circle : .roundedSquare)
+        let size = layer.contentSize
+        layer.width = size.width
+        layer.height = size.height
+        return layer
+    }
+
+    /// A blueprint grid (BlueprintGrid.swift) on the icon's edge.
+    func newGrid(circle: Bool) -> LayerModel {
+        var layer = LayerModel(name: "Blueprint Grid", kind: .grid, x: canvasWidth / 2, y: canvasHeight / 2)
+        layer.grid = BlueprintGridSpec(outline: circle ? .circle : .roundedSquare)
+        layer.glass = false
+        let size = layer.contentSize
+        layer.width = size.width
+        layer.height = size.height
+        return layer
+    }
+}
+
+extension Store {
+    /// Insert ▸ a shape.
+    func addShape(_ kind: ShapeSpec.Kind = .rectangle) {
+        let layer = document.newShape(kind)
         insert(layer, groupName: layer.name)
     }
 }

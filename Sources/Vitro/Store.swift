@@ -1050,30 +1050,13 @@ final class Store: ObservableObject {
         selection = .group(group.id)
     }
 
-    /// A concentric ring along the icon's edge (its own, for the platform shown), centred on the canvas.
-    func addConcentricRing() {
-        var layer = LayerModel(name: "Concentric Ring", kind: .ring, x: center.x, y: center.y)
-        layer.ring = RingSpec(outline: document.platform == .watch ? .circle : .roundedSquare)
-        let size = layer.contentSize
-        layer.width = size.width
-        layer.height = size.height
-        insert(layer, groupName: "Ring")
-    }
+    /// A concentric ring along the icon's edge (its own, for the platform shown).
+    func addConcentricRing() { insert(document.newRing(circle: document.platform == .watch), groupName: "Ring") }
 
-    /// A blueprint grid (BlueprintGrid.swift) on the icon's edge for the platform shown, centred on the canvas.
-    func addBlueprintGrid() {
-        var layer = LayerModel(name: "Blueprint Grid", kind: .grid, x: center.x, y: center.y)
-        layer.grid = BlueprintGridSpec(outline: document.platform == .watch ? .circle : .roundedSquare)
-        layer.glass = false
-        let size = layer.contentSize
-        layer.width = size.width
-        layer.height = size.height
-        insert(layer, groupName: "Grid")
-    }
+    /// A blueprint grid on the icon's edge for the platform shown.
+    func addBlueprintGrid() { insert(document.newGrid(circle: document.platform == .watch), groupName: "Grid") }
 
-    func addText() {
-        insert(LayerModel(name: "Text", kind: .text, x: center.x, y: center.y), groupName: "Text")
-    }
+    func addText() { insert(document.newText(), groupName: "Text") }
 
     func addImage() {
         guard let url = chooseImage() else { return }

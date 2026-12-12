@@ -120,6 +120,16 @@ directions and gradients of several colors. `vitro highlight` and
 vitro highlight Sun.icon --group Sun --in-place
 ```
 
+`vitro draw` adds shapes, text, concentric rings and blueprint grids, which
+`vitro set` can change later. `vitro combine` unites, subtracts, intersects,
+excludes or divides shapes, `vitro outline` turns text into shapes, and
+`vitro crossings` sets which stroke goes over at each crossing:
+
+```bash
+vitro draw Sun.icon star points=8 size=500 --group Sun --name Rays --in-place
+vitro set Sun.icon --layer Rays points=12 inner=0.6 --in-place
+```
+
 ### Install the agent skill
 
 ```bash

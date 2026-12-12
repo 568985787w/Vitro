@@ -6,11 +6,11 @@ extension CLI {
     enum Target: Equatable {
         case icon, group(Int), layer(Int, Int)
 
-        var keys: [String] {
+        func keys(_ doc: SceneDocument) -> [String] {
             switch self {
             case .icon: ["fill", "platforms", "squares", "mirror-assets", "svg-display-p3", "bake-effects"]
             case .group: ["name", "opacity", "blend-mode", "lighting", "specular", "blur-material", "refractivity", "translucency", "shadow", "hidden", "position", "scale", "dispersion", "translucency-fade", "crossings"]
-            case .layer: ["name", "opacity", "blend-mode", "fill", "glass", "hidden", "position", "scale", "follows"]
+            case .layer(let g, let l): contentKeys(doc.groups[g].layers[l]) + ["name", "opacity", "blend-mode", "fill", "glass", "hidden", "position", "scale", "follows"]
             }
         }
 
@@ -24,8 +24,8 @@ extension CLI {
     }
 
     /// Values that are not per appearance.
-    private static let plainKeys: Set<String> = ["name", "platforms", "squares", "mirror-assets", "svg-display-p3", "bake-effects",
-                                                  "dispersion", "translucency-fade", "crossings", "follows"]
+    private static let plainKeys = Set(["name", "platforms", "squares", "mirror-assets", "svg-display-p3", "bake-effects",
+                                                  "dispersion", "translucency-fade", "crossings", "follows"]).union(allContentKeys)
     /// A group's effects only Vitro draws.
     private static let effectKeys: Set<String> = ["dispersion", "translucency-fade", "crossings"]
     /// The model's key for one of `Target.keys`: Layout holds position and scale together.
@@ -35,10 +35,7 @@ extension CLI {
         let url = try iconURL(o.positional.first)
         var doc = try readIcon(url)
         let target = try target(o, in: doc)
-        let edits = try o.positional.dropFirst().map { s -> (key: String, value: String) in
-            guard let eq = s.firstIndex(of: "="), eq != s.startIndex else { throw Failure.usage("“\(s)”: values are given as KEY=VALUE (vitro help set)") }
-            return (String(s[..<eq]), String(s[s.index(after: eq)...]))
-        }
+        let edits = try keyValues(o.positional.dropFirst())
         let unset = o.values("unset")
         if o.flag("list") {
             guard edits.isEmpty, unset.isEmpty else { throw Failure.usage("--list only shows the values; leave out KEY=VALUE and --unset") }
@@ -48,12 +45,8 @@ extension CLI {
             list(doc, target, r)
             return
         }
-        guard !edits.isEmpty || !unset.isEmpty else { throw Failure.usage("set what? KEY=VALUE, with KEY one of: \(target.keys.joined(separator: ", ")) (or --list)") }
-        for k in edits.map(\.key) + unset {
-            guard target.keys.contains(k) else { throw Failure.usage("\(noun(target)) has no “\(k)”; it has: \(target.keys.joined(separator: ", "))") }
-        }
-        var seen = Set<String>()
-        if let twice = (edits.map(\.key) + Set(unset.map(styleKey))).first(where: { !seen.insert($0).inserted }) { throw Failure.usage("“\(twice)” is given twice") }
+        guard !edits.isEmpty || !unset.isEmpty else { throw Failure.usage("set what? KEY=VALUE, with KEY one of: \(target.keys(doc).joined(separator: ", ")) (or --list)") }
+        let seen = try checkKeys(edits.map(\.key) + unset, edits, target, doc, unset: unset)
         if unset.map(styleKey).contains("position"), seen.contains("scale") { throw Failure.usage("position and scale share one value: set them or unset them") }
 
         let variant = try variant(o, doc)
@@ -63,26 +56,7 @@ extension CLI {
 
         // Everything is applied to the model first; a wrong value ends here, before any file is touched.
         let title = target.title(doc)
-        var changes: [Change] = [], notes: [String] = []
-        if case .layer(let g, let l) = target, doc.groups[g].layers[l].followsOthers, !edits.contains(where: { $0.key == "follows" }),
-           (edits.map(\.key) + unset).contains(where: { styleKey($0) == "position" }) {
-            let m = doc.groups[g].layers[l]
-            throw Failure(message: "“\(m.name)” follows the icon's edge or other layers: it can't be placed by hand" + (m.kind == .vector ? " (follows=off first)" : ""))
-        }
-        for (key, value) in edits where plainKeys.contains(key) {
-            if let c = try setPlain(key, value, &doc, target) { changes.append(c) }
-        }
-        let styled = edits.filter { !plainKeys.contains($0.key) }
-        let whole = doc   // (image fills name other layers)
-        switch target {
-        case .icon: try apply(styled, unset: unset, variant, to: &doc, root: doc.icon, target, whole, &changes, &notes)
-        case .group(let g): try apply(styled, unset: unset, variant, to: &doc.groups[g], root: doc.groups[g].icon, target, whole, &changes, &notes)
-        case .layer(let g, let l): try apply(styled, unset: unset, variant, to: &doc.groups[g].layers[l], root: doc.groups[g].layers[l].icon, target, whole, &changes, &notes)
-        }
-        doc.showCurrent()
-        // Rings, edge highlights and intersections follow what they lie on, as after an edit in Vitro.
-        if changes.contains(where: { styleKey($0.key) == "position" }) { doc.settleFollowers() }
-        notes += vitroNotes(Set(changes.map(\.key)), doc, target, variant)
+        let (changes, notes) = try edit(&doc, target, edits, unset: unset, variant)
 
         let place = variant.isEmpty ? "" : " (\(StyleVariants.title(variant)))"
         for c in changes { r.say("\(title) \(c.key)\(place): \(c.before) → \(c.after)") }
@@ -96,6 +70,56 @@ extension CLI {
         if o.flag("dry-run") { r.say("dry run: nothing written"); return }
 
         try writeEdited(doc, out, inPlace: inPlace, force: o.flag("force"), r)
+    }
+
+    static func keyValues(_ args: some Sequence<String>) throws -> [(key: String, value: String)] {
+        try args.map { s in
+            guard let eq = s.firstIndex(of: "="), eq != s.startIndex else { throw Failure.usage("“\(s)”: values are given as KEY=VALUE (vitro help set)") }
+            return (String(s[..<eq]), String(s[s.index(after: eq)...]))
+        }
+    }
+
+    /// Whether the target has every key, each given once. A layer's keys are those of the shape and edge it gets.
+    @discardableResult
+    static func checkKeys(_ keys: [String], _ edits: [(key: String, value: String)], _ target: Target, _ doc: SceneDocument, unset: [String] = []) throws -> Set<String> {
+        var probe = doc
+        for (key, value) in edits where ["shape", "edge"].contains(key) && target.keys(doc).contains(key) { _ = try setPlain(key, value, &probe, target) }
+        let known = target.keys(probe)
+        for k in keys {
+            guard known.contains(k) else { throw Failure.usage("\(noun(target, probe)) has no “\(k)”; it has: \(known.joined(separator: ", "))") }
+        }
+        var seen = Set<String>()
+        if let twice = (edits.map(\.key) + Set(unset.map(styleKey))).first(where: { !seen.insert($0).inserted }) { throw Failure.usage("“\(twice)” is given twice") }
+        return seen
+    }
+
+    /// Applies checked values to the model. A wrong one throws, and `doc` is then not to be written.
+    static func edit(_ doc: inout SceneDocument, _ target: Target, _ edits: [(key: String, value: String)], unset: [String], _ variant: String) throws -> (changes: [Change], notes: [String]) {
+        var changes: [Change] = [], notes: [String] = []
+        if case .layer(let g, let l) = target, doc.groups[g].layers[l].followsOthers, !edits.contains(where: { $0.key == "follows" }),
+           (edits.map(\.key) + unset).contains(where: { styleKey($0) == "position" }) {
+            let m = doc.groups[g].layers[l]
+            throw Failure(message: "“\(m.name)” follows the icon's edge or other layers: it can't be placed by hand" + (m.kind == .vector ? " (follows=off first)" : ""))
+        }
+        // What decides about the others first: the shape before its size, the font before its weight.
+        var order = target.keys(doc)
+        if edits.contains(where: { ["shape", "edge"].contains($0.key) }) { order = ["shape", "edge", "sides", "points", "inner", "exponent"] }
+        func rank(_ key: String) -> Int { key == "size" ? .max : order.firstIndex(of: key) ?? order.count }
+        for (key, value) in edits.filter({ plainKeys.contains($0.key) }).sorted(by: { rank($0.key) < rank($1.key) }) {
+            if let c = try setPlain(key, value, &doc, target) { changes.append(c) }
+        }
+        let styled = edits.filter { !plainKeys.contains($0.key) }
+        let whole = doc   // (image fills name other layers)
+        switch target {
+        case .icon: try apply(styled, unset: unset, variant, to: &doc, root: doc.icon, target, whole, &changes, &notes)
+        case .group(let g): try apply(styled, unset: unset, variant, to: &doc.groups[g], root: doc.groups[g].icon, target, whole, &changes, &notes)
+        case .layer(let g, let l): try apply(styled, unset: unset, variant, to: &doc.groups[g].layers[l], root: doc.groups[g].layers[l].icon, target, whole, &changes, &notes)
+        }
+        doc.showCurrent()
+        // Rings, edge highlights and intersections follow what they lie on, as after an edit in Vitro.
+        if changes.contains(where: { styleKey($0.key) == "position" || allContentKeys.contains($0.key) }) { doc.settleFollowers() }
+        notes += vitroNotes(Set(changes.map(\.key)), doc, target, variant)
+        return (changes, notes)
     }
 
     /// Writes an edited icon. One saved with Vitro's effects baked in gets them anew, as in Vitro (writing leaves the old
@@ -115,10 +139,16 @@ extension CLI {
         r.say(out.path)
     }
 
-    private struct Change { var key: String, before: String, after: String }
+    struct Change { var key: String, before: String, after: String }
 
-    private static func noun(_ t: Target) -> String {
-        switch t { case .icon: "the icon itself"; case .group: "a group"; case .layer: "a layer" }
+    private static func noun(_ t: Target, _ doc: SceneDocument) -> String {
+        switch t {
+        case .icon: return "the icon itself"
+        case .group: return "a group"
+        case .layer(let g, let l):
+            let m = doc.groups[g].layers[l]
+            return m.kind == .shape ? "\("aeiou".contains(m.shapeKind.rawValue.first!) ? "an" : "a") \(m.shapeKind.rawValue)" : "\(m.kind == .image ? "an" : "a") \(m.kind.rawValue) layer"
+        }
     }
 
     // MARK: Which object, which appearance
@@ -270,7 +300,13 @@ extension CLI {
             guard ![.ring, .grid].contains(doc.groups[g].layers[l].kind) else { throw Failure(message: "a \(doc.groups[g].layers[l].kind.rawValue) layer always follows the icon's edge") }
             doc.groups[g].layers[l].highlight = nil
             doc.groups[g].layers[l].intersection = nil
-        default: doc.svgDisplayP3 = try onOff(key, value) ? true : nil
+        default:
+            if allContentKeys.contains(key) {
+                guard case .layer(let g, let l) = target else { break }
+                try setContent(key, value, &doc.groups[g].layers[l])
+            } else {
+                doc.svgDisplayP3 = try onOff(key, value) ? true : nil
+            }
         }
         let after = plainText(key, doc, target)
         return after == before ? nil : Change(key: key, before: before, after: after)
@@ -303,13 +339,15 @@ extension CLI {
             if m.kind == .ring || m.kind == .grid { return "the icon's edge" }
             let sources = m.intersection?.sources ?? m.highlight?.sources ?? []
             return sources.isEmpty ? "off" : sources.map { address($0, doc) }.joined(separator: m.intersection != nil ? " ∩ " : " + ")
-        default: return doc.svgDisplayP3 == true ? "on" : "off"
+        default:
+            if case .layer(let g, let l) = target { return contentText(key, doc.groups[g].layers[l]) }
+            return doc.svgDisplayP3 == true ? "on" : "off"
         }
     }
 
     // MARK: Values
 
-    private static func onOff(_ key: String, _ s: String) throws -> Bool {
+    static func onOff(_ key: String, _ s: String) throws -> Bool {
         switch s.lowercased() {
         case "on", "true", "yes": return true
         case "off", "false", "no": return false
@@ -317,7 +355,7 @@ extension CLI {
         }
     }
 
-    private static func number(_ key: String, _ s: String, _ range: ClosedRange<Double>) throws -> Double {
+    static func number(_ key: String, _ s: String, _ range: ClosedRange<Double>) throws -> Double {
         let percent = s.hasSuffix("%")
         guard let n = Double(percent ? String(s.dropLast()) : s), n.isFinite else { throw Failure.usage("\(key) takes a number, not “\(s)”") }
         let v = percent ? n / 100 : n
@@ -326,7 +364,7 @@ extension CLI {
     }
 
     /// Up to five decimals, without trailing zeros.
-    private static func num(_ v: Double) -> String {
+    static func num(_ v: Double) -> String {
         let r = (v * 100_000).rounded() / 100_000
         return r == r.rounded() && abs(r) < 1e9 ? String(Int(r)) : String(r)
     }
@@ -598,7 +636,7 @@ extension CLI {
         func show(_ t: Target, _ heading: String) {
             r.say(heading)
             var values: [String: Any] = [:]
-            for key in t.keys where key != "name" && !(key == "follows" && plainText(key, doc, t) == "off") {
+            for key in t.keys(doc) where key != "name" && !(key == "follows" && plainText(key, doc, t) == "off") {
                 let v: (String, [(String, String)])
                 if plainKeys.contains(key) {
                     v = (plainText(key, doc, t), [])

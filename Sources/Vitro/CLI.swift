@@ -9,7 +9,7 @@ import GlassRenderer
 // reads unless told to (--in-place), nor over an existing output (--force moves the old one to the Trash).
 
 @MainActor enum CLI {
-    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "replace", "align", "distribute", "flip", "rotate", "highlight", "intersect", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
+    static let commands = ["new", "set", "add", "remove", "move", "duplicate", "merge", "replace", "align", "distribute", "flip", "rotate", "highlight", "intersect", "draw", "combine", "outline", "crossings", "render", "export", "passes", "maps", "refraction", "patch", "doctor", "import", "info", "check", "fix", "bake", "verify", "fit-groups", "split", "link", "refresh", "skill", "help", "version"]
 
     /// Runs the command named on the command line and exits; returns at once when there is none (the app starts).
     static func runIfRequested() {
@@ -83,6 +83,10 @@ import GlassRenderer
             case "rotate": try rotate(&options, report)
             case "highlight": try highlight(&options, report)
             case "intersect": try intersect(&options, report)
+            case "draw": try draw(&options, report)
+            case "combine": try combine(&options, report)
+            case "outline": try outline(&options, report)
+            case "crossings": try crossings(&options, report)
             case "render": try render(&options, report)
             case "export": try export(&options, report)
             case "passes": try passes(&options, report)
@@ -134,7 +138,7 @@ import GlassRenderer
     struct Options {
         static let flags: Set<String> = ["json", "plain", "rtl", "overview", "icns", "force", "list", "subfolders", "mac-shadow",
                                          "month", "black", "red", "second-hand", "in-place", "help", "strict", "keep", "dry-run", "pixelmator", "maps", "raw", "keep-reference", "bake", "unlink",
-                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward", "together", "each", "only-edge"]
+                                         "no-shape", "no-rim-highlights", "no-rim-edges", "vector", "link", "front", "back", "forward", "backward", "together", "each", "only-edge", "weave", "reset"]
         var positional: [String] = []
         private var values: [String: String] = [:]
         private var repeated: [String: [String]] = [:]   // every value of an option given more than once (--spot)
@@ -1244,6 +1248,10 @@ enum Help {
       rotate   layers or whole groups, by any angle
       highlight  a group on top that draws only the edges of other layers, and follows them
       intersect  a layer where two layers overlap, which follows them
+      draw     a shape, text, concentric ring or blueprint grid as a layer (vitro set changes it later)
+      combine  layers of one group united, subtracted, intersected, excluded or divided
+      outline  text layers into shapes
+      crossings  which stroke goes over at each crossing of a group, one by one or woven
       render   draw the icon in appearances, at a size, to PNG
       export   iconset (PNG sizes, .icns) · svg-layers (for Icon Composer) · car (actool's Assets.car) · grid (blueprint grid SVG)
       passes   the render split into layered PNGs for Pixelmator Pro (body, shadows, dark edges, highlights)
@@ -1295,7 +1303,8 @@ enum Help {
                 group   name, opacity, blend-mode, lighting=individual|combined, specular=on|off|inside|outside,
                         blur-material, translucency, refractivity=STRENGTH[,DEPTH], shadow=neutral|chromatic[:OPACITY],
                         hidden, position, scale, dispersion, translucency-fade, crossings=off|merge|overlap
-                layer   name, opacity, blend-mode, fill, glass, hidden, position, scale, follows=off
+                layer   name, opacity, blend-mode, fill, glass, hidden, position, scale, follows=off;
+                        a shape, text, ring or grid also its own (vitro help draw); a shape shape=KIND; vector art size
               Amounts are 0…1 or 50%; blur-material, translucency, refractivity and shadow also take off, switches on or
               off. position is X,Y in points from the center of the 1024 pt canvas, y down.
               fill is automatic, none, system-light, system-dark, a color (#RRGGBB, #RRGGBBAA, display-p3:r,g,b,a),
@@ -1400,6 +1409,50 @@ enum Help {
               following both. Give it a fill, opacity or blend mode with vitro set; follows=off frees it. Layers are
               named as in vitro set (--group G where both are in one group).
               Default output: “X Edited.icon”.
+            """
+        case "draw": return """
+            vitro draw X.icon KIND [KEY=VALUE…] (--group G | --new-group NAME) [--above X | --below X | --front | --back]
+                       [--name NAME] [-o out.icon | --in-place] [--force] [--dry-run]
+              Adds a layer as Vitro's Insert menu does, centered, 420 pt across, placed in the group as vitro add does.
+              KINDs and what each has of its own; vitro set changes the same keys later, for every appearance:
+                rectangle     size, corner, continuous=on (Apple's corners)
+                ellipse       size
+                polygon       size, corner, sides=3…60
+                star          size, corner, points=3…60, inner=0.05…0.95 (the inner corners' distance from the center)
+                superellipse  size, exponent=2…20 (2 is an ellipse, about 5 an app icon)
+                text          text (\\n starts a line), font, weight (a font's own faces for other than the system's),
+                              font-size, italic, underline, strikethrough, tracking (of the size: 0.02 or 2%),
+                              line-height, align=left|center|right
+                ring          distance (in from the icon's edge) and thickness, corners=concentric|equal-gap,
+                              min-corner, edge=rounded-square|circle
+                grid          line-width, edge
+              size is 420x300, or one number for the regular shape that wide or high. Lengths are points of the 1024 pt
+              canvas. The other layer keys of vitro set work too (fill, opacity, position…); a ring or grid always lies
+              on the icon's edge and has no position. Other paths: write an SVG and vitro add it.
+              Default output: “X Edited.icon”.
+            """
+        case "combine": return """
+            vitro combine X.icon union|subtract|intersect|exclude|divide --layer L --layer L… | --group G [--name NAME]
+                          [-o out.icon | --in-place] [--force] [--dry-run]
+              Makes one shape of two or more layers of a group (with --group alone, all of them). The bottom one is worked
+              on and gives its style; subtract takes the others out of it. divide cuts them into the pieces their outlines
+              make, a layer each. Layers that follow others, and bitmaps without an outline, can't be combined. To keep
+              the layers and have their overlap follow them: vitro intersect. Default output: “X Edited.icon”.
+            """
+        case "outline": return """
+            vitro outline X.icon --layer L… | --group G… [-o out.icon | --in-place] [--force] [--dry-run]
+              Turns text layers (in a group, all of them) into shapes of the same look and style, which need no font but
+              can't be edited as text. Default output: “X Edited.icon”.
+            """
+        case "crossings": return """
+            vitro crossings X.icon [--group G] [--list]
+            vitro crossings X.icon [--group G] NUMBER=normal|flipped|merged… | --weave | --reset
+                            [-o out.icon | --in-place] [--force] [--dry-run]
+              Lists where layers of a group with crossings=overlap cross, or sets which goes over: normal as the layers
+              are stacked, flipped the other way, merged into one piece. Numbers count from the top down, then left to
+              right, from 0, and change when layers move: list them again first. --weave makes every stroke go over and
+              under in turn (again: the opposite way); --reset makes all normal. --group can be left out when one group
+              has such crossings. Default output: “X Edited.icon”.
             """
         case "render": return """
             vitro render X.icon [-o out.png | -o folder] [options]
