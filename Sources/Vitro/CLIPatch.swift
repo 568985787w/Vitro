@@ -27,8 +27,13 @@ extension CLI {
         let (out, same) = try destination(o.value("output"), source: url, inPlace: false, suffix: " Patched", force: force)
         guard !same else { throw Failure.usage("patch writes a new .icon: -o must not be the original") }
         try prepareIconOutput(out, force: force)
+        // The reference kept beside the result: over one already there only with --force, as any output.
+        let keptReference = out.deletingLastPathComponent().appendingPathComponent(out.deletingPathExtension().lastPathComponent
+                                                                                    .replacingOccurrences(of: " Patched", with: "") + " Crossings Reference.icon")
+        if keepReference, refPath == nil { try prepareIconOutput(keptReference, force: force) }
 
         let work = try scratchFolder("patch")
+        let result = work.appendingPathComponent("Result.icon")   // takes its place when it is done
         var s: CrossingPatch.Settings
         var made: CrossingReference.Made?
         if let refPath {
@@ -63,7 +68,7 @@ extension CLI {
         if let v = name { s.name = v }
         let outcome: CrossingPatch.Outcome
         do {
-            outcome = try CrossingPatch.fit(icon: url, settings: s, output: out, work: work) { if !o.json { FileHandle.standardError.write(($0 + "\n").data(using: .utf8)!) } }
+            outcome = try CrossingPatch.fit(icon: url, settings: s, output: result, work: work) { if !o.json { FileHandle.standardError.write(($0 + "\n").data(using: .utf8)!) } }
         } catch let e as CrossingPatch.Failure { throw Failure(message: e.message) }
 
         r.say("\(out.path) (\(String(format: "%.0f", outcome.milliseconds / 1000)) s)")
@@ -71,10 +76,8 @@ extension CLI {
             func f(_ v: Double) -> String { String(format: "%.0f", v) }
             var kept = m.reference
             if keepReference {
-                kept = out.deletingLastPathComponent().appendingPathComponent(out.deletingPathExtension().lastPathComponent
-                                                                               .replacingOccurrences(of: " Patched", with: "") + " Crossings Reference.icon")
-                try? FileManager.default.removeItem(at: kept)
-                try FileManager.default.copyItem(at: m.reference, to: kept)
+                kept = keptReference
+                try IconPackage.write(to: kept, from: m.reference, existing: .trash) { _ in }
             }
             r.say("From Vitro's crossings of “\(m.iconUpper)”: \(m.crossings) crossing\(m.crossings == 1 ? "" : "s"); reference \(kept.path)")
             r.say("  --spot " + s.spots.map { "\(f($0.x)),\(f($0.y))" }.joined(separator: " --spot "))
@@ -92,7 +95,7 @@ extension CLI {
         var bakedClasses: Set<CrossingPatch.Class> = []
         if bake {
             if !o.json { FileHandle.standardError.write("Baking the crossings…\n".data(using: .utf8)!) }
-            let b = try bakeCrossings(icon: url, into: out, outcome: outcome, group: s.group, work: work)
+            let b = try bakeCrossings(icon: url, into: result, outcome: outcome, group: s.group, work: work)
             bakedClasses = b.classes
             if b.classes.isEmpty {
                 r.say("  --bake: Vitro draws no crossings in an appearance it could bake (\(b.why)); the patch layers stay")
@@ -101,6 +104,7 @@ extension CLI {
             }
             r.json["baked"] = b.baked.map(cliName)
         }
+        try IconPackage.write(to: out, from: result, existing: .trash) { _ in }
         var layers: [[String: Any]] = []
         for l in outcome.layers where !bakedClasses.contains(l.cls) {
             r.say(String(format: "  %@: %@, Liquid Glass off; opacity %.3f in %@, 0 elsewhere", l.name, l.lift ? "white, Plus Lighter" : "black, Multiply",

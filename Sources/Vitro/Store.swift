@@ -520,9 +520,11 @@ final class Store: ObservableObject {
         video.stateChanged = { [weak self] in self?.playbackChanged() }
         backdropVideo.frameChanged = { [weak self] in self?.backdropFrame() }
         backdropVideo.stateChanged = { [weak self] in self?.playbackChanged() }
-        // The Mac's Liquid Glass slider moved while Vitro was behind: glass following it renders again.
+        // The Mac's Liquid Glass slider moved while Vitro was behind: glass following it renders again. Renamed in Finder
+        // meanwhile, the document follows its file.
         diffusionObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.followMovedFile()
                 guard GlassDiffusion.refresh(), let self else { return }
                 self.render()
                 self.canvasSink?()
@@ -662,8 +664,49 @@ final class Store: ObservableObject {
     /// The window title: the scene file's name, like a document window.
     var title: String { fileURL?.deletingPathExtension().lastPathComponent ?? untitledName ?? "Untitled" }
 
-    /// The window's title popover renamed or moved the open file (`TitleDocument`).
-    func fileMoved(to url: URL) { fileURL = url }
+    /// The open file was renamed or moved: an icon's pictures went with it.
+    func fileMoved(to url: URL) {
+        guard let old = fileURL, old != url else { fileURL = url; return }
+        if isIcon {
+            let from = old.path + "/", to = url.path + "/"
+            repoint { $0.hasPrefix(from) ? to + $0.dropFirst(from.count) : $0 }
+        }
+        fileURL = url
+    }
+
+    /// Follows the open file when it was renamed or moved in Finder (not into the Trash).
+    func followMovedFile() {
+        guard let url = fileURL, !FileManager.default.fileExists(atPath: url.path), let now = openFile?.url, now != url,
+              now.pathExtension.lowercased() == url.pathExtension.lowercased(), !now.path.contains("/.Trash") else { return }
+        fileMoved(to: now)
+    }
+
+    /// The pictures' paths changed, not the pictures: no edit, and nothing to undo. Undo steps follow.
+    private func repoint(_ step: @escaping (String) -> String) {
+        fileSteps.add(step)
+        var doc = document
+        doc.mapFiles(step)
+        show(doc)
+        if var base = undoBase { base.mapFiles(step); undoBase = base }
+    }
+
+    private func show(_ doc: SceneDocument) {
+        guard doc != document else { return }
+        applyingUndo = true
+        document = doc
+        applyingUndo = false
+        refreshEdited()
+    }
+
+    /// The open file, and what it said when it was last opened or saved here.
+    private var openFile: OpenFile?
+    private var fileStamp: String?
+    /// Missing pictures the user chose to save without: asked about once.
+    private var acceptedMissing = Set<String>()
+    private var fileSteps = FileSteps()
+    /// Answers what a save asks (`ask`), for tests.
+    var answerSaving: ((SaveQuestion) -> SaveAnswer)?
+
     /// The window's title: the file's name with its extension, as Icon Composer's window shows it ("Maps.icon").
     var windowTitle: String { fileURL?.lastPathComponent ?? title }
     /// The name an imported icon is saved under first (its app's name).
@@ -984,11 +1027,13 @@ final class Store: ObservableObject {
     }
 
     private func registerRestore(_ state: SceneDocument) {
+        fileSteps.need(state)
+        let step = fileSteps.count
         undoManager.registerUndo(withTarget: self) { store in
             let current = store.document
             store.changeCount += store.undoManager.isUndoing ? -1 : 1
             store.applyingUndo = true
-            var restored = state
+            var restored = store.fileSteps.current(state, from: step)
             restored.takePreview(from: current)   // undo leaves the appearance, generation, light… as they are
             restored.fitPlatform()                 // …but not a platform the icon is no longer made for
             store.document = restored
@@ -1276,14 +1321,21 @@ final class Store: ObservableObject {
     }
 
     func open(_ url: URL) {
+        open(url, because: "Opening “\(url.deletingPathExtension().lastPathComponent)” replaces it.")
+    }
+
+    /// `because`: see `mayDiscardChanges`; nil doesn't ask.
+    private func open(_ url: URL, because: String?) {
         do {
-            var doc = url.pathExtension.lowercased() == "icon" ? try IconFile.read(url)
-                                                                : try JSONDecoder().decode(SceneDocument.self, from: Data(contentsOf: url))
+            let stamp = Self.contentStamp(of: url)
+            let icon = url.pathExtension.lowercased() == "icon"
+            var doc = icon ? try IconFile.read(url) : try JSONDecoder().decode(SceneDocument.self, from: Data(contentsOf: url))
+            if !icon { SceneImages.find(&doc, of: url) }
             // The movie's place when it was saved: where it starts (the document itself never has one, see `write`).
             videoStart = doc.background.videoTime
             doc.background.videoTime = nil
             defer { videoStart = nil }
-            replace(with: doc, url: url, because: "Opening “\(url.deletingPathExtension().lastPathComponent)” replaces it.")
+            if replace(with: doc, url: url, because: because) { fileStamp = stamp }
         } catch {
             NSAlert(error: error).runModal()
         }
@@ -1408,6 +1460,10 @@ final class Store: ObservableObject {
         undoCommit = nil
         undoBase = nil
         undoManager.removeAllActions()
+        fileSteps = FileSteps()
+        acceptedMissing = []
+        fileStamp = nil
+        openFile = url.flatMap(OpenFile.init)
         scopes = [:]
         expanded = Set(document.groups.map(\.id))
         selection = nil
@@ -1424,6 +1480,7 @@ final class Store: ObservableObject {
 
     /// Saves where the document came from; asks where the first time.
     func save() {
+        followMovedFile()
         if let url = fileURL { write(to: url) } else { saveAs() }
     }
 
@@ -1466,55 +1523,88 @@ final class Store: ObservableObject {
         write(to: url)
     }
 
-    private func write(to url: URL) {
-        do {
-            if url.pathExtension.lowercased() == "icon" {
-                // Saving over a different .icon replaces it (the save panel asked); our own is updated in place.
-                if url.standardizedFileURL != fileURL?.standardizedFileURL, FileManager.default.fileExists(atPath: url.path) {
-                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-                }
-                try IconFile.write(document, to: url)
-                if document.bakeEffects == true {
-                    let report = try Residual.bake(document, into: url, engine: bakeEngine)
-                    if let problem = report.problem, bakeWarned.insert(url.standardizedFileURL).inserted {
-                        let alert = NSAlert()
-                        alert.messageText = "Vitro Effects weren’t saved into the icon."
-                        alert.informativeText = problem + " The icon was saved without them."
-                        alert.runModal()
-                    }
-                }
-                // Images now live in this icon's Assets folder: point the layers there (not an edit, not undoable).
-                var doc = document
-                let assets = url.appendingPathComponent("Assets")
-                for gi in doc.groups.indices {
-                    for li in doc.groups[gi].layers.indices where doc.groups[gi].layers[li].kind == .image {
-                        let name = URL(fileURLWithPath: doc.groups[gi].layers[li].path).lastPathComponent
-                        let moved = assets.appendingPathComponent(name).path
-                        if FileManager.default.fileExists(atPath: moved) { doc.groups[gi].layers[li].path = moved }
-                    }
-                }
-                if doc != document {
-                    applyingUndo = true
-                    document = doc
-                    applyingUndo = false
-                }
-            } else {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                // The movie's frame shown goes into the file (opened there again), not into the document: playing,
-                // pausing or stepping is not an edit (nothing to undo or save).
-                var saved = document
-                if saved.background.kind == .video, video.path != nil, video.path == saved.background.videoPath, video.frameTime > 0 {
-                    saved.background.videoTime = video.frameTime
-                }
-                try encoder.encode(saved).write(to: url)
+    /// Saves at `url`, whole or not at all: an error, or Cancel to a question, leaves the file there as it was.
+    func write(to url: URL) {
+        commitUndo()   // (its state's pictures are those from before the save)
+        let own = url.standardizedFileURL == fileURL?.standardizedFileURL
+        if own, let fileStamp, let now = Self.contentStamp(of: url), now != fileStamp {
+            switch ask(.changedOnDisk) {
+            case .saveAnyway: break
+            case .revert: open(url, because: nil); return
+            case .cancel: return
             }
+        }
+        do {
+            guard url.pathExtension.lowercased() == "icon" ? try writeIcon(to: url, own: own) : try writeScene(to: url) else { return }
             fileURL = url
-            commitUndo()
+            openFile = OpenFile(url)
+            fileStamp = Self.contentStamp(of: url)
             markSaved()
         } catch {
             NSAlert(error: error).runModal()
         }
+    }
+
+    /// Whether to save although `names` are gone; asked once about the same pictures.
+    private func mayLeaveOut(_ names: [String]) -> Bool {
+        if Set(names).isSubset(of: acceptedMissing) { return true }
+        guard ask(.missing(names)) == .saveAnyway else { return false }
+        acceptedMissing.formUnion(names)
+        return true
+    }
+
+    /// False when the user cancelled.
+    private func writeIcon(to url: URL, own: Bool) throws -> Bool {
+        var problem: String?, kept: [String: String] = [:]
+        func save(refusingMissing: Bool) throws -> IconFile.Saved {
+            // Saving over a different .icon replaces it (the save panel asked); our own is updated in place.
+            try IconFile.write(document, to: url, existing: own ? .update : .trash, refusingMissing: refusingMissing) { package in
+                if document.bakeEffects == true { problem = try Residual.bake(document, into: package, engine: bakeEngine).problem }
+                kept = fileSteps.kept(from: url, before: package)
+            }
+        }
+        let saved: IconFile.Saved
+        do { saved = try save(refusingMissing: true) } catch let gone as MissingFiles {
+            guard mayLeaveOut(gone.names) else { return false }
+            saved = try save(refusingMissing: false)
+        }
+        if !kept.isEmpty { fileSteps.add { [kept] in kept[$0] ?? $0 } }
+        // Pictures now live in this icon's Assets folder: show them from there (not an edit, not undoable).
+        let assets = url.appendingPathComponent("Assets")
+        var doc = document
+        doc.mapFiles { path in
+            guard let name = saved.names[path], !saved.missing.contains(name) else { return path }
+            return assets.appendingPathComponent(name).path
+        }
+        show(doc)
+        if let problem, bakeWarned.insert(url.standardizedFileURL).inserted {
+            let alert = NSAlert()
+            alert.messageText = "Vitro Effects weren’t saved into the icon."
+            alert.informativeText = problem + " The icon was saved without them."
+            alert.runModal()
+        }
+        return true
+    }
+
+    /// False when the user cancelled.
+    private func writeScene(to url: URL) throws -> Bool {
+        // (A scene names its other files where they are: one that is gone may come back.)
+        let gone = document.files.filter { SceneImages.isTemporary($0) && !FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0).lastPathComponent }.sorted()
+        guard gone.isEmpty || mayLeaveOut(gone) else { return false }
+        let kept = try SceneImages.keep(document, beside: url)
+        var doc = document
+        doc.mapFiles { kept[$0] ?? $0 }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        // The movie's frame shown goes into the file (opened there again), not into the document: playing, pausing or
+        // stepping is not an edit (nothing to undo or save).
+        var saved = doc
+        if saved.background.kind == .video, video.path != nil, video.path == document.background.videoPath, video.frameTime > 0 {
+            saved.background.videoTime = video.frameTime
+        }
+        try encoder.encode(saved).write(to: url, options: .atomic)
+        show(doc)
+        return true
     }
 
     /// One SVG per chain of layers, for Icon Composer (see ICExport.swift), in a new folder.

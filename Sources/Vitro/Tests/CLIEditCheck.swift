@@ -4,7 +4,7 @@ import AppKit
 /// The checks of `vitro new` and `vitro set`: each runs the commands in processes of their own, in a folder of its own
 /// under the one given, and reads the icon.json they leave.
 extension SelfTest {
-    @MainActor private final class Bench {
+    @MainActor final class Bench {
         let work: URL
         var fails = 0
 

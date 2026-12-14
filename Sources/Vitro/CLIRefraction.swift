@@ -277,9 +277,7 @@ extension CLI {
         let points = Float(shown.canvasWidth) / Float(w)   // canvas points a pixel
 
         try makeFolder(folder)
-        for f in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where f.hasSuffix(".png") || f.hasSuffix(".f16") {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(f))
-        }
+        removeListed(in: folder, by: "refraction.json")
         var groups: [[String: Any]] = []
         var lines: [String] = []
         var grid = [Float](repeating: 0, count: w * h * 4)

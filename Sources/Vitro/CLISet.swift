@@ -125,16 +125,12 @@ extension CLI {
     /// Writes an edited icon. One saved with Vitro's effects baked in gets them anew, as in Vitro (writing leaves the old
     /// pictures out).
     static func writeEdited(_ doc: SceneDocument, _ out: URL, inPlace: Bool, force: Bool, _ r: Report) throws {
-        if !inPlace { try prepareIconOutput(out, force: force) }
-        try IconFile.write(doc, to: out)
+        let baked = try writeIcon(doc, out, inPlace: inPlace, force: force, r)
         r.json["path"] = out.path
-        if doc.bakeEffects == true {
-            let baked = try Residual.bake(doc, into: out, engine: RenderEngine())
-            if let p = baked.problem {
-                r.say("Vitro's effects not baked: " + p)
-                r.json["bakeProblem"] = p
-                r.code = 1
-            }
+        if let p = baked?.problem {
+            r.say("Vitro's effects not baked: " + p)
+            r.json["bakeProblem"] = p
+            r.code = 1
         }
         r.say(out.path)
     }

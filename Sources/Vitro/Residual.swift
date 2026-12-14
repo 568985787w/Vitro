@@ -85,7 +85,7 @@ enum Residual {
         let plain = try IconFile.read(url, plain: true)
         let assets = url.appendingPathComponent("Assets")
         var layers: [[String: Any]] = []
-        var taken = Set((try? FileManager.default.contentsOfDirectory(atPath: assets.path)) ?? [])
+        var taken = Set(((try? FileManager.default.contentsOfDirectory(atPath: assets.path)) ?? []).map(IconPackage.fold))
         for appearance in appearances {
             var target = doc
             target.platformSetting = nil
@@ -115,8 +115,8 @@ enum Residual {
             let stem = appearance == .default ? name : name + " Dark"
             var file = stem + ".png"
             var i = 2
-            while taken.contains(file) { file = stem + " \(i).png"; i += 1 }
-            taken.insert(file)
+            while taken.contains(IconPackage.fold(file)) { file = stem + " \(i).png"; i += 1 }
+            taken.insert(IconPackage.fold(file))
             guard write16(image, to: assets.appendingPathComponent(file)) else { throw CocoaError(.fileWriteUnknown) }
             layers.append([
                 "name": stem,
@@ -144,8 +144,7 @@ enum Residual {
         if marked { group["vitro"] = ["effects": true] }
         groups.insert(group, at: 0)   // icon.json lists groups top first
         root["groups"] = groups
-        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try data.write(to: jsonURL, options: .atomic)
+        try IconPackage.writeJSON(root, into: url)
         return report
     }
 

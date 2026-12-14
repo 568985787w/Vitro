@@ -31,8 +31,7 @@ extension CLI {
             doc.groups.insert(group, at: 0)
         }
 
-        try prepareIconOutput(out, force: force)
-        try IconFile.write(doc, to: out)
+        try writeIcon(doc, out, inPlace: false, force: force, r)
 
         let made = try readIcon(out)
         r.say(out.path)

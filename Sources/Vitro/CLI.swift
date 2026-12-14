@@ -210,15 +210,42 @@ import GlassRenderer
         URL(fileURLWithPath: ((path ?? fallback) as NSString).expandingTildeInPath).standardizedFileURL
     }
 
-    /// Makes room for a new .icon at `url`: an existing one only goes (to the Trash) with --force.
+    /// Whether a new .icon may go to `url`: over an existing one only with --force. (That one goes to the Trash when the
+    /// new one is complete, IconPackage.swift.)
     static func prepareIconOutput(_ url: URL, force: Bool) throws {
         guard url.pathExtension.lowercased() == "icon" else { throw Failure.usage("\(url.lastPathComponent): the output must end in .icon") }
         let fm = FileManager.default
-        if fm.fileExists(atPath: url.path) {
-            guard force else { throw Failure(message: "\(url.path) exists (--force moves it to the Trash first)") }
-            try fm.trashItem(at: url, resultingItemURL: nil)
-        }
+        guard force || !fm.fileExists(atPath: url.path) else { throw Failure(message: "\(url.path) exists (--force moves it to the Trash first)") }
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+
+    /// Writes an icon a command made or changed, with Vitro's effects baked in anew where it has them (what that did is
+    /// returned). Pictures it names that aren't there are told: the icon is written without them.
+    @discardableResult
+    static func writeIcon(_ doc: SceneDocument, _ out: URL, inPlace: Bool, force: Bool, _ r: Report) throws -> Residual.Report? {
+        if !inPlace { try prepareIconOutput(out, force: force) }
+        var baked: Residual.Report?
+        let saved = try IconFile.write(doc, to: out, existing: inPlace ? .update : .trash) { package in
+            if doc.bakeEffects == true { baked = try Residual.bake(doc, into: package, engine: RenderEngine()) }
+        }
+        if !saved.missing.isEmpty {
+            r.say("missing: " + saved.missing.joined(separator: ", ") + " (the icon names \(saved.missing.count == 1 ? "it, but its file is" : "them, but their files are") gone)")
+            r.json["missingAssets"] = saved.missing
+            r.code = 1
+        }
+        return baked
+    }
+
+    /// Removes the pictures an earlier run of a command wrote into `folder`, as its list there names them, and nothing
+    /// else: the folder may be anyone's. (Every PNG in it went once: `-o ~/Pictures`.)
+    static func removeListed(in folder: URL, by list: String) {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(list)), let root = try? JSONSerialization.jsonObject(with: data) else { return }
+        func names(_ v: Any) -> [String] {
+            if let s = v as? String { return s.hasSuffix(".png") && !s.contains("/") ? [s] : [] }
+            if let a = v as? [Any] { return a.flatMap(names) }
+            return (v as? [String: Any])?.values.flatMap(names) ?? []
+        }
+        for f in Set(names(root)) { try? FileManager.default.removeItem(at: folder.appendingPathComponent(f)) }
     }
 
     static func makeFolder(_ url: URL) throws {
@@ -639,8 +666,7 @@ import GlassRenderer
         guard let made else { return }
         let doc = try readIcon(made.url)
         let out = outputURL(o.value("output"), default: IconImport.safe(made.title) + ".icon")
-        try prepareIconOutput(out, force: force)
-        try IconFile.write(doc, to: out)
+        try writeIcon(doc, out, inPlace: false, force: force, r)
         r.say(out.path)
         for n in made.notes { r.say("note: " + n) }
         r.json["path"] = out.path
@@ -853,6 +879,10 @@ import GlassRenderer
             if g.layers.isEmpty { problems.append(Problem(severity: .info, code: "empty-group", message: "group “\(g.name)” has no layers")) }
             for l in g.layers where l.kind == .image {
                 let where_ = "layer “\(l.name)” in “\(g.name)”"
+                guard !l.path.isEmpty else {
+                    problems.append(Problem(severity: .error, code: "missing-asset", message: "\(where_) names no image"))
+                    continue
+                }
                 guard fm.fileExists(atPath: l.path) else {
                     problems.append(Problem(severity: .error, code: "missing-asset", message: "\(where_): \(URL(fileURLWithPath: l.path).lastPathComponent) is missing"))
                     continue
@@ -874,7 +904,19 @@ import GlassRenderer
                 }
             }
         }
+        // What Vitro draws itself (text, shapes) it reads from its own settings; Icon Composer needs the file.
+        for name in missingAssets(url) where !problems.contains(where: { $0.code == "missing-asset" && $0.message.contains(name) }) {
+            problems.append(Problem(severity: .error, code: "missing-asset", message: "\(name) is missing"))
+        }
         return problems
+    }
+
+    /// The images icon.json names that aren't in Assets.
+    static func missingAssets(_ url: URL) -> [String] {
+        guard let data = try? Data(contentsOf: url.appendingPathComponent("icon.json")),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        let named = (root["groups"] as? [[String: Any]] ?? []).flatMap { $0["layers"] as? [[String: Any]] ?? [] }.compactMap { $0["image-name"] as? String }
+        return Set(named).sorted().filter { !$0.isEmpty && !FileManager.default.fileExists(atPath: url.appendingPathComponent("Assets").appendingPathComponent($0).path) }
     }
 
     /// How far the icon with Vitro's effects is from the plain one, Default and Dark at 256 px: the largest difference
@@ -918,10 +960,7 @@ import GlassRenderer
         }
         r.json["changed"] = changed
         guard !changed.isEmpty else { r.say("nothing to fix"); r.json["path"] = NSNull(); return }
-        if !inPlace { try prepareIconOutput(out, force: o.flag("force")) }
-        try IconFile.write(doc, to: out)
-        r.say(out.path)
-        r.json["path"] = out.path
+        try writeEdited(doc, out, inPlace: inPlace, force: o.flag("force"), r)
     }
 
     /// Where a changed icon goes: -o, the icon itself with --in-place, else beside it with `suffix`.
@@ -944,9 +983,7 @@ import GlassRenderer
         let force = o.flag("force")
         let (out, inPlace) = try destination(o.value("output"), source: url, inPlace: o.flag("in-place"), suffix: " Baked", force: force)
         doc.bakeEffects = true
-        if !inPlace { try prepareIconOutput(out, force: force) }
-        try IconFile.write(doc, to: out)
-        let report = try Residual.bake(doc, into: out, engine: RenderEngine())
+        let report = try writeIcon(doc, out, inPlace: inPlace, force: force, r) ?? Residual.Report()
         r.json["path"] = out.path
         r.json["baked"] = report.baked.map(cliName)
         r.json["changed"] = Dictionary(uniqueKeysWithValues: report.changed.map { (cliName($0.key), $0.value) })
@@ -996,16 +1033,13 @@ import GlassRenderer
         let names = made.ids.compactMap { id in doc.indices(ofLayer: id).map { doc.groups[$0.group].layers[$0.layer].name } }
         r.say("“\(target.layer.name)” split \(mode.title.lowercased()) into \(plural(names.count, "layer")), bottom to top: " + names.map { "“\($0)”" }.joined(separator: ", "))
         for n in made.notes { r.say("note: " + n) }
-        if !inPlace { try prepareIconOutput(out, force: force) }
-        try IconFile.write(doc, to: out)
-        r.say(out.path)
+        try writeEdited(doc, out, inPlace: inPlace, force: force, r)
         r.json["layer"] = target.layer.name
         r.json["group"] = target.group
         r.json["by"] = mode.rawValue
         r.json["layers"] = names
         r.json["notes"] = made.notes
         r.json["gradientFill"] = SVGSplit.hasGradientFill(target.layer)
-        r.json["path"] = out.path
     }
 
     // MARK: link, refresh
@@ -1041,13 +1075,10 @@ import GlassRenderer
             do { try doc.link(target.layer.id, to: file!, icon: true) } catch { throw Failure(message: error.localizedDescription) }
             r.say("“\(target.layer.name)” follows \(URL(fileURLWithPath: file!).lastPathComponent)")
         }
-        if !inPlace { try prepareIconOutput(out, force: force) }
-        try IconFile.write(doc, to: out)
-        r.say(out.path)
+        try writeEdited(doc, out, inPlace: inPlace, force: force, r)
         r.json["layer"] = target.layer.name
         r.json["group"] = target.group
         r.json["file"] = unlink ? NSNull() : file!
-        r.json["path"] = out.path
     }
 
     static func refresh(_ o: inout Options, _ r: Report) throws {
@@ -1069,10 +1100,7 @@ import GlassRenderer
             r.json["path"] = NSNull()
             return
         }
-        if !inPlace { try prepareIconOutput(out, force: force) }
-        try IconFile.write(doc, to: out)
-        r.say(out.path)
-        r.json["path"] = out.path
+        try writeEdited(doc, out, inPlace: inPlace, force: force, r)
     }
 
     // MARK: fit-groups
@@ -1282,7 +1310,7 @@ enum Help {
       version  Vitro's version
 
     Every command takes --json (one JSON object on stdout). `vitro help <command>` for its options.
-    Exit status: 0 done, 1 problems found (check, verify, a failed bake), 2 usage, 3 failure.
+    Exit status: 0 done, 1 problems found (check, verify, a failed bake, or an icon written without a missing image), 2 usage, 3 failure.
     Appearances: default, dark, clear-light, clear-dark, tinted-light, tinted-dark, or all.
     """
 

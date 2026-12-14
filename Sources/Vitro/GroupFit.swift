@@ -423,17 +423,16 @@ enum GroupFit {
     /// Fits the .icon at `source` and writes it to `destination` (a copy of the package with the new icon.json).
     static func write(_ source: URL, to destination: URL, result r: Result) throws {
         let fm = FileManager.default
-        if source.standardizedFileURL != destination.standardizedFileURL {
-            try fm.copyItem(at: source, to: destination)
+        let inPlace = source.standardizedFileURL == destination.standardizedFileURL
+        try IconPackage.write(to: destination, from: source, existing: inPlace ? .update : .trash) { package in
+            let assets = package.appendingPathComponent("Assets")
+            try fm.createDirectory(at: assets, withIntermediateDirectories: true)
+            for (name, text) in r.newAssets { try Data(text.utf8).write(to: assets.appendingPathComponent(name)) }
+            // Assets only the removed effects group used go too.
+            let used = Set((r.root["groups"] as? [[String: Any]] ?? []).flatMap { ($0["layers"] as? [[String: Any]] ?? []).compactMap { $0["image-name"] as? String } }.map(IconPackage.fold))
+            for name in Residual.assets(in: source) where !used.contains(IconPackage.fold(name)) { try? fm.removeItem(at: assets.appendingPathComponent(name)) }
+            try IconPackage.writeJSON(r.root, into: package)
         }
-        let assets = destination.appendingPathComponent("Assets")
-        try fm.createDirectory(at: assets, withIntermediateDirectories: true)
-        for (name, text) in r.newAssets { try Data(text.utf8).write(to: assets.appendingPathComponent(name)) }
-        // Assets only the removed effects group used go too.
-        let used = Set((r.root["groups"] as? [[String: Any]] ?? []).flatMap { ($0["layers"] as? [[String: Any]] ?? []).compactMap { $0["image-name"] as? String } })
-        for name in Residual.assets(in: source) where !used.contains(name) { try? fm.removeItem(at: assets.appendingPathComponent(name)) }
-        let out = try JSONSerialization.data(withJSONObject: r.root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try out.write(to: destination.appendingPathComponent("icon.json"))
     }
 }
 

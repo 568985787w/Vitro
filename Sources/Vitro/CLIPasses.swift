@@ -26,9 +26,7 @@ extension CLI {
         do { result = try Passes.run(shown, names: groups, size: size) } catch let e as Passes.Failure { throw Failure(message: e.message) }
 
         try makeFolder(folder)
-        for f in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where f.hasSuffix(".png") {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(f))
-        }
+        removeListed(in: folder, by: "layers.json")
         let reference = "00 Reference.png"
         var files: [(String, Passes.Blend)] = []
         do {

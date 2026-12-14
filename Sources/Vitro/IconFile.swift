@@ -247,7 +247,7 @@ enum IconFile {
                     l.stretch = LayerRotation.stretchValue(CGSize(width: w, height: h))
                 }
             }
-            l.path = assets.appendingPathComponent(file).path
+            l.path = file.isEmpty ? "" : assets.appendingPathComponent(file).path   // (without an image it was the Assets folder)
             if !plain, let v = o["vitro"] as? [String: Any], let saved = v["link"], let link: LayerLink = decode(saved) { l.link = link }
             let size = Rasterizer.naturalSize(path: l.path) ?? CGSize(width: 100, height: 100)
             l.width = size.width
@@ -447,9 +447,32 @@ enum IconFile {
 
     // MARK: Writing
 
-    /// Writes `doc` as a .icon at `url` (created or updated in place). Image files are copied into its Assets folder;
-    /// shape, text and vector layers are written as SVGs there.
-    static func write(_ doc: SceneDocument, to url: URL) throws {
+    /// What a save did with the files the document uses.
+    struct Saved {
+        /// Each picture's path in the document → its name in the icon's Assets folder.
+        var names: [String: String] = [:]
+        /// Files that were gone: icon.json names them, but Assets doesn't hold them.
+        var missing: [String] = []
+    }
+
+    /// Writes `doc` as a .icon at `url`, whole or not at all (IconPackage.swift). Image files are copied into its Assets
+    /// folder; shape, text and vector layers are written as SVGs there. `refusingMissing`: throws `MissingFiles` instead
+    /// of saving without a picture that is gone. `finish` gets the new package before it takes its place.
+    @discardableResult
+    static func write(_ doc: SceneDocument, to url: URL, existing: IconPackage.Existing = .update, refusingMissing: Bool = false,
+                      finish: (URL) throws -> Void = { _ in }) throws -> Saved {
+        var saved = Saved()
+        try IconPackage.write(to: url, existing: existing) { package in
+            saved = try fill(package, with: doc, own: url.appendingPathComponent("Assets"))
+            if refusingMissing, !saved.missing.isEmpty { throw MissingFiles(names: saved.missing) }
+            try finish(package)
+        }
+        return saved
+    }
+
+    /// Writes `doc` into the package at `url`, which holds the icon as it is now when it is saved in place. `own`: the
+    /// Assets folder of the icon being saved, untouched until the new package takes its place.
+    private static func fill(_ url: URL, with doc: SceneDocument, own: URL) throws -> Saved {
         let settled = doc.settled()
         // Fills only Vitro draws go into the layers' artwork (WrittenFills.swift): the layers as they are saved.
         let plan = WrittenFills.prepare(settled)
@@ -469,10 +492,7 @@ enum IconFile {
         root["color-space-for-untagged-svg-colors"] = doc.svgDisplayP3 == true ? "display-p3" : nil
         putStyles(&root, doc, old: fresh ? nil : rootModel(root)) { _, d in json(d.background, root: true) }
 
-        // Asset names: images keep theirs (claimed first, so a generated SVG never takes an image's name); SVGs that
-        // Vitro wrote last time and no longer needs are removed.
-        var names: [String: String] = [:]   // asset name → what it holds (a file path, or a generated layer)
-        for g in doc.groups { for l in g.layers where l.kind == .image { _ = claim(URL(fileURLWithPath: l.path).lastPathComponent, for: l.path, in: &names) } }
+        // What Vitro wrote last time goes first: files it makes are made anew, and one it no longer needs is gone.
         var generatedBefore = Set(writtenBefore)   // bitmaps of fills written last time (WrittenFills.swift)
         // Saved in place, the file on disk tells what its last save generated (the app's document still holds what it
         // read when it was opened, before that save).
@@ -493,6 +513,26 @@ enum IconFile {
                 if let a = v["rotated"] as? String { generatedBefore.insert(a) }   // a rotated image's file (Rotation.swift)
             }
         }
+        // Effects baked by an earlier save are never read (Residual.swift); their images go too.
+        for name in generatedBefore.union(Residual.assets(in: url)) { try? fm.removeItem(at: assets.appendingPathComponent(name)) }
+
+        // Asset names: pictures keep theirs, those already in an icon before others, and all before a file Vitro makes
+        // takes one. (Only image layers were counted once, and by exact name: “Logo.svg” went over “logo.svg”, and a new
+        // layer's picture over another's fill.)
+        let files = AssetWriter(own: own, folder: assets)
+        var sources: [String] = []
+        for g in doc.groups {
+            for l in g.layers {
+                for var m in [l, plan.originals[l.id]].compactMap({ $0 }) {
+                    if m.kind == .image { sources.append(m.path) }
+                    WrittenFills.mapImagePaths(&m) { sources.append($0); return $0 }
+                }
+            }
+        }
+        sources.removeAll(where: \.isEmpty)
+        let inIcon = { (path: String) in URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent == "Assets" }
+        for path in sources.filter(inIcon) + sources.filter({ !inIcon($0) }) { files.reserve(path) }
+
         var groups: [[String: Any]] = []
         // Layers other layers point at keep their ids: those image fills show, and the sources edge highlights and
         // intersection layers follow (a plain image layer has none otherwise, and a new one each time it is opened: an
@@ -504,22 +544,19 @@ enum IconFile {
             var o = groupJSON(g, canvas: doc.canvas)
             var layers: [[String: Any]] = []
             for l in g.layers.reversed() {
-                layers.append(try layerJSON(l, in: g, canvas: doc.canvas, assets: assets, names: &names, linked: linked,
+                layers.append(try layerJSON(l, in: g, canvas: doc.canvas, files: files, linked: linked,
                                             original: plan.originals[l.id], copyOf: plan.copies[l.id]))
             }
             o["layers"] = layers
             groups.append(o)
         }
         root["groups"] = groups
-        let written = names.filter { WrittenFills.isWritten($0.value) }.keys.sorted()
+        let written = files.names.all.filter { WrittenFills.isWritten($0.content) }.map(\.name)
         if !written.isEmpty {
             var v = root["vitro"] as? [String: Any] ?? [:]
             v["written-assets"] = written
             root["vitro"] = v
         }
-        for name in generatedBefore where names[name] == nil { try? fm.removeItem(at: assets.appendingPathComponent(name)) }
-        // Effects baked by an earlier save are gone from the groups (they are never read); so are their images.
-        for name in Residual.assets(in: url) where names[name] == nil { try? fm.removeItem(at: assets.appendingPathComponent(name)) }
         var features = root["features"] as? [String] ?? []
         func need(_ f: String) { if !features.contains(f) { features.append(f) } }
         for o in groups {
@@ -528,8 +565,59 @@ enum IconFile {
         }
         if !features.isEmpty { root["features"] = features }
 
-        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try data.write(to: url.appendingPathComponent("icon.json"), options: .atomic)
+        try IconPackage.writeJSON(root, into: url)
+        // Every file named is there, or known to be gone.
+        for name in Array(files.copied.values) + files.made where !files.missing.contains(name) && !fm.fileExists(atPath: assets.appendingPathComponent(name).path) {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: own.appendingPathComponent(name).path])
+        }
+        return Saved(names: files.copied, missing: files.missing)
+    }
+
+    /// The Assets folder of an icon being written.
+    private final class AssetWriter {
+        let own: URL, folder: URL
+        private(set) var names = AssetNames()
+        /// Each picture's path → its name here.
+        private(set) var copied: [String: String] = [:]
+        private(set) var missing: [String] = []
+        /// Files Vitro makes.
+        private(set) var made: [String] = []
+        private let present: Set<String>
+
+        init(own: URL, folder: URL) {
+            (self.own, self.folder) = (own.standardizedFileURL, folder)
+            present = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+        }
+
+        func reserve(_ path: String) { _ = names.claim(URL(fileURLWithPath: path).lastPathComponent, for: path) }
+
+        /// A name for a file Vitro makes of `content`.
+        func claim(_ name: String, for content: String) -> String {
+            let n = names.claim(name, for: content)
+            made.append(n)
+            return n
+        }
+
+        /// Copies the file at `path` in, unless the package holds it already (an icon saved in place). Returns its name.
+        func copy(_ path: String) throws -> String {
+            if let known = copied[path] { return known }
+            let fm = FileManager.default
+            let source = URL(fileURLWithPath: path)
+            let name = names.claim(source.lastPathComponent, for: path)
+            copied[path] = name
+            var folderThere: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &folderThere), !folderThere.boolValue else { missing.append(name); return name }
+            if source.lastPathComponent == name, present.contains(name), source.deletingLastPathComponent().standardizedFileURL.path == own.path { return name }
+            try put(source, as: name)
+            return name
+        }
+
+        /// Copies a file Vitro made in under a name claimed for it.
+        func put(_ source: URL, as name: String) throws {
+            let dest = folder.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: dest)
+        }
     }
 
     private static func groupJSON(_ g: GroupModel, canvas: CGSize) -> [String: Any] {
@@ -561,14 +649,14 @@ enum IconFile {
         return o
     }
 
-    private static func layerJSON(_ l: LayerModel, in g: GroupModel, canvas: CGSize, assets: URL,
-                                  names: inout [String: String], linked: Set<UUID> = [],
+    private static func layerJSON(_ l: LayerModel, in g: GroupModel, canvas: CGSize, files: AssetWriter,
+                                  linked: Set<UUID> = [],
                                   original: LayerModel? = nil, copyOf: UUID? = nil) throws -> [String: Any] {
         let fresh = l.icon == nil
         var o = l.icon?.object ?? [:]
         if fresh || (o["name"] as? String ?? o["image-name"] as? String ?? "") != l.name { o["name"] = l.name }   // read as the image's name when missing
         // Compared with the plain reading: a layer with an image fill always writes what Icon Composer reads.
-        putStyles(&o, l, old: fresh ? nil : layer(o, assets: assets, plain: true)) { key, l in
+        putStyles(&o, l, old: fresh ? nil : layer(o, assets: files.own, plain: true)) { key, l in
             switch key {
             case "opacity": l.opacity
             case "blend-mode": blendName(l.blendMode)
@@ -581,15 +669,11 @@ enum IconFile {
         }
 
         var vitro: [String: Any] = [:]
-        if l.kind == .image {
+        if l.kind == .image, l.path.isEmpty {   // a layer without an image, as it was read
+            if !g.overrides.isEmpty || linked.contains(l.id) { vitro["id"] = l.id.uuidString }
+        } else if l.kind == .image {
             // Keep the file's name; copy it in when it lives somewhere else (a new image, or Save As).
-            let source = URL(fileURLWithPath: l.path)
-            let name = claim(source.lastPathComponent, for: l.path, in: &names)
-            let dest = assets.appendingPathComponent(name)
-            if dest.standardizedFileURL.path != source.standardizedFileURL.path, FileManager.default.fileExists(atPath: source.path) {
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.copyItem(at: source, to: dest)
-            }
+            let name = try files.copy(l.path)
             o["image-name"] = name
             if !g.overrides.isEmpty || linked.contains(l.id) { vitro["id"] = l.id.uuidString }
             if let link = l.link { vitro["link"] = encode(link) }   // the file it follows (LinkedFiles.swift)
@@ -598,10 +682,8 @@ enum IconFile {
                 let stem = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
                 let turned = abs(LayerRotation.normalized(l.rotation ?? 0)) > 1e-6
                 let how = turned ? "rotated" : l.flipped == true ? "flipped" : "stretched"
-                let rotated = claim("\(stem) \(how).\(made.url.pathExtension)", for: "rotated:" + l.id.uuidString, in: &names)
-                let dest = assets.appendingPathComponent(rotated)
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.copyItem(at: made.url, to: dest)
+                let rotated = files.claim("\(stem) \(how).\(made.url.pathExtension)", for: "rotated:" + l.id.uuidString)
+                try files.put(made.url, as: rotated)
                 o["image-name"] = rotated
                 vitro["id"] = l.id.uuidString
                 vitro["source"] = name
@@ -612,12 +694,12 @@ enum IconFile {
                 vitro["stretch"] = LayerRotation.stretched(l) ? [st.width, st.height] : nil
             }
         } else {
-            let name = claim(safe(l.name) + ".svg", for: "vitro:" + l.id.uuidString, in: &names)
-            let dest = assets.appendingPathComponent(name)
+            let name = files.claim(safe(l.name) + ".svg", for: "vitro:" + l.id.uuidString)
             if l.rotates, let made = LayerRotation.asset(for: l) {   // the artwork rotated (Rotation.swift)
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.copyItem(at: made.url, to: dest)
+                try files.put(made.url, as: name)
             } else {
+                let dest = files.folder.appendingPathComponent(name)
+                try? FileManager.default.removeItem(at: dest)   // (one left over may be spelled in another case)
                 try (svg(for: l) ?? emptySVG).write(to: dest, atomically: true, encoding: .utf8)
             }
             o["image-name"] = name
@@ -636,14 +718,7 @@ enum IconFile {
             guard case .fill(let f)? = v, f.kind == .image else { return nil }
             if let id = f.imageLayer { return ["layer": id.uuidString] }
             guard !f.imagePath.isEmpty else { return [:] }
-            let source = URL(fileURLWithPath: f.imagePath)
-            let name = claim(source.lastPathComponent, for: f.imagePath, in: &names)
-            let dest = assets.appendingPathComponent(name)
-            if dest.standardizedFileURL.path != source.standardizedFileURL.path, FileManager.default.fileExists(atPath: source.path) {
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.copyItem(at: source, to: dest)
-            }
-            return ["image-name": name]
+            return ["image-name": try files.copy(f.imagePath)]
         }
         if let base = try imageFill(l.baseValue("fill")) { fills[""] = base }
         for (variant, value) in l.variants?.overrides("fill") ?? [] { if let f = try imageFill(value) { fills[variant] = f } }
@@ -652,35 +727,14 @@ enum IconFile {
         // image's file (kept in Assets even where no appearance shows it), to read back; a copy for other appearances.
         if let original {
             var w: [String: Any] = ["asset": o["image-name"] as? String ?? ""]
-            if original.kind == .image {
-                let source = URL(fileURLWithPath: original.path)
-                let name = claim(source.lastPathComponent, for: original.path, in: &names)
-                let dest = assets.appendingPathComponent(name)
-                if dest.standardizedFileURL.path != source.standardizedFileURL.path, FileManager.default.fileExists(atPath: source.path) {
-                    try? FileManager.default.removeItem(at: dest)
-                    try FileManager.default.copyItem(at: source, to: dest)
-                }
-                w["source"] = name
-            }
+            if original.kind == .image, !original.path.isEmpty { w["source"] = try files.copy(original.path) }
             var content = original
             content.icon = nil
             content.mirror = nil
             content.mirrored = nil
             content.displayP3 = nil
             // Pictures its image fills show, copied in and named by their file in Assets.
-            var copied: [String: String] = [:]
-            WrittenFills.mapImagePaths(&content) { path in
-                if let known = copied[path] { return known }
-                let source = URL(fileURLWithPath: path)
-                let name = claim(source.lastPathComponent, for: path, in: &names)
-                let dest = assets.appendingPathComponent(name)
-                if dest.standardizedFileURL.path != source.standardizedFileURL.path, FileManager.default.fileExists(atPath: source.path) {
-                    try? FileManager.default.removeItem(at: dest)
-                    try? FileManager.default.copyItem(at: source, to: dest)
-                }
-                copied[path] = name
-                return name
-            }
+            try WrittenFills.mapImagePaths(&content, files.copy)
             w["layer"] = encode(content)
             vitro["written"] = w
             vitro["id"] = original.id.uuidString
@@ -699,19 +753,6 @@ enum IconFile {
         o["vitro"] = vitro.isEmpty ? nil : vitro
         putMirror(&o, l.mirror)
         return o
-    }
-
-    /// `name`, or `name 2`, `name 3`… if something else in this save already took it. Layers showing the same file share it.
-    private static func claim(_ name: String, for content: String, in names: inout [String: String]) -> String {
-        let url = URL(fileURLWithPath: name)
-        let base = url.deletingPathExtension().lastPathComponent, ext = url.pathExtension
-        var candidate = name, i = 2
-        while let taken = names[candidate], taken != content {
-            candidate = ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)"
-            i += 1
-        }
-        names[candidate] = content
-        return candidate
     }
 
     private static func safe(_ s: String) -> String {

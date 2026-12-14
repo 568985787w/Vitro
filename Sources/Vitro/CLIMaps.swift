@@ -31,9 +31,7 @@ extension CLI {
         do { capture = try GlassMaps.capture(shown, size: size) } catch let e as GlassMaps.Failure { throw Failure(message: e.message) }
 
         try makeFolder(folder)
-        for f in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where f.hasSuffix(".png") || f.hasSuffix(".f16") {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(f))
-        }
+        removeListed(in: folder, by: "maps.json")
         let w = Int(capture.canvas.width), h = Int(capture.canvas.height)
         var groups: [[String: Any]] = []
         var lines: [String] = []

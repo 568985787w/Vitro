@@ -8,7 +8,7 @@ ln -s /Applications/Vitro.app/Contents/Resources/vitro /usr/local/bin/vitro
 
 - `vitro help` lists the commands and `vitro help <command>` shows a command's options.
 - Every command accepts `--json` and then prints one JSON object on standard output.
-- Exit status: 0 done, 1 problems found by check, verify or a failed bake, 2 usage error, 3 failure.
+- Exit status: 0 done, 1 problems found by check, verify or a failed bake, or an icon written without a missing image (`missingAssets` in the JSON), 2 usage error, 3 failure.
 - Options are checked before a command runs: one it does not take, a value given to a switch (`--plain=true`) or an argument too many exits 2, and nothing is written.
 - Appearance names: `default`, `dark`, `clear-light`, `clear-dark`, `tinted-light`, `tinted-dark`, or `all`. Several can be listed, separated by commas.
 - Commands that write an icon create a new file by default. `--force` replaces an existing output, moving the old one to the Trash; `--in-place` changes the original and should be used only when asked.

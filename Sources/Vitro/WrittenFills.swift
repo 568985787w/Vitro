@@ -217,14 +217,14 @@ enum WrittenFills {
     }
 
     /// Changes the picture files of the layer's image fills, in every appearance (saved by their name in Assets).
-    static func mapImagePaths(_ l: inout LayerModel, _ change: (String) -> String) {
-        func map(_ f: inout Fill) { if f.kind == .image, !f.imagePath.isEmpty { f.imagePath = change(f.imagePath) } }
-        map(&l.fill)
+    static func mapImagePaths(_ l: inout LayerModel, _ change: (String) throws -> String) rethrows {
+        func map(_ f: inout Fill) throws { if f.kind == .image, !f.imagePath.isEmpty { f.imagePath = try change(f.imagePath) } }
+        try map(&l.fill)
         guard var v = l.variants else { return }
-        if case .fill(var f)? = v.base["fill"] { map(&f); v.base["fill"] = .fill(f) }
+        if case .fill(var f)? = v.base["fill"] { try map(&f); v.base["fill"] = .fill(f) }
         for k in Array(v.specialized.keys) {
             guard case .fill(var f)? = v.specialized[k]?["fill"] else { continue }
-            map(&f)
+            try map(&f)
             v.specialized[k]?["fill"] = .fill(f)
         }
         l.variants = v
