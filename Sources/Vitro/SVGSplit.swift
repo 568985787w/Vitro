@@ -217,13 +217,13 @@ enum SVGSplit {
 
         let stem = given ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
         let hash = String(format: "%08x", UInt32(truncatingIfNeeded: (path + "|" + mode.rawValue + "|\(text.hashValue)").hashValue))
-        let dir = ImportsFolder.session.appendingPathComponent("Split", isDirectory: true).appendingPathComponent("\(hash)-\(stem)", isDirectory: true)
+        let dir = ImportsFolder.session.appendingPathComponent("Split", isDirectory: true).appendingPathComponent("\(hash)-\(stem)".clipped(to: 255), isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var taken = Set<String>()
         var parts: [Part] = []
         for (n, p) in pieces.enumerated() {
-            var base = "\(stem) \(safe(p.name ?? String(n + 1)))"
+            var base = "\(stem) \(safe(p.name ?? String(n + 1)))".clipped(to: 200)
             if taken.contains(base.lowercased()) { base += " \(n + 1)" }
             taken.insert(base.lowercased())
             let url = dir.appendingPathComponent(base + ".svg")

@@ -64,6 +64,16 @@ enum IconPackage {
     static func fold(_ name: String) -> String { name.uppercased().lowercased() }
 }
 
+extension StringProtocol {
+    /// The start of a name, at most `units` UTF-16 units of it as a file has it (an accent apart from its letter): a Mac
+    /// disk takes 255 for a whole file name.
+    func clipped(to units: Int) -> String {
+        var s = String(prefix(units))
+        while s.decomposedStringWithCanonicalMapping.utf16.count > units { s.removeLast() }
+        return s
+    }
+}
+
 /// Files a save needs that are gone: the icon would be saved without them.
 struct MissingFiles: LocalizedError {
     var names: [String]
@@ -77,14 +87,17 @@ struct AssetNames {
     private var taken: [String: (name: String, content: String)] = [:]   // by folded name
 
     /// `name`, or `name 2`, `name 3`… if something else in this save already took it. Layers showing the same file share it.
+    /// A dot it starts with goes, and what it has over 240 characters: Xcode refuses an icon with such a file (250 is its
+    /// most), and ImageIO writes a picture under a longer name first.
     mutating func claim(_ name: String, for content: String) -> String {
         let url = URL(fileURLWithPath: name)
-        let base = url.deletingPathExtension().lastPathComponent, ext = url.pathExtension
-        var candidate = name, i = 2
-        while let t = taken[IconPackage.fold(candidate)], t.content != content {
-            candidate = ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)"
+        let base = url.deletingPathExtension().lastPathComponent.drop { $0 == "." }, ext = url.pathExtension.isEmpty ? "" : "." + url.pathExtension
+        var candidate = "", i = 1
+        repeat {
+            let end = (i == 1 ? "" : " \(i)") + ext
+            candidate = (base.isEmpty ? "Image" : base).clipped(to: 240 - end.utf16.count) + end
             i += 1
-        }
+        } while taken[IconPackage.fold(candidate)].map { $0.content != content } ?? false
         if let t = taken[IconPackage.fold(candidate)] { return t.name }
         taken[IconPackage.fold(candidate)] = (candidate, content)
         return candidate

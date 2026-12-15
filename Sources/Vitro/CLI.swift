@@ -233,6 +233,10 @@ import GlassRenderer
             r.json["missingAssets"] = saved.missing
             r.code = 1
         }
+        for p in saved.rewritten {
+            r.say(p.why == .type ? "\(p.file) saved as \(p.name): Xcode takes PNG, JPEG, HEIC and SVG files" : "\(p.file) saved upright as \(p.name): Xcode ignores its EXIF orientation")
+        }
+        if !saved.rewritten.isEmpty { r.json["rewrittenAssets"] = saved.rewritten.map { ["file": $0.file, "name": $0.name] } }
         return baked
     }
 
@@ -287,19 +291,28 @@ import GlassRenderer
         }
     }
 
-    /// `--platform`: the round watch icon, or the square one (iOS and macOS draw it alike).
+    /// `--platform`: the round watch icon, or the square one: iOS's or macOS's own, or the one they share. Without it, the
+    /// icon's first.
     static func platform(_ value: String?, of doc: SceneDocument) throws -> Platform {
         let has = IconFile.platforms(of: doc)
         guard let value else { return has.first ?? .square }
-        let p: Platform
+        let wanted: [Platform]
         switch value.lowercased() {
-        case "watch", "watchos": p = .watch
-        case "ios", "macos", "square", "ipados": p = .square
+        case "watch", "watchos": wanted = [.watch]
+        case "ios", "ipados": wanted = [.iOS, .square]
+        case "macos": wanted = [.macOS, .square]
+        case "square": wanted = [.square, .iOS, .macOS]
         default: throw Failure.usage("unknown platform “\(value)” (ios, macos, watchos)")
         }
-        guard has.isEmpty || has.contains(p) else { throw Failure(message: "the icon is not made for \(p == .watch ? "watchOS" : "iOS and macOS")") }
+        if has.isEmpty { return wanted.contains(.square) ? .square : .watch }
+        guard let p = wanted.first(where: has.contains) else { throw Failure(message: "the icon is not made for \(wanted[0].title)") }
         return p
     }
+
+    /// A platform as `--platform` takes it.
+    static func cliName(_ p: Platform) -> String { p == .watch ? "watchos" : p == .macOS ? "macos" : "ios" }
+    /// As ictool takes it: iOS for the square icon iOS and macOS share.
+    static func icName(_ p: Platform) -> String { p == .square ? "iOS" : p.title }
 
     /// `--tint 0.75,0.5`: where on the spectrum (0…1) and how strong (0…1), as the Tinted options.
     static func tint(_ value: String?, doc: SceneDocument) throws -> Tint {
@@ -735,12 +748,7 @@ import GlassRenderer
 
     static func describe(_ doc: SceneDocument, url: URL) -> [String: Any] {
         var out: [String: Any] = ["path": url.path]
-        let platforms = IconFile.platforms(of: doc)
-        let squares = IconFile.squares(of: doc)
-        var names: [String] = []
-        if platforms.contains(.square) { names.append(squares?.platformTitle ?? "iOS, macOS") }
-        if platforms.contains(.watch) { names.append("watchOS") }
-        out["platforms"] = names.joined(separator: " + ")
+        out["platforms"] = IconFile.platforms(of: doc).map(\.title).joined(separator: " + ")
         out["background"] = doc.background.title
         out["mirrorAssets"] = doc.mirrorAssets == true
         out["svgDisplayP3"] = doc.svgDisplayP3 == true
@@ -864,6 +872,7 @@ import GlassRenderer
     static func structureProblems(_ doc: SceneDocument, url: URL) -> [Problem] {
         var problems: [Problem] = []
         let fm = FileManager.default
+        let platforms = IconFile.platforms(of: doc)
 
         // Groups Xcode takes: at most four shown in any one appearance (actool counts them in icon.json).
         if let root = try? JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("icon.json"))) as? [String: Any] {
@@ -874,13 +883,46 @@ import GlassRenderer
                                         message: "\(n) groups are shown; Xcode (actool) takes at most 4 in any appearance",
                                         fix: "vitro fit-groups"))
             }
+            // A layer with an image per appearance that has none somewhere (LayerImages.swift).
+            for g in groups {
+                let group = LayerImages.visible(g)
+                for l in g["layers"] as? [[String: Any]] ?? [] {
+                    guard let images = LayerImages(l) else { continue }
+                    let gaps = images.gaps(on: platforms, visible: zip(group, LayerImages.visible(l)).map { $0 && $1 })
+                    guard !gaps.isEmpty else { continue }
+                    problems.append(Problem(severity: .error, code: "missing-image",
+                                            message: "layer “\(l["name"] as? String ?? images.files[0])” in “\(g["name"] as? String ?? "Group")” has no image in \(LayerImages.title(of: gaps)); Xcode needs one in every appearance",
+                                            fix: "vitro fix files"))
+                }
+            }
+        }
+        // iOS's and macOS's own values in an icon whose iOS and macOS share one design (`Styled.unsharedValues`).
+        if IconFile.squares(of: doc) == .shared {
+            func leftovers<M: Styled>(_ m: M, _ what: String) {
+                let u = m.unsharedValues()
+                guard !u.isEmpty else { return }
+                let platforms = [Platform.iOS, .macOS].filter { p in u.contains { $0.platforms.contains(p) } }
+                problems.append(Problem(severity: .warning, code: "platform-leftovers",
+                                        message: "\(what) has \(platforms.map(\.title).joined(separator: " and ")) values (\(u.map(\.key).joined(separator: ", "))) that the app’s icon uses, not the shared ones Icon Composer shows",
+                                        fix: "vitro set --platform \(platforms.map { $0 == .iOS ? "ios" : "macos" }.joined(separator: "|")) --unset KEY, or squares=unique to show them"))
+            }
+            leftovers(doc, "the background")
+            for g in doc.groups {
+                leftovers(g, "group “\(g.name)”")
+                for l in g.layers { leftovers(l, "layer “\(l.name)” in “\(g.name)”") }
+            }
+        }
+        for name in doc.groups.flatMap({ [$0.name] + $0.layers.map(\.name) }) where name.count > IconFile.longestName {
+            problems.append(Problem(severity: .error, code: "long-name", message: "Xcode takes names of at most \(IconFile.longestName) characters; “\(name.prefix(40))…” has \(name.count)",
+                                    fix: "vitro fix files"))
         }
         for g in doc.groups {
             if g.layers.isEmpty { problems.append(Problem(severity: .info, code: "empty-group", message: "group “\(g.name)” has no layers")) }
             for l in g.layers where l.kind == .image {
                 let where_ = "layer “\(l.name)” in “\(g.name)”"
                 guard !l.path.isEmpty else {
-                    problems.append(Problem(severity: .error, code: "missing-asset", message: "\(where_) names no image"))
+                    let shown = LayerImages.places.contains { (platforms.isEmpty || platforms.contains($0.platform)) && g.showing($0.chain).visible && l.isVisible($0) }
+                    problems.append(Problem(severity: shown ? .error : .info, code: "missing-asset", message: "\(where_) names no image" + (shown ? "" : "; it is hidden everywhere")))
                     continue
                 }
                 guard fm.fileExists(atPath: l.path) else {
@@ -904,6 +946,27 @@ import GlassRenderer
                 }
             }
         }
+        // Files Xcode can't use, or draws otherwise than Icon Composer (`IconPicture`).
+        for (name, layer) in namedAssets(url).sorted(by: { $0.key < $1.key }) {
+            let path = url.appendingPathComponent("Assets").appendingPathComponent(name).path
+            guard fm.fileExists(atPath: path) else { continue }
+            let what = "layer “\(layer)”: Xcode "
+            if name.hasPrefix(".") || name.unicodeScalars.count > 250 {
+                problems.append(Problem(severity: .error, code: "asset-name", message: what + (name.hasPrefix(".") ? "refuses \(name), as its name starts with a dot"
+                                                                                                : "refuses \(name.prefix(40))…, as its name is longer than 250 characters"),
+                                        fix: "vitro fix files"))
+            }
+            switch IconPicture.problem(path) {
+            case .type?:
+                problems.append(Problem(severity: .error, code: "asset-type", message: what + "refuses \(name); it takes PNG, JPEG, HEIC and SVG files",
+                                        fix: IconPicture.rewritten(path) == nil ? nil : "vitro fix files"))
+            case .turned?:
+                problems.append(Problem(severity: .warning, code: "asset-orientation",
+                                        message: what + "ignores the EXIF orientation of \(name), so the app’s icon doesn’t show it upright",
+                                        fix: "vitro fix files"))
+            case nil: break
+            }
+        }
         // What Vitro draws itself (text, shapes) it reads from its own settings; Icon Composer needs the file.
         for name in missingAssets(url) where !problems.contains(where: { $0.code == "missing-asset" && $0.message.contains(name) }) {
             problems.append(Problem(severity: .error, code: "missing-asset", message: "\(name) is missing"))
@@ -911,12 +974,20 @@ import GlassRenderer
         return problems
     }
 
+    /// The images icon.json names, each with the first layer that shows it.
+    private static func namedAssets(_ url: URL) -> [String: String] {
+        guard let data = try? Data(contentsOf: url.appendingPathComponent("icon.json")),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var out: [String: String] = [:]
+        for l in (root["groups"] as? [[String: Any]] ?? []).flatMap({ $0["layers"] as? [[String: Any]] ?? [] }) {
+            for name in IconFile.imageNames(l) where out[name] == nil { out[name] = l["name"] as? String ?? name }
+        }
+        return out
+    }
+
     /// The images icon.json names that aren't in Assets.
     static func missingAssets(_ url: URL) -> [String] {
-        guard let data = try? Data(contentsOf: url.appendingPathComponent("icon.json")),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        let named = (root["groups"] as? [[String: Any]] ?? []).flatMap { $0["layers"] as? [[String: Any]] ?? [] }.compactMap { $0["image-name"] as? String }
-        return Set(named).sorted().filter { !$0.isEmpty && !FileManager.default.fileExists(atPath: url.appendingPathComponent("Assets").appendingPathComponent($0).path) }
+        namedAssets(url).keys.sorted().filter { !FileManager.default.fileExists(atPath: url.appendingPathComponent("Assets").appendingPathComponent($0).path) }
     }
 
     /// How far the icon with Vitro's effects is from the plain one, Default and Dark at 256 px: the largest difference
@@ -941,11 +1012,16 @@ import GlassRenderer
     // MARK: fix
 
     static func fix(_ o: inout Options, _ r: Report) throws {
-        guard let what = o.positional.first else { throw Failure.usage("fix what? strokes (vitro help fix)") }
-        guard ["strokes", "stroke", "svg"].contains(what.lowercased()) else { throw Failure.usage("fix strokes, not “\(what)”") }
+        guard let what = o.positional.first else { throw Failure.usage("fix what? strokes or files (vitro help fix)") }
+        let files = ["files", "file"].contains(what.lowercased())
+        guard files || ["strokes", "stroke", "svg"].contains(what.lowercased()) else { throw Failure.usage("fix strokes or files, not “\(what)”") }
         let url = try iconURL(o.positional.dropFirst().first)
         var doc = try readIcon(url)
         let (out, inPlace) = try destination(o.value("output"), source: url, inPlace: o.flag("in-place"), suffix: " Fixed", force: o.flag("force"))
+        if files {   // every save does it (`IconPicture`, `AssetNames`)
+            guard structureProblems(doc, url: url).contains(where: { $0.fix == "vitro fix files" }) else { r.say("nothing to fix"); r.json["path"] = NSNull(); return }
+            return try writeEdited(doc, out, inPlace: inPlace, force: o.flag("force"), r)
+        }
         var changed: [[String: Any]] = []
         for gi in doc.groups.indices {
             for li in doc.groups[gi].layers.indices where doc.groups[gi].layers[li].kind == .image {
@@ -1134,7 +1210,7 @@ import GlassRenderer
         // else Vitro drawing it as Icon Composer would.
         let doc = try readIcon(url)
         let platform = IconFile.platforms(of: doc).first ?? .square
-        let icPlatform = platform == .watch ? "watchOS" : IconFile.squares(of: doc) == .macOS ? "macOS" : "iOS"
+        let icPlatform = icName(platform)
         let tool = ictoolPath()
         let engine = RenderEngine()
         let work = try scratchFolder("fit")
@@ -1174,7 +1250,7 @@ import GlassRenderer
         r.json["renderer"] = tool == nil ? "vitro" : "ictool"
         r.json["differences"] = rows
         if tool == nil { r.say("(compared with Vitro's renders: ictool not found)") }
-        let compiled = try compile(out, platform: platform == .watch ? "watchos" : icPlatform == "macOS" ? "macos" : "ios", into: try scratchFolder("fit-car"))
+        let compiled = try compile(out, platform: cliName(platform), into: try scratchFolder("fit-car"))
         r.say(compiled.errors.isEmpty ? "actool: compiles" : "actool: " + compiled.errors.joined(separator: "; "))
         r.json["actool"] = ["ok": compiled.errors.isEmpty, "errors": compiled.errors, "warnings": compiled.warnings]
         if !compiled.errors.isEmpty { r.code = 1 }
@@ -1194,10 +1270,9 @@ import GlassRenderer
         var problems = 0
 
         // 1. Xcode takes it.
-        let squares = IconFile.squares(of: doc)
-        // iOS and macOS draw the square icon alike; the one asked for, else the one the icon is made for.
-        let mac = platformName.map { $0.hasPrefix("mac") } ?? (squares == .macOS)
-        let compilePlatform = platform == .watch ? "watchos" : mac ? "macos" : "ios"
+        // (iOS and macOS draw the square icon they share alike: the one asked for.)
+        let mac = platform == .macOS || platform == .square && platformName?.hasPrefix("mac") == true
+        let compilePlatform = mac ? "macos" : cliName(platform)
         let compiled = try compile(url, platform: compilePlatform, into: try scratchFolder("verify-car"))
         r.json["actool"] = ["platform": compilePlatform, "ok": compiled.errors.isEmpty, "errors": compiled.errors, "warnings": compiled.warnings]
         r.say(compiled.errors.isEmpty ? "actool (\(compilePlatform)): compiles" : "actool (\(compilePlatform)): fails")
@@ -1216,7 +1291,7 @@ import GlassRenderer
         let baked = !Residual.assets(in: url).isEmpty
         let c = column(pixels: size, platform: platform, doc: doc)
         let engine = RenderEngine()
-        let icPlatform = platform == .watch ? "watchOS" : mac ? "macOS" : "iOS"
+        let icPlatform = mac ? "macOS" : icName(platform)
         let work = try scratchFolder("verify")
         var rows: [[String: Any]] = []
         for a in list {
@@ -1246,6 +1321,9 @@ import GlassRenderer
             if changes && !baked { line += String(format: "; Vitro's own effects change %.1f%% more (the system leaves them out unless baked: vitro bake)", max(0, effects.over8 - same.over8) * 100) }
             r.say(line)
             if off { problems += 1 }
+        }
+        if platformName == nil, platform == .iOS, IconFile.platforms(of: doc).contains(.macOS) {
+            r.say("(iOS's design; the icon has one of its own for macOS: --platform macos)")
         }
         r.json["renders"] = rows
         r.json["size"] = size
@@ -1298,7 +1376,7 @@ enum Help {
       import   an app, .ipa or Assets.car; system graphic icons; simulator icons; Calendar and Clock
       info     what the icon holds: platforms, groups, layers, materials, Vitro-only features
       check    problems: too many groups, missing assets, SVG strokes iOS 26 fills, soft pictures, Vitro's effects
-      fix      strokes: SVG strokes to outlines, invisible shapes removed
+      fix      strokes: SVG strokes to outlines, invisible shapes removed · files: pictures and names Xcode can't use
       bake     Vitro's own effects saved into the icon as a group of pictures
       verify   compiles with actool and compares Vitro's renders with Icon Composer's (ictool)
       fit-groups  merges neighbouring groups until 4 are shown, as Xcode requires
@@ -1329,9 +1407,9 @@ enum Help {
             Prints the groups and layers with the numbers vitro set takes, and what vitro check finds without rendering.
             """
         case "set": return """
-            vitro set X.icon [--group G] [--layer L] KEY=VALUE… [--appearance dark|mono] [--platform watchos]
+            vitro set X.icon [--group G] [--layer L] KEY=VALUE… [--appearance dark|mono] [--platform watchos|ios|macos]
                       [-o out.icon | --in-place] [--force] [--dry-run]
-            vitro set X.icon [--group G] [--layer L] --unset KEY --appearance dark|mono
+            vitro set X.icon [--group G] [--layer L] --unset KEY [--appearance dark|mono] [--platform watchos|ios|macos]
             vitro set X.icon [--group G] [--layer L] --list
               Changes the icon itself, a group (--group) or a layer (--layer). G and L are names or numbers from the top
               (0 first); --layer "Group/Layer" names both. Keys are icon.json's:
@@ -1356,7 +1434,9 @@ enum Help {
               across the canvas) or layer:Group/Layer (that layer's artwork, where it lies): saved as a picture.
               Without --appearance the value for every appearance changes; appearances with their own keep it (noted).
               --appearance dark or mono (Clear and Tinted) gives that appearance its own value, --platform watchos the
-              watch; --unset drops it. All values are checked before anything is written. --dry-run only prints the changes.
+              watch, ios or macos either of them in an icon with a design for each (squares=unique); --unset drops it,
+              also iOS's or macOS's own value left in a shared icon (vitro check: platform-leftovers).
+              All values are checked before anything is written. --dry-run only prints the changes.
               Default output: “X Edited.icon”.
             """
         case "add": return """
@@ -1627,14 +1707,22 @@ enum Help {
             """
         case "check": return """
             vitro check X.icon [--strict] [--json]
-              Errors: more than 4 groups shown (Xcode refuses), missing assets. Warnings: SVG strokes and invisible shapes
-              that iOS 26 fills (vitro fix strokes), pictures drawn larger than their pixels, Vitro's own effects that the
-              system does not draw (vitro bake). Exit 1 on errors (--strict: on warnings too).
+              Errors: more than 4 groups shown (Xcode refuses), missing assets, files and names Xcode refuses, layers with no
+              image in some appearance (vitro fix files).
+              Warnings: photos whose EXIF orientation Xcode ignores (vitro fix files), SVG strokes and invisible shapes
+              that iOS 26 fills (vitro fix strokes), pictures drawn larger than their pixels, iOS and macOS values a
+              shared icon doesn't show but Xcode builds in (vitro set removes them: see vitro help set), Vitro's own
+              effects that the system does not draw (vitro bake). Exit 1 on errors (--strict: on warnings too).
             """
         case "fix": return """
-            vitro fix strokes X.icon [-o out.icon | --in-place] [--force]
-              Each SVG with unfilled strokes or invisible shapes gets a copy with the strokes as filled outlines and the
-              invisible shapes removed. Default output: “X Fixed.icon” beside it.
+            vitro fix strokes|files X.icon [-o out.icon | --in-place] [--force]
+              strokes   each SVG with unfilled strokes or invisible shapes gets a copy with the strokes as filled outlines
+                        and the invisible shapes removed
+              files     what Xcode can't use as it is: pictures of other types than PNG, JPEG, HEIC and SVG, and photos
+                        turned by their EXIF orientation, become upright PNGs; file names lose a dot they start with, and
+                        layer and group names what they have over 240 characters; a layer with an image per appearance
+                        gets one in every appearance, hidden where it had none (every save by Vitro does all this)
+              Default output: “X Fixed.icon” beside it.
             """
         case "bake": return """
             vitro bake X.icon [-o out.icon | --in-place] [--force]

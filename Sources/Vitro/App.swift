@@ -1019,8 +1019,8 @@ struct GlassKnob: View {
     }
 }
 
-/// Bottom-leading platform switch, as in Icon Composer: "iOS, macOS" (rounded square) and "watchOS" (circle), shown when
-/// the icon is made for both.
+/// Bottom-leading platform switch, as in Icon Composer: "iOS, macOS" (rounded square; "iOS" and "macOS" where each has a
+/// design) and "watchOS" (circle), shown when the icon is made for more than one.
 struct PlatformSwitcher: View {
     let store: Store
     @ObservedObject var state: Snapshot<ToolbarState>
@@ -1036,7 +1036,7 @@ struct PlatformSwitcher: View {
                         // other at once).
                         ZStack {
                             if p == s.platform {
-                                Text(p == .square ? s.squares?.platformTitle ?? p.title : p.title)
+                                Text(p.title)
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.black.opacity(0.75))
                                     .padding(.horizontal, 9.75)
@@ -1053,7 +1053,7 @@ struct PlatformSwitcher: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(p == .square ? s.squares?.platformTitle ?? p.title : p.title)
+                        .accessibilityLabel(p.title)
                         .accessibilityAddTraits(p == s.platform ? .isSelected : [])
                     }
                     .frame(width: 48)

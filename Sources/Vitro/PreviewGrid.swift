@@ -45,8 +45,13 @@ enum PreviewDevice: String, CaseIterable, Identifiable {
         case .mac: [2, 1]
         }
     }
-    static func devices(for platform: Platform, squares: SquarePlatforms = .shared) -> [PreviewDevice] {
-        platform == .watch ? [.watch] : squares.devices
+    static func devices(for platform: Platform) -> [PreviewDevice] {
+        switch platform {
+        case .square: [.mac, .iPhone, .iPad]
+        case .iOS: [.iPhone, .iPad]
+        case .macOS: [.mac]
+        case .watch: [.watch]
+        }
     }
 }
 
@@ -87,8 +92,8 @@ final class PreviewSettings: ObservableObject {
     }
 
     /// The device, scale and large size the boards show for an icon of `platform`.
-    func shown(for platform: Platform, squares: SquarePlatforms = .shared) -> (device: PreviewDevice, scale: Int, hero: Double) {
-        let devices = PreviewDevice.devices(for: platform, squares: squares)
+    func shown(for platform: Platform) -> (device: PreviewDevice, scale: Int, hero: Double) {
+        let devices = PreviewDevice.devices(for: platform)
         let d: PreviewDevice = devices.contains(device) ? device : devices[0]
         let s = d.scales.contains(scale) ? scale : d.scales[0]
         let h = hero.flatMap { d.sizes.contains($0) ? $0 : nil } ?? d.sizes[0]
@@ -158,8 +163,8 @@ struct PreviewLayout {
     static let labelHeight = 18.0, labelGap = 6.0, lineGap = 12.0, columnGap = 8.0
     static let labelFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
 
-    init(platform: Platform, squares: SquarePlatforms = .shared, current: Appearance, settings: PreviewSettings, area: CGSize) {
-        let (device, scale, hero) = settings.shown(for: platform, squares: squares)
+    init(platform: Platform, current: Appearance, settings: PreviewSettings, area: CGSize) {
+        let (device, scale, hero) = settings.shown(for: platform)
         self.device = device
         self.scale = scale
         self.hero = hero
@@ -543,7 +548,7 @@ final class PreviewCanvasNSView: NSView {
     init(store: Store, settings: PreviewSettings) {
         self.store = store
         self.settings = settings
-        plan = PreviewLayout(platform: store.document.platform, squares: store.document.squares, current: store.document.appearance, settings: settings, area: .zero)
+        plan = PreviewLayout(platform: store.document.platform, current: store.document.appearance, settings: settings, area: .zero)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
@@ -626,7 +631,7 @@ final class PreviewCanvasNSView: NSView {
         guard let store else { return }
         if LaunchEnvironment.values["VITRO_PREVIEWLOG"] != nil { print("preview: clear area \(store.canvasClearArea) icon \(store.canvasIconRect) view \(bounds)") }
         makeBackdrops()
-        plan = PreviewLayout(platform: store.document.platform, squares: store.document.squares, current: store.document.appearance, settings: settings, area: clearArea.size)
+        plan = PreviewLayout(platform: store.document.platform, current: store.document.appearance, settings: settings, area: clearArea.size)
         (zoom, origin) = fitCamera(plan.bounds)
         settings.zoomReadout.update(zoom)
         settings.zoomReadout.update(fitted: true)
@@ -1069,7 +1074,7 @@ final class PreviewCanvasNSView: NSView {
         let began = CFAbsoluteTimeGetCurrent()
         defer { if Self.logging { print(String(format: "preview relayout: %.1f ms", (CFAbsoluteTimeGetCurrent() - began) * 1000)); fflush(stdout) } }
         let old = plan
-        plan = PreviewLayout(platform: store.document.platform, squares: store.document.squares, current: store.document.appearance, settings: settings, area: clearArea.size)
+        plan = PreviewLayout(platform: store.document.platform, current: store.document.appearance, settings: settings, area: clearArea.size)
         let animate = animated && phase == .resting
         // (Rounded squares into circles or back: the large icons' outlines morph as their own come in.)
         if (old.device == .watch) != (plan.device == .watch) { shapeMorphFrom = animate ? old.device == .watch : nil }
@@ -1260,14 +1265,14 @@ final class PreviewCanvasNSView: NSView {
 
     /// Another size in the large place (nil: the largest): every board swaps it in at once (see Move).
     private func pick(_ points: Double?) {
-        let largest = store.map { settings.shown(for: $0.document.platform, squares: $0.document.squares) }?.device.sizes.first
+        let largest = store.map { settings.shown(for: $0.document.platform) }?.device.sizes.first
         let wanted = points == largest ? nil : points
         if settings.hero != wanted { settings.hero = wanted }
     }
 
     override func keyDown(with event: NSEvent) {
         guard phase == .resting, let store else { return super.keyDown(with: event) }
-        let (device, _, hero) = settings.shown(for: store.document.platform, squares: store.document.squares)
+        let (device, _, hero) = settings.shown(for: store.document.platform)
         let i = device.sizes.firstIndex(of: hero) ?? 0
         switch event.keyCode {
         case 53 where settings.hero != nil: pick(nil)                                  // Esc: back to the largest
@@ -2163,13 +2168,13 @@ struct PreviewControls: View {
     @ObservedObject var state: Snapshot<ToolbarState>
 
     var body: some View {
-        let squares = state.value.squares ?? .shared
-        let (device, scale, hero) = settings.shown(for: state.value.platform, squares: squares)
+        let devices = PreviewDevice.devices(for: state.value.platform)
+        let (device, scale, hero) = settings.shown(for: state.value.platform)
         let appearances = settings.compare ? Self.summary(settings.appearances) : "Current Appearance"
         HStack(spacing: 12) {
-            if device != .watch, squares.devices.count > 1 {
+            if devices.count > 1 {
                 Picker("Device", selection: Binding(get: { device }, set: { settings.device = $0; settings.hero = nil })) {
-                    ForEach(squares.devices) { Text($0.title).tag($0) }
+                    ForEach(devices) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -2234,7 +2239,7 @@ struct PreviewControls: View {
         // The bar's length changes (the device picker comes or goes with the watch, the appearances' title): the glass
         // stretches or shrinks to it, the controls sliding along.
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: device == .watch)
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: squares)
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: devices)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: appearances)
     }
 

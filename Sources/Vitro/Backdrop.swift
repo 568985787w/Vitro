@@ -163,16 +163,13 @@ enum BackdropPicture {
         }
         // A very large single picture (Icon Composer's backgrounds are 8192 pixels a side, 256 MB decoded) is read at
         // 4096 pixels: the backdrop never needs more.
-        let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
-        let side = max(props?[kCGImagePropertyPixelWidth] as? Int ?? 0, props?[kCGImagePropertyPixelHeight] as? Int ?? 0)
-        let options: CFDictionary? = side > 6144 ? [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 4096,
+        let size = Rasterizer.pixelSize(source, index)
+        let options: CFDictionary? = max(size?.width ?? 0, size?.height ?? 0) > 6144 ? [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 4096,
                                                     kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary : nil
-        guard index < count, let image = options.map({ CGImageSourceCreateThumbnailAtIndex(source, index, $0) }) ?? CGImageSourceCreateImageAtIndex(source, index, nil)
+        guard index < count, let image = options.map({ CGImageSourceCreateThumbnailAtIndex(source, index, $0) }) ?? Rasterizer.upright(source, index)
         else { return nil }
         return Loaded(url: url, image: image, dynamic: dynamic, average: average(image),
-                      pixels: side > 0 ? CGSize(width: props?[kCGImagePropertyPixelWidth] as? Int ?? image.width,
-                                                height: props?[kCGImagePropertyPixelHeight] as? Int ?? image.height)
-                                       : CGSize(width: image.width, height: image.height))
+                      pixels: size ?? CGSize(width: image.width, height: image.height))
     }
 
     static func average(_ image: CGImage) -> CGColor {

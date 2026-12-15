@@ -160,7 +160,7 @@ enum SVGEdit {
         let hash = String(bytes.reduce(UInt64(0xcbf29ce484222325)) { ($0 ^ UInt64($1)) &* 0x100000001b3 }, radix: 16)
         let dir = ImportsFolder.session.appendingPathComponent("Edited", isDirectory: true).appendingPathComponent(hash, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(stem + ".svg")
+        let url = dir.appendingPathComponent(stem.clipped(to: 250) + ".svg")
         if !FileManager.default.fileExists(atPath: url.path) { try Data(bytes).write(to: url, options: .atomic) }
         return url
     }

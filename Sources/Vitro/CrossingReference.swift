@@ -137,7 +137,7 @@ enum CrossingReference {
         guard order.indices.contains(gi) else { throw CrossingPatch.Failure(message: "could not find “\(g.name)” in icon.json") }
         let jg = order[gi]
         var group = groups[jg]
-        var lower = group["layers"] as? [[String: Any]] ?? []
+        var lower = (group["layers"] as? [[String: Any]] ?? []).flatMap { LayerImages.apart($0).reversed() }   // a layer per image, as read
         var upper: [(Int, [String: Any])] = []   // with the layer's place in the group
 
         func jsonIndex(_ l: LayerModel) -> Int? {
@@ -341,11 +341,7 @@ enum CrossingReference {
 
     /// A layer as drawn: a bitmap's own pixels, anything else rendered (an SVG in its own colours, at `pictureScale`).
     static func drawn(_ l: LayerModel) -> CGImage? {
-        if l.kind == .image, !Rasterizer.isSVG(l.path) {
-            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: l.path) as CFURL, nil) else { return nil }
-            return CGImageSourceCreateImageAtIndex(source, 0, nil)
-        }
-        return Rasterizer.image(for: l, pixelScale: pictureScale)
+        l.kind == .image && !Rasterizer.isSVG(l.path) ? Rasterizer.load(path: l.path) : Rasterizer.image(for: l, pixelScale: pictureScale)
     }
 
     /// A layer's picture (drawn into `frame`, canvas points) on a canvas-sized PNG at `pictureScale`, only inside `clip`.

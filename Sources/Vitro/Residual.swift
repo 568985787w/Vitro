@@ -14,8 +14,9 @@ import UniformTypeIdentifiers
 //
 // One group serves Default and Dark: each layer is hidden except in its appearance (layer "hidden" specializations
 // work; a plain "hidden": true beside them hides the layer everywhere). Clear and Tinted recolour the icon, so the
-// effects are hidden there, and on watchOS (a platform value beats an appearance value). actool takes at most four
-// groups visible in any appearance, so an icon that already shows four cannot take the group.
+// effects are hidden there, and on watchOS (a platform value beats an appearance value). Where iOS and macOS each have a
+// design and the effects differ, each has layers of its own. actool takes at most four groups visible in any appearance,
+// so an icon that already shows four cannot take the group.
 //
 // What the images assume: the design generation the system draws (27: macOS 27's ictool and system), the default
 // lighting, the icon as saved. Editing the icon in Icon Composer leaves them stale until Vitro saves it again.
@@ -37,12 +38,7 @@ enum Residual {
     }
 
     /// Groups visible in some appearance or on some platform, as actool counts them.
-    static func visibleGroups(_ groups: [[String: Any]]) -> Int {
-        groups.filter { g in
-            if (g["hidden"] as? Bool) != true { return true }
-            return (g["hidden-specializations"] as? [[String: Any]] ?? []).contains { ($0["value"] as? Bool) == false }
-        }.count
-    }
+    static func visibleGroups(_ groups: [[String: Any]]) -> Int { groups.filter(GroupFit.shown).count }
 
     /// Whether a scene has room for the group: a rough count from the model (the save counts icon.json's groups).
     static func hasRoom(_ doc: SceneDocument) -> Bool {
@@ -74,7 +70,8 @@ enum Residual {
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: jsonURL.path])
         }
         var groups = root["groups"] as? [[String: Any]] ?? []
-        guard IconFile.platforms(of: doc).contains(.square) else {
+        let squares = IconFile.platforms(of: doc).filter { $0 != .watch }
+        guard !squares.isEmpty else {
             report.problem = "Vitro bakes its effects for iOS and macOS; this icon is for watchOS only."
             return report
         }
@@ -86,19 +83,26 @@ enum Residual {
         let assets = url.appendingPathComponent("Assets")
         var layers: [[String: Any]] = []
         var taken = Set(((try? FileManager.default.contentsOfDirectory(atPath: assets.path)) ?? []).map(IconPackage.fold))
-        for appearance in appearances {
-            var target = doc
-            target.platformSetting = nil
-            target.appearance = appearance
-            target.showCurrent()
-            var native = plain
-            native.appearance = appearance
-            native.showCurrent()
-            guard let tImage = engine.render(target, scale: 1, cached: true).image,
-                  let nImage = engine.render(native, scale: 1, cached: true).image,
-                  tImage.width == nImage.width, tImage.height == nImage.height,
-                  let t = pixels(tImage), let n = pixels(nImage) else { continue }
-            let w = tImage.width, h = tImage.height
+        /// The icon with Vitro's effects and without, in an appearance on a platform.
+        func rendered(_ appearance: Appearance, _ platform: Platform) -> (t: [Float], n: [Float], w: Int, h: Int)? {
+            func image(_ d: SceneDocument) -> CGImage? {
+                var d = d
+                d.platform = platform
+                d.appearance = appearance
+                d.showCurrent()
+                return engine.render(d, scale: 1, cached: true).image
+            }
+            guard let tImage = image(doc), let nImage = image(plain), tImage.width == nImage.width, tImage.height == nImage.height,
+                  let t = pixels(tImage), let n = pixels(nImage) else { return nil }
+            return (t, n, tImage.width, tImage.height)
+        }
+        for (appearance, platform) in appearances.flatMap({ a in squares.map { (a, $0) } }) {
+            guard let (t, n, w, h) = rendered(appearance, platform) else { continue }
+            // iOS's and macOS's own layers only where the two differ (the first's serves both).
+            let shared = platform == squares[0]
+                ? squares.dropFirst().allSatisfy { p in rendered(appearance, p).map { $0.t == t && $0.n == n } ?? false }
+                : rendered(appearance, squares[0]).map { $0.t == t && $0.n == n } ?? false
+            if shared && platform != squares[0] { continue }
             let k = Double(doc.canvasWidth) / Double(w)   // points per pixel
             var (b, share) = solve(target: t, native: n, quiet: Float(quiet / 255))
             if let near {
@@ -108,11 +112,11 @@ enum Residual {
                 }
                 share = changedShare(b, target: t, native: n)
             }
-            report.changed[appearance] = share
+            report.changed[appearance] = max(report.changed[appearance] ?? 0, share)
             guard share >= 0.001 else { continue }
             guard let image = cropped(b, width: w, height: h) else { continue }
             let rect = image.1
-            let stem = appearance == .default ? name : name + " Dark"
+            let stem = name + (shared ? "" : " " + platform.title) + (appearance == .default ? "" : " Dark")
             var file = stem + ".png"
             var i = 2
             while taken.contains(IconPackage.fold(file)) { file = stem + " \(i).png"; i += 1 }
@@ -123,13 +127,16 @@ enum Residual {
                 "image-name": file,
                 "glass": false,
                 "position": ["scale": k, "translation-in-points": [rect.midX * k - doc.canvasWidth / 2, rect.midY * k - doc.canvasHeight / 2]],
-                "hidden-specializations": [
+                "hidden-specializations": shared ? [
                     ["value": true],
-                    ["appearance": appearance == .default ? "light" : "dark", "value": false],
+                    ["appearance": appearance.variant, "value": false],
                     ["idiom": "watchOS", "value": true],
+                ] : [
+                    ["value": true],
+                    ["idiom": platform.idiom, "appearance": appearance.variant, "value": false],
                 ],
             ])
-            report.baked.append(appearance)
+            if !report.baked.contains(appearance) { report.baked.append(appearance) }
         }
         guard !layers.isEmpty else { return report }
         var group: [String: Any] = [

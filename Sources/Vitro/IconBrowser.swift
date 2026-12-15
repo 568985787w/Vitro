@@ -1543,10 +1543,7 @@ enum BrowserInfo {
             guard let doc = try? IconFile.read(url) else { add("Icon", "Can’t be read"); break }
             add("Groups", counted(doc.groups.count, doc.groups.reduce(0) { $0 + $1.layers.count }))
             if let json = try? Data(contentsOf: url.appendingPathComponent("icon.json")), let text = String(data: json, encoding: .utf8) {
-                var platforms: [String] = []
-                if text.contains("\"squares\"") { platforms.append("iOS, macOS") }
-                if text.contains("watchOS") { platforms.append("watchOS") }
-                add("Platforms", platforms.joined(separator: ", "))
+                add("Platforms", IconFile.platforms(of: doc).map(\.title).joined(separator: ", "))
                 // Values of their own per appearance (icon.json's specializations).
                 let compact = text.replacingOccurrences(of: " ", with: "")
                 var own: [String] = []

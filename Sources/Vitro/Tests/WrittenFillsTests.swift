@@ -5,7 +5,8 @@ extension SelfTest {
     /// four-colour diagonal gradient; a turned bar, its two colours not at the ends, placed differently in Dark; T's SVG
     /// filled with a picture in Dark only. Saved, the file holds what Icon Composer can show (bitmaps with a fill of
     /// None, a copy for Dark); read back, the layers are as they were; drawn as Icon Composer reads the file, each
-    /// appearance looks as Vitro draws it; saved again, no files are left over.
+    /// appearance looks as Vitro draws it; saved again, no files are left over. And T in one colour in Default with
+    /// the four in Dark, and the other way round.
     @MainActor static func runFillCheck(_ input: String, folder: String) {
         var fails = 0
         func check(_ ok: Bool, _ what: String) { print((ok ? "ok   " : "FAIL ") + what); if !ok { fails += 1 } }
@@ -114,6 +115,24 @@ extension SelfTest {
             // A bitmap's rim is drawn a little unlike its vector's: the edges differ, the insides match.
             check(d.mean < 0.6 && d.over8 < 0.025, String(format: "%@: as saved %.2f levels mean, %.2f%% over 8 (edges)", ap.title, d.mean, d.over8 * 100))
             check(r.mean < 0.05, String(format: "%@: read back %.2f levels mean", ap.title, r.mean))
+        }
+
+        // One colour in one appearance, four in the other: each drawn as Vitro does.
+        for (own, what) in [("dark", "one colour, four in Dark"), ("", "four colours, one in Dark")] {
+            var one = doc, l = art
+            let red = Fill(kind: .solid, color: RGBA(r: 0.9, g: 0.1, b: 0.1))
+            l.fill = own.isEmpty ? four : red
+            l.variants = StyleVariants(base: l.styleValues(), specialized: ["dark": ["fill": .fill(own.isEmpty ? red : four)]])
+            one.groups[0].layers = [l]
+            one.showCurrent()
+            let c = CLI.column(pixels: 512, platform: .square, doc: one)
+            guard let saved = try? CLI.plain(one) else { check(false, what); continue }
+            let worst = [Appearance.default, .dark, .tinted].map { ap -> Double in
+                guard let a = try? CLI.image(one, ap, c, rtl: false, tint: one.tint, engine: engine),
+                      let b = try? CLI.image(saved, ap, c, rtl: false, tint: one.tint, engine: engine) else { return 99 }
+                return levels(Rasterizer.sdr(a), Rasterizer.sdr(b), size: 512).mean
+            }.max()!
+            check(worst < 0.8, String(format: "%@: as saved %.2f levels mean at most", what, worst))
         }
 
         // Saved again: the same files; with the star's fill a colour, its bitmap goes.

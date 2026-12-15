@@ -1020,12 +1020,15 @@ enum SelfTest {
             check("\(mode.title) writes", json(store.document) == #"{"circles":["watchOS"],"squares":"# + want + "}", json(store.document))
             check("\(mode.title) reads back", IconFile.squares(of: store.document) == mode)
             let devices = Set(ExportColumn.all(for: store.document, custom: "").compactMap(\.device))
-            check("\(mode.title) export devices", devices == Set(mode.devices + [.watch]), "\(devices.map(\.rawValue).sorted())")
+            check("\(mode.title) export devices", devices == [.shared: [.mac, .iPhone, .iPad, .watch], .unique: [.mac, .iPhone, .iPad, .watch],
+                                                             .iOS: [.iPhone, .iPad, .watch], .macOS: [.mac, .watch]][mode], "\(devices.map(\.rawValue).sorted())")
+            check("\(mode.title) platforms", IconFile.platforms(of: store.document) == mode.platforms + [.watch] && store.document.platform == mode.platforms[0],
+                  "\(IconFile.platforms(of: store.document).map(\.title)), shown \(store.document.platform.title)")
         }
         let settings = PreviewSettings()
         settings.device = .mac
         store.setPlatforms(squares: .iOS, watch: true); store.commitUndo(); spin()
-        check("iOS Only previews an iOS device", settings.shown(for: .square, squares: store.document.squares).device == .iPhone)
+        check("iOS Only previews an iOS device", settings.shown(for: store.document.platform).device == .iPhone)
         store.setPlatforms(squares: .shared, watch: true); store.commitUndo(); spin()
 
         store.document.platform = .watch; spin()
@@ -1091,6 +1094,7 @@ enum SelfTest {
         if let input = value("--clioptionscheck"), let out = value("--clioptionsout") { MainActor.assumeIsolated { runCLIOptionsCheck(input, folder: out) }; return true }
         if let out = value("--newcheck") { MainActor.assumeIsolated { runNewCheck(folder: out) }; return true }
         if let out = value("--savecheck") { MainActor.assumeIsolated { runSaveCheck(folder: out) }; return true }
+        if let out = value("--compatcheck") { MainActor.assumeIsolated { runCompatCheck(folder: out) }; return true }
         if let out = value("--setcheck") { MainActor.assumeIsolated { runSetCheck(folder: out) }; return true }
         if let out = value("--structurecheck") { MainActor.assumeIsolated { runStructureCheck(folder: out) }; return true }
         if let out = value("--arrangecheck") { MainActor.assumeIsolated { runArrangeCheck(folder: out) }; return true }

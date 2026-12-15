@@ -126,7 +126,8 @@ struct InspectorSection<Content: View>: View {
 }
 
 /// Icon Composer's section scope menu: the appearance on the canvas, or All. With the appearance chosen, edits in the
-/// section change only that appearance; with All, they change every appearance that has no value of its own.
+/// section change only that appearance; with All, they change every appearance that has no value of its own. Where iOS
+/// and macOS are shown apart, the platform too (Icon Composer has it in place of the appearance, for Composition alone).
 struct ScopePicker: View {
     let section: StyleSection
     let store: Store
@@ -143,12 +144,16 @@ struct ScopePicker: View {
     }
 
     var body: some View {
-        let appearance = StyleVariants.title(toolbar.value.chain.own)
-        Picker("", selection: Binding(get: { off ? .all : scopes.value[section] ?? .initial(section) }, set: {
+        let chain = toolbar.value.chain
+        let appearance = StyleVariants.title(chain.own), platform = chain.ownPlatform.map(StyleVariants.title)
+        let chosen = scopes.value[section] ?? .initial(section)
+        let scope: StyleScope = off ? .all : chosen == .platform && platform == nil ? .current : chosen   // (as `VariantChain.target`)
+        Picker("", selection: Binding(get: { scope }, set: {
             store.scopes[section] = $0
-            if section == .color { UserDefaults.standard.set($0 == .current, forKey: "colorScopeFocused") }
+            if section == .color { UserDefaults.standard.set($0 != .all, forKey: "colorScopeFocused") }
         })) {
             Text(appearance).tag(StyleScope.current)
+            if let platform { Text(platform).tag(StyleScope.platform) }
             Text("All").tag(StyleScope.all)
         }
         .labelsHidden()
@@ -158,7 +163,8 @@ struct ScopePicker: View {
         .fixedSize()
         .textCase(nil)
         .disabled(off)
-        .help(off ? "System Glass applies to all appearances" : "Apply edits to \(appearance) only or to all appearances")
+        .help(off ? "System Glass applies to all appearances"
+              : platform.map { "Apply edits to \(appearance) only, to \($0) only, or to all appearances" } ?? "Apply edits to \(appearance) only or to all appearances")
     }
 }
 
@@ -177,24 +183,50 @@ struct VariantRows: View {
     let store: Store
     var layerFill = true
     var mixed = MixedValues()   // several selected: their appearances' values that differ show "Multiple"
+    var origin = CGPoint.zero   // what positions count from, as the property's own row shows them
+    /// An icon whose iOS and macOS share one design: the properties whose iOS or macOS rows the app's icon uses in place
+    /// of the shared values, with those platforms (`Styled.unsharedValues`). Their rows get a note.
+    var leftovers: [String: [Platform]] = [:]
     @ObservedObject var scopes: Snapshot<[StyleSection: StyleScope]>
 
-    init(_ key: String, _ variants: StyleVariants?, inEffect: String? = nil, store: Store, layerFill: Bool = true, mixed: MixedValues = MixedValues()) {
+    init(_ key: String, _ variants: StyleVariants?, inEffect: String? = nil, store: Store, layerFill: Bool = true, mixed: MixedValues = MixedValues(),
+         origin: CGPoint = .zero, leftovers: [String: [Platform]] = [:]) {
         self.key = key
         self.variants = variants
         self.inEffect = inEffect
         self.store = store
         self.layerFill = layerFill
         self.mixed = mixed
+        self.origin = origin
+        self.leftovers = leftovers
         scopes = store.scopeState
     }
 
-    private var section: StyleSection {
+    private var section: StyleSection { Self.section(of: key) }
+
+    private static func section(of key: String) -> StyleSection {
         switch key {
         case "opacity", "blend-mode", "fill": .color
         case "hidden", "position": .composition
         default: .glass
         }
+    }
+
+    /// The properties with appearance rows, in the inspector's order.
+    private static let order = ["opacity", "blend-mode", "fill", "lighting", "specular", "blur-material", "refractivity", "translucency", "shadow",
+                                "glass", "hidden", "position"]
+
+    /// After the section's last row of iOS's or macOS's own, when the app's icon uses some instead of the shared values:
+    /// those rows, the names they show and how many there are.
+    private var leftoverRows: (names: [String], count: Int)? {
+        guard !leftovers.isEmpty else { return nil }
+        // The rows of iOS's or macOS's own a property lists: its own, and those several selected differ in ("Multiple").
+        let rows = { (k: String) in Set((variants?.overrides(k).map(\.variant) ?? []) + (mixed.variants[k] ?? [])).filter(StyleVariants.isPlatformOnly) }
+        let here = Self.order.filter { Self.section(of: $0) == section }
+        guard !rows(key).isEmpty, !here.drop(while: { $0 != key }).dropFirst().contains(where: { !rows($0).isEmpty }) else { return nil }
+        let used = here.flatMap { k in rows(k).filter { v in leftovers[k]?.contains { v.hasPrefix($0.idiom) } == true } }
+        guard !used.isEmpty else { return nil }
+        return (StyleVariants.order.filter(used.contains).map(StyleVariants.title), used.count)
     }
 
     var body: some View {
@@ -212,6 +244,7 @@ struct VariantRows: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, -2)
             }
+            if let rows = leftoverRows { PlatformLeftoversNote(rows: rows.names, count: rows.count) }
         }
     }
 
@@ -232,7 +265,7 @@ struct VariantRows: View {
         }
         .padding(.vertical, -2)   // Icon Composer's rows of an appearance are 40 pt, a property's 43
         .accessibilityElement(children: active ? .contain : .combine)
-        .accessibilityLabel("\(title): \(value.summary(key))")
+        .accessibilityLabel("\(title): \(value.summary(key, from: origin))")
     }
 
     private var selectedLayer: UUID? { if case .layer(let id) = store.selection { id } else { nil } }
@@ -284,7 +317,7 @@ struct VariantRows: View {
                         .disabled(k == .off).opacity(active ? 1 : 0.5)
                 }
             default:   // refraction and layout: their value as text (the property's own row edits them on the shown appearance's scope)
-                Text(value.summary(key)).lineLimit(1)
+                Text(value.summary(key, from: origin)).lineLimit(1)
             }
         }
         .disabled(!active)
@@ -1317,7 +1350,10 @@ struct GroupSections: View {
         let b = GroupBinder(ids: ids.isEmpty ? [g.id] : ids, store: store)
         let multi = ids.count > 1
         let m = mixed
-        let v = { (key: String) in VariantRows(key, g.variants, inEffect: shown.inEffect(g, key), store: store, mixed: m) }
+        let selected = ids.isEmpty ? [g.id] : ids
+        let leftovers = store.isIcon && IconFile.squares(of: store.document) == .shared
+            ? GroupModel.unsharedValues(store.document.groups.filter { selected.contains($0.id) }) : [:]
+        let v = { (key: String) in VariantRows(key, g.variants, inEffect: shown.inEffect(g, key), store: store, mixed: m, leftovers: leftovers) }
         let off = { (key: String) in shown.inEffect(g, key) != nil }   // an appearance's row is the enabled one
         InspectorSection(title: "Color", first: true, scope: (.color, store)) {
             Keyed(g.opacity) { PropertyRow("Opacity", .opacity) { NumberField(value: b(\.opacity, g.opacity)) } }.equatable()
@@ -1505,7 +1541,10 @@ struct LayerSections: View {
         let b = LayerBinder(ids: ids.isEmpty ? [l.id] : ids, store: store)
         let multi = ids.count > 1
         let m = mixed
-        let v = { (key: String) in VariantRows(key, l.variants, inEffect: shown.inEffect(l, key), store: store, mixed: m) }
+        let selected = ids.isEmpty ? [l.id] : ids
+        let leftovers = store.isIcon && IconFile.squares(of: store.document) == .shared
+            ? LayerModel.unsharedValues(store.document.groups.flatMap(\.layers).filter { selected.contains($0.id) }) : [:]
+        let v = { (key: String) in VariantRows(key, l.variants, inEffect: shown.inEffect(l, key), store: store, mixed: m, leftovers: leftovers) }
         let off = { (key: String) in shown.inEffect(l, key) != nil }   // an appearance's row is the enabled one
         // Text layers (Vitro's own, so outside Icon Composer's order): their type first, as Pixelmator Pro's Type.
         let text = l.kind == .text && !(multi && (m("kind") || m("role")))
@@ -1662,7 +1701,7 @@ struct LayerSections: View {
                                   store.editLayer(l.id) { $0.stretch = LayerRotation.stretchValue(CGSize(width: st.width, height: v)) }
                               })) : nil, vitroParts: vitroParts)
                 }.equatable().environment(\.inactiveValue, off("position"))
-                v("position")
+                VariantRows("position", l.variants, inEffect: shown.inEffect(l, "position"), store: store, mixed: m, origin: o, leftovers: leftovers)
             }
             if let inheritedMirror {
                 Keyed([l.mirror.map { $0 ? 1.0 : 0 } ?? -1, inheritedMirror ? 1 : 0]) {
@@ -1763,6 +1802,28 @@ struct SVGStrokesNote: View {
     }
 }
 
+/// Under iOS's and macOS's own rows in an icon whose iOS and macOS share one design: Icon Composer and Vitro draw the
+/// shared values, Xcode builds these into the app (`Styled.unsharedValues`; `vitro check` warns of them).
+struct PlatformLeftoversNote: View {
+    let rows: [String]   // the rows' names ("iOS", "iOS Dark", …)
+    let count: Int       // how many rows (two properties' "iOS" rows are two)
+
+    var body: some View {
+        let names = ListFormatter.localizedString(byJoining: rows)
+        Label {
+            Text(count == 1
+                 ? "The app’s icon uses the \(names) value above, not the shared one the canvas shows: Xcode builds it in. Control-click it and choose Remove Variation, or make iOS and macOS Unique."
+                 : "The app’s icon uses the \(names) values above, not the shared ones the canvas shows: Xcode builds them in. Control-click one and choose Remove Variation, or make iOS and macOS Unique.")
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 4)
+    }
+}
+
 // MARK: - Canvas root
 
 struct CanvasSections: View {
@@ -1805,7 +1866,8 @@ struct CanvasSections: View {
                 if let url = store.chooseVideo() { store.setBackgroundVideo(path: url.path) }
             }, opacity: false, disabled: inEffect != nil, dimTitle: false)
             .help(store.isIcon ? "" : "None: transparent; the canvas background isn’t exported")
-            VariantRows("fill", variants, inEffect: inEffect, store: store, layerFill: false)
+            VariantRows("fill", variants, inEffect: inEffect, store: store, layerFill: false,
+                        leftovers: store.isIcon && IconFile.squares(of: store.document) == .shared ? SceneDocument.unsharedValues([store.document]) : [:])
         } header: {
             HStack {
                 Text("Color")

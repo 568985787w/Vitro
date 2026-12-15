@@ -1330,7 +1330,12 @@ final class Store: ObservableObject {
             let stamp = Self.contentStamp(of: url)
             let icon = url.pathExtension.lowercased() == "icon"
             var doc = icon ? try IconFile.read(url) : try JSONDecoder().decode(SceneDocument.self, from: Data(contentsOf: url))
-            if !icon { SceneImages.find(&doc, of: url) }
+            if !icon {
+                SceneImages.find(&doc, of: url)
+                let was = doc.platform
+                doc.fitPlatform()   // (an icon with a design each for iOS and macOS, see `writeScene`)
+                if doc.platform != was { doc.showCurrent() }
+            }
             // The movie's place when it was saved: where it starts (the document itself never has one, see `write`).
             videoStart = doc.background.videoTime
             doc.background.videoTime = nil
@@ -1601,6 +1606,11 @@ final class Store: ObservableObject {
         var saved = doc
         if saved.background.kind == .video, video.path != nil, video.path == document.background.videoPath, video.frameTime > 0 {
             saved.background.videoTime = video.frameTime
+        }
+        // Vitro 0.2.1 and earlier can't read a scene that shows iOS's or macOS's own design of an icon.
+        if [.iOS, .macOS].contains(saved.platform) {
+            saved.platform = .square
+            saved.showCurrent()
         }
         try encoder.encode(saved).write(to: url, options: .atomic)
         show(doc)

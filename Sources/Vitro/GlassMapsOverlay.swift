@@ -100,7 +100,7 @@ enum GlassMapsView: String, CaseIterable {
         running = (doc, nil)
         let started = CFAbsoluteTimeGetCurrent()
         let options = ["--appearance", CLI.cliName(doc.appearance),
-                       "--platform", doc.platform == .watch ? "watchos" : "ios",
+                       "--platform", CLI.cliName(doc.platform),
                        "--generation", doc.generation == 0 ? "off" : String(doc.generation)]
         let source = self.source
         Self.queue.async { [weak self] in

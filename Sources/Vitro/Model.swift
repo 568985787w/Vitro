@@ -214,16 +214,32 @@ enum Appearance: String, Codable, CaseIterable {
     func mono(tinted: Bool, dark: Bool) -> Appearance { tinted ? (dark ? .tintedDark : .tinted) : (dark ? .clearDark : .clear) }
 }
 
-/// Which kind of device the icon is previewed on: iPhone, iPad and Mac (Icon Composer's "iOS, macOS", a rounded square)
-/// or Apple Watch (a circle).
+/// Which kind of device the icon is previewed on: iPhone, iPad and Mac where they share one design (Icon Composer's
+/// "iOS, macOS", a rounded square), iOS or macOS where each has its own or the icon is made for one of them, or Apple
+/// Watch (a circle).
 enum Platform: String, Codable, CaseIterable {
-    case square, watch
-    var title: String { self == .square ? "iOS, macOS" : "watchOS" }
-    /// icon.json's idiom for values that differ on this platform (measured with ictool: "square" when iOS and macOS
-    /// share one design, "watchOS").
-    var idiom: String { self == .square ? "square" : "watchOS" }
+    case square, iOS, macOS, watch
+    var title: String {
+        switch self {
+        case .square: "iOS, macOS"
+        case .iOS: "iOS"
+        case .macOS: "macOS"
+        case .watch: "watchOS"
+        }
+    }
+    /// icon.json's idioms for values that differ on this platform, the one that counts first (measured with ictool:
+    /// "square" is iOS's and macOS's alike; theirs alone count only while "supported-platforms" lists them).
+    var idioms: [String] {
+        switch self {
+        case .square: ["square"]
+        case .iOS: ["iOS", "square"]
+        case .macOS: ["macOS", "square"]
+        case .watch: ["watchOS"]
+        }
+    }
+    var idiom: String { idioms[0] }
     /// The renderer's device class (measured: 5 draws the round watch icon; 0–4 and 6 the rounded square).
-    var deviceClass: Int { self == .square ? 0 : 5 }
+    var deviceClass: Int { self == .watch ? 5 : 0 }
 }
 
 /// Icon Composer's tint for Tinted: a position on its colour spectrum and a strength (measured from IconComposerFoundation:
@@ -466,7 +482,7 @@ struct SceneDocument: Codable, Equatable {
     var generation = 27        // 26, 27, or 0 = effects disabled
     var appearance = Appearance.default
     var tintSettings: Tint?    // nil = Icon Composer's default tint; a preview setting like `appearance`
-    var platformSetting: Platform?   // nil = iOS, macOS; a preview setting like `appearance`
+    var platformSetting: Platform?   // nil = iOS, macOS together; a preview setting like `appearance`
     var steps = 0x7f8          // GRSteps mask, plus Vitro's own bits (`Steps`)
     /// Vitro's own: in generation 26, add generation 27's refraction (RenderEngine.renderLending). nil = off, and scenes
     /// saved before it existed open with it off. Icon Composer's 26 has no refraction, so this is not written to .icon.

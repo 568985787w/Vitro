@@ -58,7 +58,8 @@ extension SelfTest {
         }
     }
 
-    private static func same(_ a: Any?, _ b: Any?) -> Bool {
+    /// The same JSON.
+    static func same(_ a: Any?, _ b: Any?) -> Bool {
         guard let a, let b else { return a == nil && b == nil }
         return (a as? NSObject)?.isEqual(b) == true
     }

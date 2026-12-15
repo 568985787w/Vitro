@@ -395,9 +395,7 @@ extension LayerRotation {
             var px = pixelSizes[key]
             previewLock.unlock()
             if px == nil {
-                px = CGImageSourceCreateWithURL(URL(fileURLWithPath: l.path) as CFURL, nil)
-                    .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
-                    .flatMap { p in (p[kCGImagePropertyPixelWidth] as? Double).flatMap { w in (p[kCGImagePropertyPixelHeight] as? Double).map { CGSize(width: w, height: $0) } } }
+                px = CGImageSourceCreateWithURL(URL(fileURLWithPath: l.path) as CFURL, nil).flatMap { Rasterizer.pixelSize($0) }
                 previewLock.lock()
                 pixelSizes[key] = px
                 previewLock.unlock()

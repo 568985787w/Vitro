@@ -5,13 +5,14 @@ import Foundation
 // A group's, layer's or the root's own fields always hold what the canvas shows, so drawing, dragging and every
 // inspector row work on plain values. Next to them, `variants` keeps the base value of every property that can
 // differ and the values that override it, keyed by appearance ("light" = Default, "dark", "tinted" = Mono, which
-// Clear and Tinted share), platform ("square" = iOS and macOS, "watchOS"), or both ("watchOS/dark"). It is nil while
-// nothing is overridden: then the fields are the base values.
+// Clear and Tinted share), platform ("square" = iOS and macOS, either alone where an icon has a design for each,
+// "watchOS"), or both ("watchOS/dark"). It is nil while nothing is overridden: then the fields are the base values.
 //
 // What the canvas shows picks its values through a `VariantChain`, most specific first (measured with ictool:
-// platform + appearance, then platform, then appearance, then the base). Store routes each change of a field (see
-// `routeEdits`): to the value the property is shown from when that is not the base, or to the chain's own key when
-// the inspector section's scope is the shown appearance, else to the base.
+// platform + appearance, then platform, then appearance, then the base; iOS and macOS go on to what they share before
+// the appearance; an Automatic fill in Dark or Mono goes on to what Default shows, see `drawnVariant`). Store routes
+// each change of a field (see `routeEdits`): to the value the property is shown from, or, when the inspector section's
+// scope is the shown appearance (or platform), to that one's own (see `VariantChain.target`).
 
 /// The value of one property that can differ per appearance, in the model's terms.
 enum StyleValue: Codable, Hashable {
@@ -25,8 +26,22 @@ enum StyleValue: Codable, Hashable {
     case shadow(ShadowKind, Double)
     case position(Double, Double, Double)   // x, y, scale
 
-    /// Short text for the inspector's variant rows.
-    func summary(_ key: String) -> String {
+    /// The same value, its numbers read from the file or from the text kept of it (`IconJSON`), which may differ in the
+    /// last bit.
+    func isSame(as o: StyleValue) -> Bool {
+        func near(_ pairs: (Double, Double)...) -> Bool { pairs.allSatisfy { abs($0 - $1) <= 1e-12 * max(1, abs($0), abs($1)) } }
+        return switch (self, o) {
+        case let (.number(a), .number(b)): near((a, b))
+        case let (.toggle(on, a), .toggle(other, b)): on == other && near((a, b))
+        case let (.refraction(on, a, c), .refraction(other, b, d)): on == other && near((a, b), (c, d))
+        case let (.shadow(kind, a), .shadow(other, b)): kind == other && near((a, b))
+        case let (.position(a, c, e), .position(b, d, f)): near((a, b), (c, d), (e, f))
+        default: self == o
+        }
+    }
+
+    /// Short text for the inspector's variant rows; a position as counted from `origin`.
+    func summary(_ key: String, from origin: CGPoint = .zero) -> String {
         func percent(_ v: Double) -> String { "\(Int((v * 100).rounded())) %" }
         switch self {
         case .bool(let b):
@@ -42,7 +57,7 @@ enum StyleValue: Codable, Hashable {
         case .toggle(let on, let v): return on ? percent(v) : "Off"
         case .refraction(let on, let s, let d): return on ? "\(percent(s)), depth \(percent(d))" : "Off"
         case .shadow(let k, let v): return k == .off ? "Off" : "\(k.title) \(percent(v))"
-        case .position(let x, let y, let s): return "\(Int(x.rounded())), \(Int(y.rounded())) · \(percent(s))"
+        case .position(let x, let y, let s): return "\(Int((x - origin.x).rounded())), \(Int((y - origin.y).rounded())) · \(percent(s))"
         }
     }
 }
@@ -50,9 +65,10 @@ enum StyleValue: Codable, Hashable {
 /// The inspector sections, each with its own scope menu.
 enum StyleSection: String, CaseIterable { case color = "Color", glass = "Liquid Glass", composition = "Composition" }
 
-/// What edits in a section change: the shown appearance only, or every appearance without its own value.
+/// What edits in a section change: the shown appearance only, the shown platform only (iOS or macOS, where an icon has a
+/// design for each), or every appearance without its own value.
 enum StyleScope: Hashable {
-    case all, current
+    case all, current, platform
     /// Icon Composer starts its sections on All, and keeps the Color section's choice between launches (its
     /// "appearance-focused" default); so does Vitro ("colorScopeFocused").
     static func initial(_ section: StyleSection) -> StyleScope {
@@ -77,11 +93,13 @@ struct VariantPresentation: Equatable {
         return m.source(key, chain)
     }
 
-    /// `m` as the inspector's property rows show it: the base value of every property shown from an appearance's own value.
+    /// `m` as the inspector's property rows show it: the base value of every property shown from an appearance's own
+    /// value (also one that isn't the shown appearance's: Dark draws Default's own fill where it has none, see
+    /// `Styled.drawnVariant`).
     func presented<M: Styled>(_ m: M) -> M {
         guard m.variants != nil else { return m }
         var p = m
-        for k in M.styleKeys where inEffect(m, k.key) != nil {
+        for k in M.styleKeys where listsVariants(k.section) && (m.source(k.key, chain) ?? m.drawnVariant(k.key, chain)) != nil {
             if let base = m.baseValue(k.key) { k.set(&p, base) }
         }
         return p
@@ -102,12 +120,12 @@ struct StyleVariants: Codable, Equatable {
     var specialized: [String: [String: StyleValue]] = [:]      // variant ("dark", "watchOS", "square/dark", …) → key → value
 
     static let appearances = ["light", "dark", "tinted"]
-    static let idioms = ["square", "watchOS"]
+    static let idioms = ["square", "iOS", "macOS", "watchOS"]
     /// Every variant Vitro reads and writes, in the order they are listed and written.
     static let order = appearances + idioms.flatMap { i in [i] + appearances.map { "\(i)/\($0)" } }
 
     static func title(_ variant: String) -> String {
-        let names = ["light": "Default", "dark": "Dark", "tinted": "Mono", "square": "iOS, macOS", "watchOS": "watchOS"]
+        let names = ["light": "Default", "dark": "Dark", "tinted": "Mono", "square": "iOS, macOS"]
         return variant.split(separator: "/").map { names[String($0)] ?? String($0) }.joined(separator: " ")
     }
 
@@ -136,8 +154,10 @@ extension Styled {
     }
 
     /// The variant a property's shown value comes from (nil: the base).
-    func source(_ key: String, _ chain: VariantChain) -> String? {
-        chain.keys.first { variants?.specialized[$0]?[key] != nil }
+    func source(_ key: String, _ chain: VariantChain) -> String? { source(key, chain.keys) }
+
+    private func source(_ key: String, _ keys: [String]) -> String? {
+        keys.first { variants?.specialized[$0]?[key] != nil }
     }
 
     /// This object with its fields set to what `chain` shows.
@@ -150,21 +170,21 @@ extension Styled {
         return m
     }
 
-    /// The most specific variant's own value for `key` that the canvas draws. An Automatic fill there is passed over, as
-    /// Icon Composer does: a variant's "automatic" fill draws the next value down the chain (measured with ictool on a
-    /// black SVG in Dark: base System Light, Dark "automatic" → System Light's grey, not the black artwork; base blue,
-    /// System Dark, red or None likewise; Automatic everywhere stays the artwork's colours, and a Dark "none" is None).
+    /// The variant's own value for `key` that the canvas draws (nil: the base).
     private func shown(_ key: String, _ chain: VariantChain) -> StyleValue? {
         drawnVariant(key, chain).flatMap { variants?.specialized[$0]?[key] }
     }
 
-    /// The variant that value is from (nil: the base). Unlike `source`, not one whose own fill is Automatic.
+    /// The variant that value is from (nil: the base): the most specific one, except that an Automatic fill in Dark or
+    /// Mono, the base's too, draws what Default shows on the same platform, whatever lies between (measured with ictool:
+    /// base red, Dark "automatic" → red; base Automatic, Default's own red → red in Dark and Mono; base red, Dark green,
+    /// the platform's Dark "automatic" → red). Automatic there as well, it is the artwork's own colours; so it is in
+    /// Default itself (base red, Default's own "automatic" → the artwork). "None" is the artwork's colours anywhere.
     func drawnVariant(_ key: String, _ chain: VariantChain) -> String? {
-        chain.keys.first { c in
-            guard let value = variants?.specialized[c]?[key] else { return false }
-            if case .fill(let f) = value, f.kind == .automatic { return false }
-            return true
-        }
+        let first = source(key, chain.keys)
+        let value = first.map { variants?.specialized[$0]?[key] } ?? variants?.base[key]
+        guard chain.keys != chain.defaults, case .fill(let f)? = value, f.kind == .automatic else { return first }
+        return source(key, chain.defaults)
     }
 
     /// Records where the fields changed since `old` (both showing `chain`) belong: see the top of this file.
@@ -174,9 +194,7 @@ extension Styled {
         for k in Self.styleKeys {
             let after = k.get(self)
             guard k.get(old) != after else { continue }
-            // Default's own scope edits the base, as Icon Composer's (its "Default" writes no "light" specialization:
-            // 12 among 60 000 in the .icon files at hand); the other appearances get their own value.
-            if let target = source(k.key, chain) ?? (scope(k.section) == .current && chain.own != "light" ? chain.own : nil) {
+            if let target = chain.target(from: source(k.key, chain), scope(k.section)) {
                 var v = variants ?? StyleVariants(base: old.styleValues())
                 v.specialized[target, default: [:]][k.key] = after
                 variants = v
@@ -197,17 +215,86 @@ extension Styled {
     }
 }
 
+extension StyleVariants {
+    /// iOS's or macOS's own value ("iOS", "macOS/dark", …), which only an icon with a design for each shows.
+    static func isPlatformOnly(_ variant: String) -> Bool { variant.hasPrefix("iOS") || variant.hasPrefix("macOS") }
+}
+
+extension Styled {
+    /// In an icon whose iOS and macOS share one design, the properties whose own iOS or macOS value (left from a Unique
+    /// design) Xcode builds into the app in place of what the shared design shows, with the platforms where it does:
+    /// Icon Composer and ictool ignore those values there, actool doesn't (measured, Xcode 27.2 and 27.3). A value
+    /// equal to the shared one changes nothing and isn't listed.
+    func unsharedValues() -> [(key: String, platforms: [Platform])] {
+        guard let v = variants, v.specialized.keys.contains(where: StyleVariants.isPlatformOnly) else { return [] }
+        let looks = { (p: Platform) in [Appearance.default, .dark, .tinted].map { a in showing(VariantChain(platform: p, appearance: a)) } }
+        let shared = looks(.square), own = [Platform.iOS, .macOS].map { p in (platform: p, looks: looks(p)) }
+        return Self.styleKeys.compactMap { k in
+            let platforms = own.filter { o in zip(o.looks, shared).contains { mine, theirs in k.get(mine) != k.get(theirs) } }.map(\.platform)
+            return platforms.isEmpty ? nil : (k.key, platforms)
+        }
+    }
+
+    /// `unsharedValues` of several objects (those selected), by property.
+    static func unsharedValues(_ ms: [Self]) -> [String: [Platform]] {
+        var out: [String: [Platform]] = [:]
+        for u in ms.flatMap({ $0.unsharedValues() }) {
+            out[u.key] = [Platform.iOS, .macOS].filter { p in out[u.key]?.contains(p) == true || u.platforms.contains(p) }
+        }
+        return out
+    }
+}
+
 /// Which variants the canvas shows, most specific first, and where edits for "this appearance only" go.
 struct VariantChain: Equatable {
     var keys: [String]
+    /// The same for Default on this platform.
+    var defaults: [String]
     var own: String
+    /// The same for "this platform only": iOS or macOS, shown on its own.
+    var ownPlatform: String?
+    private var appearance: String
 
     /// Icon Composer's watchOS has no appearances (ictool renders every rendition as Default, light values included);
     /// Vitro still previews watch icons dark, clear and tinted, from the watch's and the appearance's own values.
     init(platform: Platform, appearance: Appearance) {
         let a = appearance.variant, i = platform.idiom
-        keys = ["\(i)/\(a)", i, a]
-        own = platform == .watch ? (a == "light" ? i : "\(i)/\(a)") : a
+        keys = Self.keys(platform.idioms, a)
+        defaults = Self.keys(platform.idioms, "light")
+        let here = a == "light" ? i : "\(i)/\(a)"
+        own = platform == .watch ? here : a
+        ownPlatform = platform == .iOS || platform == .macOS ? here : nil
+        self.appearance = a
+    }
+
+    private static func keys(_ idioms: [String], _ appearance: String) -> [String] {
+        idioms.flatMap { ["\($0)/\(appearance)", $0] } + [appearance]
+    }
+
+    /// Where a variant's value comes from when it has none of its own, itself first ("iOS/dark": iOS's, then what iOS and
+    /// macOS share, then Dark's).
+    static func keys(of variant: String) -> [String] {
+        let parts = variant.split(separator: "/").map(String.init)
+        let appearance = parts.first(where: StyleVariants.appearances.contains)
+        let idioms = Platform.allCases.first { $0.idiom == parts.first }?.idioms ?? []
+        return idioms.flatMap { i in [appearance.map { "\(i)/\($0)" }, i].compactMap { $0 } } + [appearance].compactMap { $0 }
+    }
+
+    /// Where an edit in `scope` goes, for a property shown from `source` (nil: the base). Default's own scope edits the
+    /// base, as Icon Composer's (its "Default" writes no "light" specialization: 12 among 60 000 in the .icon files at
+    /// hand). The scope's own value doesn't show where a platform's counts before it: Default then edits the platform's,
+    /// Dark and Mono add one for that platform in that appearance, so that Default keeps its own (Icon Composer's, measured).
+    func target(from source: String?, _ scope: StyleScope) -> String? {
+        let mine: String
+        switch scope {
+        case .all: return source
+        case .current: mine = own
+        case .platform: mine = ownPlatform ?? own
+        }
+        guard let source else { return mine == "light" ? nil : mine }
+        let rank = { (v: String) in keys.firstIndex(of: v) ?? keys.count }
+        guard rank(source) <= rank(mine) else { return mine }
+        return appearance == "light" || source.hasSuffix(appearance) ? source : "\(source)/\(appearance)"
     }
 }
 

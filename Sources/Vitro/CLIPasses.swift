@@ -71,7 +71,7 @@ extension CLI {
         var mapFiles: [String] = []
         if withMaps {
             let mapsFolder = folder.appendingPathComponent("Maps")
-            var options = ["--appearance", cliName(appearance), "--platform", platform == .watch ? "watchos" : "ios", "--size", String(size)]
+            var options = ["--appearance", cliName(appearance), "--platform", cliName(platform), "--size", String(size)]
             if let g = generationOption { options += ["--generation", g] }
             let (json, problem) = mapsInOwnProcess(url, folder: mapsFolder, options: options)
             if let problem {

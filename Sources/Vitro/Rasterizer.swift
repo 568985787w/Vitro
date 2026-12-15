@@ -416,11 +416,50 @@ enum Rasterizer {
         let date = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let key = "\(path)|\(date)" as NSString
         if let image = bitmaps.object(forKey: key) { return image }
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        else { return nil }
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let image = upright(source) else { return nil }
         bitmaps.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         return image
+    }
+
+    /// A picture of an image file turned as the file says (its EXIF orientation), as Icon Composer draws it. It was drawn
+    /// as its pixels lie: a photo taken upright lay on its side.
+    static func upright(_ source: CGImageSource, _ index: Int = 0) -> CGImage? {
+        guard orientation(source, index) != 1, let size = pixelSize(source, index) else {
+            return CGImageSourceCreateImageAtIndex(source, index, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        }
+        // A “thumbnail” of its own size: the same pixels, turned (its depth and color space stay).
+        return CGImageSourceCreateThumbnailAtIndex(source, index, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(size.width, size.height), kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary)
+    }
+
+    /// The EXIF orientation of a picture, 1 (upright) to 8.
+    private static func orientation(_ source: CGImageSource, _ index: Int) -> Int {
+        let o = (CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any])?[kCGImagePropertyOrientation] as? Int ?? 1
+        return (1...8).contains(o) ? o : 1
+    }
+
+    /// The size in pixels of a picture as `upright` gives it, without decoding it.
+    static func pixelSize(_ source: CGImageSource, _ index: Int = 0) -> CGSize? {
+        guard let p = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? Double, let h = p[kCGImagePropertyPixelHeight] as? Double else { return nil }
+        return orientation(source, index) >= 5 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+    }
+
+    /// Whether a bitmap file's pixels lie turned or flipped in it (see `upright`).
+    static func turned(_ path: String) -> Bool {
+        !isSVG(path) && remembered("turned|" + path) {
+            CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil).map { orientation($0, 0) != 1 } ?? false
+        }
+    }
+
+    /// `image` in 8-bit sRGB.
+    static func rgb(_ image: CGImage) -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage()
     }
 
     /// The part of a bitmap with anything drawn in it (pixels, top-left origin); nil if it is empty.
@@ -535,7 +574,7 @@ enum Rasterizer {
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 // FNV-1a: stable between launches (String.hashValue is not), so a file keeps one copy.
                 let hash = key.utf8.reduce(UInt64(0xcbf29ce484222325)) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
-                let copy = dir.appendingPathComponent(String(hash, radix: 16) + "-" + url.lastPathComponent)
+                let copy = dir.appendingPathComponent(String(hash, radix: 16) + "-" + url.lastPathComponent.suffix(100))
                 if (try? cleaned.write(to: copy, atomically: true, encoding: .utf8)) != nil { out = copy }
             }
         }
@@ -574,7 +613,7 @@ enum Rasterizer {
             let dir = ImportsFolder.root.appendingPathComponent("SVG", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let hash = key.utf8.reduce(UInt64(0xcbf29ce484222325)) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
-            let copy = dir.appendingPathComponent(String(hash, radix: 16) + "-" + url.lastPathComponent)
+            let copy = dir.appendingPathComponent(String(hash, radix: 16) + "-" + url.lastPathComponent.suffix(100))
             if (try? changed.write(to: copy, atomically: true, encoding: .utf8)) != nil { out = copy }
         }
         drawnAreaLock.lock()

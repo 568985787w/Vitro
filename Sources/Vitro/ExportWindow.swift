@@ -87,12 +87,12 @@ struct ExportWindowView: View {
                         Menu {
                             Picker("Platform", selection: Binding(get: { platform }, set: { session.platform = $0 })) {
                                 ForEach(platforms, id: \.self) { p in
-                                    Text(p == .square ? doc.value.squares.platformTitle : p.title).tag(p)
+                                    Text(p.title).tag(p)
                                 }
                             }
                             .pickerStyle(.inline)
                         } label: {
-                            Label("Platform", systemImage: platform == .watch ? "applewatch" : "macbook.and.iphone")
+                            Label("Platform", systemImage: [.iOS: "iphone", .macOS: "macbook", .watch: "applewatch"][platform] ?? "macbook.and.iphone")
                         }
                         .help("Platform")
                     }
@@ -175,7 +175,7 @@ final class ExportSession: ObservableObject {
     }
     /// The full canvas's pixels: 1024, a watch icon's 1088.
     static func fullPixels(_ d: SceneDocument, _ p: Platform) -> Int {
-        ExportColumn.all(for: d, custom: "").first { $0.full && $0.platform == p }?.pixels ?? Int(d.canvasWidth)
+        ExportColumn.all(for: d, custom: "").first { $0.full && $0.platforms.contains(p) }?.pixels ?? Int(d.canvasWidth)
     }
 }
 
@@ -215,7 +215,7 @@ struct ExportPreset: Identifiable {
     static func all(current: Appearance, platform: Platform) -> [ExportPreset] {
         [
             ExportPreset(id: "appStore", title: "App Store (Default, 1024 px)") { a, c in a == .default && c.id == "full" },
-            ExportPreset(id: "current", title: "Current Appearance, Full Size") { a, c in a == current && c.full && c.platform == platform },
+            ExportPreset(id: "current", title: "Current Appearance, Full Size") { a, c in a == current && c.full && c.platforms.contains(platform) },
             ExportPreset(id: "allFull", title: "All Appearances, Full Size") { _, c in c.full },
             ExportPreset(id: "mac", title: "Mac Set (Default)") { a, c in a == .default && c.device == .mac },
             ExportPreset(id: "ios", title: "iOS Set (Default)") { a, c in a == .default && (c.device == .iPhone || c.device == .iPad) },
@@ -283,7 +283,9 @@ extension ExportSettings {
 
     /// The number of images an export writes.
     func imageCount(_ columns: [ExportColumn], mirrors: Bool) -> Int {
-        cells(in: columns).count * (mirrors && direction == .both ? 2 : 1)
+        let ticked = cells(in: columns)
+        return columns.reduce(0) { n, c in n + Appearance.allCases.filter { ticked.contains(Self.key($0, c)) }.count * c.platforms.count }
+            * (mirrors && direction == .both ? 2 : 1)
     }
 }
 
@@ -709,7 +711,7 @@ struct ExportInspector: View {
     private var settings: ExportSettings { session.settings }
     private var columns: [ExportColumn] { ExportColumn.all(for: doc.value, custom: settings.custom) }
     private var mirrors: Bool { let d = doc.value; return d.groups.contains { g in g.layers.contains { d.mirrorable($0, in: g) } } }
-    private var squares: Bool { columns.contains { $0.platform == .square } }
+    private var squares: Bool { columns.contains { $0.platform != .watch } }
     private var frame: IconFrame { settings.frame ?? .full }
     private var platform: Platform {
         let p = IconFile.platforms(of: doc.value)
@@ -965,7 +967,7 @@ struct ExportInspector: View {
                 let parts = k.split(separator: "|", maxSplits: 1).map(String.init)
                 guard parts.count == 2, let c = byID[parts[1]] else { return sum }
                 let bpp = Appearance(rawValue: parts[0]).flatMap { seen[$0] } ?? average
-                return sum + Double(c.pixels * c.pixels) * bpp
+                return sum + Double(c.pixels * c.pixels * c.platforms.count) * bpp
             }
             bytes *= mirrors && settings.direction == .both ? 2 : 1
             for a in Appearance.allCases where icnsCount > 0 && settings.exports(a, columns) {

@@ -80,7 +80,7 @@ enum CrossingPatch {
 
     static func fit(icon: URL, settings s: Settings, output: URL, work: URL, log: (String) -> Void) throws -> Outcome {
         let started = CFAbsoluteTimeGetCurrent()
-        let doc = try read(icon), ref = try read(s.reference)
+        let doc = try read(icon), ref = try read(s.reference), square = square(doc)
         let json = try iconJSON(icon)
         guard let groups = json["groups"] as? [[String: Any]], groups.indices.contains(s.group) else {
             throw Failure(message: "the icon has no group \(s.group) (0 is the top group)")
@@ -321,7 +321,7 @@ enum CrossingPatch {
                     let d = try read(trial)
                     for cls in list {
                         var cost = 0.0
-                        for a in cls.appearances { cost += liftError(try checker.flatMap { icRender($0, trial, a, work) } ?? render(d, a, engine), a) }
+                        for a in cls.appearances { cost += liftError(try checker.flatMap { icRender($0, trial, a, work, on: square) } ?? render(d, a, engine), a) }
                         if cost < best[cls]?.cost ?? .infinity { best[cls] = (cost, opacity[cls]!) }
                     }
                 }
@@ -363,11 +363,11 @@ enum CrossingPatch {
             log("Checking with ictool…")
             var rows: [Appearance: (Double, Double)] = [:], liftRows: [Appearance: (Double, Double)] = [:]
             for a in all {
-                guard let b = icRender(tool, icon, a, work), let p = icRender(tool, output, a, work) else { continue }
+                guard let b = icRender(tool, icon, a, work, on: square), let p = icRender(tool, output, a, work, on: square) else { continue }
                 if liftInside.isEmpty {
                     rows[a] = (error(b, a), error(p, a))
                 } else {
-                    if let q = icRender(tool, shadowsOnly, a, work) { rows[a] = (error(b, a), error(q, a)) }
+                    if let q = icRender(tool, shadowsOnly, a, work, on: square) { rows[a] = (error(b, a), error(q, a)) }
                     liftRows[a] = (liftError(b, a), liftError(p, a))
                 }
             }
@@ -388,8 +388,11 @@ enum CrossingPatch {
         do { return try IconFile.read(url, plain: true) } catch { throw Failure(message: "\(url.lastPathComponent): could not be read") }
     }
 
+    /// The design patched: iOS's where iOS and macOS each have one.
+    static func square(_ doc: SceneDocument) -> Platform { IconFile.platforms(of: doc).first { $0 != .watch } ?? .square }
+
     static func render(_ doc: SceneDocument, _ a: Appearance, _ engine: RenderEngine) throws -> Passes.Pixels {
-        let column = CLI.column(pixels: size, platform: .square, doc: doc)
+        let column = CLI.column(pixels: size, platform: square(doc), doc: doc)
         guard let image = IconSetExporter.render(doc, a, column, rightToLeft: false, tint: doc.tint, settings: ExportSettings(),
                                                  backdrop: nil, engine: engine) else {
             throw Failure(message: "the renderer drew nothing for \(CLI.cliName(a))")
@@ -397,9 +400,9 @@ enum CrossingPatch {
         return Passes.pixels(image, w: size, h: size)
     }
 
-    static func icRender(_ tool: String, _ icon: URL, _ a: Appearance, _ work: URL) -> Passes.Pixels? {
+    static func icRender(_ tool: String, _ icon: URL, _ a: Appearance, _ work: URL, on platform: Platform) -> Passes.Pixels? {
         let out = work.appendingPathComponent("ictool-\(UUID().uuidString).png")
-        SelfTest.run(tool, [icon.path, "--export-image", "--output-file", out.path, "--platform", "iOS", "--rendition", a.token,
+        SelfTest.run(tool, [icon.path, "--export-image", "--output-file", out.path, "--platform", CLI.icName(platform), "--rendition", a.token,
                             "--width", String(size), "--height", String(size), "--scale", "1"])
         defer { try? FileManager.default.removeItem(at: out) }
         // Any depth (ictool writes tinted dark as 8 bits), converted to Display P3.
@@ -409,7 +412,7 @@ enum CrossingPatch {
 
     /// The passes of the group that holds `name` (its name, or a layer shown in it) in one appearance.
     static func groupPasses(_ doc: SceneDocument, _ a: Appearance, _ name: String, what: String) throws -> [Passes.Layer] {
-        let (shown, labels) = Passes.prepare(doc, appearance: a, platform: .square, tint: doc.tint)
+        let (shown, labels) = Passes.prepare(doc, appearance: a, platform: square(doc), tint: doc.tint)
         let wanted = name.trimmingCharacters(in: .whitespaces)
         guard let k = shown.groups.lastIndex(where: { g in
             g.name == wanted || g.layers.contains { $0.visible && $0.name == wanted }

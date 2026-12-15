@@ -12,10 +12,12 @@ import UniformTypeIdentifiers
 //   blur off, refraction off, layer glass on, fill = the artwork's own colours ("none" and "automatic" too); the
 //   root's fill solid white (its "automatic" and "none" are System Light).
 // - Objects must be complete: a translucency with only "enabled" makes the file unreadable.
-// - A value that differs per appearance moves into "<key>-specializations": the entry without "appearance"
-//   is the base value (missing: the key's default), entries with "appearance" light / dark / tinted override it
-//   for Default / Dark / Mono. Vitro reads and writes those (Variants.swift) and leaves entries with other
-//   dimensions (idiom, …) as they are.
+// - A value that differs per appearance or platform moves into "<key>-specializations": the entry with neither
+//   "appearance" nor "idiom" is the base value (missing: the key's default), entries with "appearance" light / dark /
+//   tinted override it for Default / Dark / Mono, with "idiom" square / iOS / macOS / watchOS on that platform. Vitro
+//   reads and writes those (Variants.swift) and leaves entries with other dimensions as they are. Beside a plain
+//   "<key>", even a null one, they count for nothing.
+// - Early versions spelled refraction and the highlights' place in other keys, which are still read (`modern`).
 // - Unknown keys are ignored, so Vitro's own settings travel in a "vitro" key.
 //
 // Saving rewrites only the values that changed since the file was read, so everything Vitro does not edit
@@ -40,7 +42,7 @@ extension UTType {
 }
 
 /// Icon Composer's "iOS, macOS" modes: one design for both, a design each (a value may differ by "iOS" or "macOS"
-/// idiom), or one of them only.
+/// idiom), or one of them only. Values by those idioms count only for the platforms listed; the file keeps the others.
 enum SquarePlatforms: String, CaseIterable {
     case shared, unique, iOS, macOS
     var title: String {
@@ -51,10 +53,15 @@ enum SquarePlatforms: String, CaseIterable {
         case .macOS: "macOS Only"
         }
     }
-    /// The platform switcher's and the strip's name for the square icon.
-    var platformTitle: String { self == .iOS ? "iOS" : self == .macOS ? "macOS" : "iOS, macOS" }
-    /// The devices it is previewed and exported for.
-    var devices: [PreviewDevice] { self == .iOS ? [.iPhone, .iPad] : self == .macOS ? [.mac] : [.mac, .iPhone, .iPad] }
+    /// The platforms shown for it, each with its own design.
+    var platforms: [Platform] {
+        switch self {
+        case .shared: [.square]
+        case .unique: [.iOS, .macOS]
+        case .iOS: [.iOS]
+        case .macOS: [.macOS]
+        }
+    }
     var json: Any {
         switch self {
         case .shared: "shared"
@@ -66,9 +73,6 @@ enum SquarePlatforms: String, CaseIterable {
 }
 
 extension SceneDocument {
-    /// The "iOS, macOS" mode the square icon is previewed and exported in (Shared when off or not an icon).
-    var squares: SquarePlatforms { IconFile.squares(of: self) ?? .shared }
-
     /// Shows a platform the icon is made for, when the one shown is no longer among them (a platform turned off, or
     /// undone while another was shown).
     mutating func fitPlatform() {
@@ -150,7 +154,8 @@ enum IconFile {
     }
 
     /// A group with its base values in the fields and its per-appearance values in `variants`.
-    static func group(_ o: [String: Any], assets: URL, plain: Bool = false) -> GroupModel {
+    static func group(_ raw: [String: Any], assets: URL, plain: Bool = false) -> GroupModel {
+        let o = modern(raw)
         var g = groupValues(flattened(o, GroupModel.self))
         g.variants = variants(o, base: g, parse: groupValues)
         if !plain, let v = o["vitro"] as? [String: Any], let extra: GroupExtras = decode(v) {
@@ -161,12 +166,12 @@ enum IconFile {
             g.chromaticDispersion = extra.chromaticDispersion
         }
         g.mirror = mirror(o)
-        var raw = o
-        raw["layers"] = nil
-        g.icon = IconJSON(raw)
+        var kept = raw
+        kept["layers"] = nil
+        g.icon = IconJSON(kept)
         var layers = o["layers"] as? [[String: Any]] ?? []
         if !plain { layers = WrittenFills.withoutCopies(layers) }   // copies made for other appearances (WrittenFills.swift)
-        g.layers = layers.reversed().map { layer($0, assets: assets, plain: plain) }
+        g.layers = layers.reversed().flatMap { LayerImages.read($0, assets: assets, plain: plain) }
         return g
     }
 
@@ -207,6 +212,7 @@ enum IconFile {
         return g
     }
 
+    /// A layer with one image (see `LayerImages` for another image per appearance).
     static func layer(_ o: [String: Any], assets: URL, plain: Bool = false) -> LayerModel {
         let imageName = o["image-name"] as? String ?? ""
         // A layer whose fill Vitro wrote into its artwork: the layer as it was (WrittenFills.swift).
@@ -215,7 +221,7 @@ enum IconFile {
             l.icon = IconJSON(o)
             return l
         }
-        var l = LayerModel(name: o["name"] as? String ?? imageName, kind: .image, x: canvas / 2, y: canvas / 2)
+        var l = LayerModel(name: layerName(o), kind: .image, x: canvas / 2, y: canvas / 2)
         // A layer Vitro wrote from a shape, text or vector layer: take that back, unless the image was replaced.
         if !plain, let v = o["vitro"] as? [String: Any] {
             if let id = (v["id"] as? String).flatMap(UUID.init) { l.id = id }
@@ -235,11 +241,12 @@ enum IconFile {
             }
         }
         if l.kind == .image {
-            // A rotated image Vitro wrote: its source, turned again (unless the image was replaced).
+            // A rotated image Vitro wrote: its source, turned again (unless the image was replaced). A photo with an EXIF
+            // orientation was turned from its pixels as they lay, before Vitro drew it upright: it stays as it was written.
             var file = imageName
             if !plain, let v = o["vitro"] as? [String: Any], v["rotated"] as? String == imageName, let source = v["source"] as? String,
                number(v["rotation"]) != nil || v["flipped"] as? Bool == true || v["stretch"] != nil,
-               FileManager.default.fileExists(atPath: assets.appendingPathComponent(source).path) {
+               case let path = assets.appendingPathComponent(source).path, FileManager.default.fileExists(atPath: path), !Rasterizer.turned(path) {
                 file = source
                 l.rotation = number(v["rotation"])
                 l.flipped = v["flipped"] as? Bool == true ? true : nil
@@ -287,6 +294,9 @@ enum IconFile {
         return l
     }
 
+    /// A layer object's name, its image's when missing.
+    private static func layerName(_ o: [String: Any]) -> String { o["name"] as? String ?? imageNames(o).first ?? "" }
+
     /// A group's or layer's "asset-mirroring" ({"mirrorable": Bool}; nil when missing: as its parent). Measured with
     /// actool: a layer's value wins over its group's, a group's over the root's "implicit-asset-mirroring"; an asset
     /// mirrored is compiled Flippable ("image-left-to-right-base.svg"). A base value in "-specializations" counts too.
@@ -298,20 +308,71 @@ enum IconFile {
     static func putMirror(_ o: inout [String: Any], _ value: Bool?) {
         guard mirror(o) != value || (value == nil && o["asset-mirroring"] != nil) else { return }
         let json: Any? = value.map { ["mirrorable": $0] }
-        if var specs = o["asset-mirroring-specializations"] as? [[String: Any]] {
-            specs.removeAll { variantKey($0) == "" }
-            if let json { specs.insert(["value": json], at: 0) }
-            o["asset-mirroring-specializations"] = specs.isEmpty ? nil : specs
-            o["asset-mirroring"] = nil
-        } else {
-            o["asset-mirroring"] = json
-        }
+        let others = specializations(o, "asset-mirroring").filter { variantKey($0) != "" }
+        o["asset-mirroring"] = others.isEmpty ? json : nil
+        o["asset-mirroring-specializations"] = others.isEmpty ? nil : (json.map { [["value": $0]] } ?? []) + others
     }
+
+    // MARK: Older spellings
+
+    /// A group object with refraction and the highlights' place as Icon Composer writes them today. Early versions had
+    /// "refractivity": true beside "refractivity-strength" and "refractivity-depth", and "specular-highlight-placement";
+    /// ictool still reads them, and its `--upgrade` rewrites them (the rules here are from that):
+    /// - With a strength or a depth of its own, or where "refractivity" is only on or off, each appearance or platform any
+    ///   of the three names gets its value from them alone: off, 50 % and 0 where they say nothing. The base isn't
+    ///   inherited, and an object's own strength and depth don't count beside the old keys.
+    /// - The old place counts only without a valid "specular".
+    static func modern(_ o: [String: Any]) -> [String: Any] {
+        var out = o
+        /// A key's entries, a plain value as the base's.
+        func list(_ key: String) -> [[String: Any]] { o[key].map { [["value": $0]] } ?? specializations(o, key) }
+        func put(_ key: String, _ entries: [[String: Any]]) {
+            let plain = entries.count == 1 && Set(entries[0].keys) == ["value"]
+            out[key] = plain ? entries[0]["value"] : nil
+            out[key + "-specializations"] = plain || entries.isEmpty ? nil : entries
+        }
+        func has(_ key: String) -> Bool { o[key] != nil || o[key + "-specializations"] != nil }
+
+        let on = list("refractivity"), strength = list("refractivity-strength"), depth = list("refractivity-depth")
+        let apart = has("refractivity-strength") || has("refractivity-depth")
+        if apart || on.contains(where: { $0["value"] is NSNumber }) {
+            func place(_ e: [String: Any]) -> IconJSON { IconJSON(e.filter { $0.key != "value" }) }
+            func value(_ l: [[String: Any]], _ p: IconJSON) -> Any? { l.last { place($0) == p }?["value"] }
+            var places: [IconJSON] = []
+            for e in on + strength + depth where !places.contains(place(e)) { places.append(place(e)) }
+            put("refractivity", places.map { p in
+                let whole = value(on, p), object = whole as? [String: Any]
+                var e = p.object
+                e["value"] = object != nil && !apart ? object! : [
+                    "enabled": bool(object?["enabled"] ?? whole) ?? false,
+                    "strength": number(value(strength, p)) ?? 0.5,
+                    "depth": number(value(depth, p)) ?? 0,
+                ]
+                return e
+            })
+            for k in oldKeys["refractivity"]! { out[k] = nil; out[k + "-specializations"] = nil }
+        }
+
+        let place = list("specular-highlight-placement")
+        func valid(_ v: Any?) -> Bool { (v as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? ["inside", "outside", "automatic"].contains(v as? String) }
+        if has("specular-highlight-placement") {
+            let own = list("specular")
+            if !(has("specular") && own.allSatisfy({ valid($0["value"]) })), !place.isEmpty,
+               place.allSatisfy({ valid($0["value"]) && $0["value"] is String }) {
+                put("specular", place.map { e in e.merging(["value": e["value"] as? String == "automatic" ? true : e["value"]!]) { $1 } })
+            }
+            for k in oldKeys["specular"]! { out[k] = nil; out[k + "-specializations"] = nil }
+        }
+        return out
+    }
+
+    /// The old keys a key stands for now: they go when it is written.
+    private static let oldKeys = ["refractivity": ["refractivity-strength", "refractivity-depth"], "specular": ["specular-highlight-placement"]]
 
     // MARK: Per-appearance values
 
     /// The variant a specialization entry holds ("" for the base, "dark", "watchOS", "square/dark"…), nil for entries
-    /// Vitro leaves alone (other idioms such as iOS or macOS when they differ, localizations).
+    /// Vitro leaves alone (other idioms, localizations).
     private static func variantKey(_ e: [String: Any]) -> String? {
         guard Set(e.keys).isSubset(of: ["value", "appearance", "idiom"]) else { return nil }
         let a = e["appearance"] as? String, i = e["idiom"] as? String
@@ -320,15 +381,21 @@ enum IconFile {
         return [i, a].compactMap { $0 }.joined(separator: "/")
     }
 
-    /// Titles of the values of `key` that Vitro keeps but does not edit (iOS's or macOS's own…).
+    /// The entries of a key's "-specializations". None where the plain key is there too, even as null: Icon Composer
+    /// reads only that then (measured with ictool for every key).
+    private static func specializations(_ o: [String: Any], _ key: String) -> [[String: Any]] {
+        o[key] == nil ? o[key + "-specializations"] as? [[String: Any]] ?? [] : []
+    }
+
+    /// Titles of the values of `key` that Vitro keeps but does not edit (a localization's own…).
     static func otherVariants(_ o: [String: Any], _ key: String) -> [String] {
-        (o[key + "-specializations"] as? [[String: Any]] ?? []).filter { variantKey($0) == nil }.map { e in
+        specializations(o, key).filter { variantKey($0) == nil }.map { e in
             let parts = [e["idiom"], e["appearance"]].compactMap { $0 as? String }
             return parts.isEmpty ? "another variant" : parts.joined(separator: " ")
         }
     }
 
-    private static func entry(_ variant: String, _ value: Any) -> [String: Any] {
+    static func entry(_ variant: String, _ value: Any) -> [String: Any] {
         var e: [String: Any] = ["value": value]
         for part in variant.split(separator: "/").map(String.init) {
             e[StyleVariants.idioms.contains(part) ? "idiom" : "appearance"] = part
@@ -338,9 +405,8 @@ enum IconFile {
 
     /// A key's base value (nil: missing) and its per-appearance / per-platform values.
     static func entries(_ o: [String: Any], _ key: String) -> (base: Any?, variants: [String: Any]) {
-        guard let specs = o[key + "-specializations"] as? [[String: Any]] else { return (o[key], [:]) }
         var base = o[key], variants: [String: Any] = [:]
-        for e in specs {
+        for e in specializations(o, key) {
             guard let v = variantKey(e) else { continue }
             if v.isEmpty { base = e["value"] ?? NSNull() } else { variants[v] = e["value"] ?? NSNull() }
         }
@@ -350,17 +416,19 @@ enum IconFile {
     /// The platforms an icon is made for, from "supported-platforms" ("squares": "shared" or a list, "circles":
     /// ["watchOS"]); empty for a scene that is not an icon.
     static func platforms(of doc: SceneDocument) -> [Platform] {
-        guard let root = doc.icon?.object else { return [] }
-        let p = root["supported-platforms"] as? [String: Any] ?? [:]
+        guard let p = doc.icon?.object["supported-platforms"] as? [String: Any] else { return [] }
         var out: [Platform] = []
-        if let squares = p["squares"], (squares as? String) != nil || !((squares as? [Any])?.isEmpty ?? true) { out.append(.square) }
+        if let mode = squares(in: p) { out = mode.platforms } else if (p["squares"] as? [Any])?.isEmpty == false { out = [.square] }
         if let circles = p["circles"] as? [Any], !circles.isEmpty { out.append(.watch) }
         return out
     }
 
     /// Icon Composer's "iOS, macOS" setting ("squares"), nil when off or not an icon.
     static func squares(of doc: SceneDocument) -> SquarePlatforms? {
-        guard let p = doc.icon?.object["supported-platforms"] as? [String: Any] else { return nil }
+        (doc.icon?.object["supported-platforms"] as? [String: Any]).flatMap { squares(in: $0) }
+    }
+
+    private static func squares(in p: [String: Any]) -> SquarePlatforms? {
         if p["squares"] is String { return .shared }
         let list = p["squares"] as? [String] ?? []
         switch (list.contains("iOS"), list.contains("macOS")) {
@@ -384,16 +452,18 @@ enum IconFile {
         doc.fitPlatform()
     }
 
-    /// `o` with each of `M`'s keys holding its base value as a plain key (NSNull counts as missing).
+    /// `o` with each of `M`'s keys holding its base value as a plain key.
     static func flattened<M: Styled>(_ o: [String: Any], _: M.Type) -> [String: Any] {
         var out = o
         for k in M.styleKeys {
-            let base = entries(o, k.key).base
             out[k.key + "-specializations"] = nil
-            out[k.key] = base is NSNull ? nil : base
+            out[k.key] = entries(o, k.key).base.flatMap { plain($0, k.key) }
         }
         return out
     }
+
+    /// A value as a plain key has it: a null counts as missing, but a null fill is None.
+    private static func plain(_ value: Any, _ key: String) -> Any? { value is NSNull ? (key == "fill" ? "none" : nil) : value }
 
     /// The per-appearance values of an object whose base values `base` holds; `parse` reads values from plain keys.
     private static func variants<M: Styled>(_ o: [String: Any], base: M, parse: ([String: Any]) -> M) -> StyleVariants? {
@@ -402,7 +472,7 @@ enum IconFile {
         for k in M.styleKeys {
             for (name, value) in entries(o, k.key).variants {
                 var one = flat
-                one[k.key] = value is NSNull ? nil : value
+                one[k.key] = plain(value, k.key)
                 v.specialized[name, default: [:]][k.key] = k.get(parse(one))
             }
         }
@@ -423,7 +493,8 @@ enum IconFile {
             guard let base = new.baseValue(k.key) else { continue }
             let own = overrides(new, k.key)
             if let old {
-                if old.baseValue(k.key) == base && overrides(old, k.key) == own { continue }
+                let was = overrides(old, k.key)
+                if old.baseValue(k.key)?.isSame(as: base) == true, was.keys == own.keys, was.allSatisfy({ own[$0]!.isSame(as: $1) }) { continue }
             } else if skip(k.key, base, own) {
                 continue
             }
@@ -432,7 +503,12 @@ enum IconFile {
                 k.set(&m, v)
                 return json(k.key, m)
             }
-            let others = (o[k.key + "-specializations"] as? [[String: Any]] ?? []).filter { variantKey($0) == nil }
+            if M.self == GroupModel.self, let old = oldKeys[k.key] {   // written in today's spelling
+                let m = modern(o)
+                for key in [k.key, k.key + "-specializations"] { o[key] = m[key] }
+                for key in old { o[key] = nil; o[key + "-specializations"] = nil }
+            }
+            let others = specializations(o, k.key).filter { variantKey($0) == nil }
             if own.isEmpty && others.isEmpty {
                 o[k.key] = value(base)
                 o[k.key + "-specializations"] = nil
@@ -453,6 +529,9 @@ enum IconFile {
         var names: [String: String] = [:]
         /// Files that were gone: icon.json names them, but Assets doesn't hold them.
         var missing: [String] = []
+        /// Pictures written anew for Xcode, each by its file's name, its name in the icon and the reason.
+        var rewritten: [Rewritten] = []
+        typealias Rewritten = (file: String, name: String, why: IconPicture.Problem)
     }
 
     /// Writes `doc` as a .icon at `url`, whole or not at all (IconPackage.swift). Image files are copied into its Assets
@@ -540,12 +619,13 @@ enum IconFile {
         // (The fills as they were before `WrittenFills` put them into the artwork: the layer kept beside it names its
         // source too, and lost it when every appearance had the fill.)
         let linked = doc.imageFillLayerIDs.union(settled.imageFillLayerIDs).union(doc.groups.flatMap { $0.layers.flatMap { ($0.highlight?.sources ?? []) + ($0.intersection?.sources ?? []) } })
+        let filled = Set(plan.originals.keys).union(plan.copies.keys)
         for g in doc.groups.reversed() {
             var o = groupJSON(g, canvas: doc.canvas)
             var layers: [[String: Any]] = []
-            for l in g.layers.reversed() {
-                layers.append(try layerJSON(l, in: g, canvas: doc.canvas, files: files, linked: linked,
-                                            original: plan.originals[l.id], copyOf: plan.copies[l.id]))
+            for s in LayerImages.saved(g, on: platforms(of: doc), written: filled, linked: linked).reversed() {
+                layers.append(try layerJSON(s.layer, in: g, canvas: doc.canvas, files: files, linked: linked,
+                                            original: plan.originals[s.layer.id], copyOf: plan.copies[s.layer.id], together: s.together))
             }
             o["layers"] = layers
             groups.append(o)
@@ -561,7 +641,7 @@ enum IconFile {
         func need(_ f: String) { if !features.contains(f) { features.append(f) } }
         for o in groups {
             if values(o, "specular").contains(where: { $0 is String }) { need("specular-location") }
-            if !values(o, "refractivity").isEmpty { need("refractivity") }
+            if values(o, "refractivity").contains(where: { bool(($0 as? [String: Any])?["enabled"]) == true }) { need("refractivity") }
         }
         if !features.isEmpty { root["features"] = features }
 
@@ -570,7 +650,7 @@ enum IconFile {
         for name in Array(files.copied.values) + files.made where !files.missing.contains(name) && !fm.fileExists(atPath: assets.appendingPathComponent(name).path) {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: own.appendingPathComponent(name).path])
         }
-        return Saved(names: files.copied, missing: files.missing)
+        return Saved(names: files.copied, missing: files.missing, rewritten: files.rewritten)
     }
 
     /// The Assets folder of an icon being written.
@@ -580,6 +660,7 @@ enum IconFile {
         /// Each picture's path → its name here.
         private(set) var copied: [String: String] = [:]
         private(set) var missing: [String] = []
+        private(set) var rewritten: [Saved.Rewritten] = []
         /// Files Vitro makes.
         private(set) var made: [String] = []
         private let present: Set<String>
@@ -589,7 +670,17 @@ enum IconFile {
             present = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
         }
 
-        func reserve(_ path: String) { _ = names.claim(URL(fileURLWithPath: path).lastPathComponent, for: path) }
+        func reserve(_ path: String) {
+            // (One written anew doesn't take the place of the icon's own file it is made from.)
+            if isOwn(path), IconPicture.rewritten(path) != nil { _ = names.claim(URL(fileURLWithPath: path).lastPathComponent, for: "source:" + path) }
+            _ = names.claim(IconPicture.name(path), for: path)
+        }
+
+        /// Whether the file at `path` is in the icon being saved.
+        private func isOwn(_ path: String) -> Bool {
+            let source = URL(fileURLWithPath: path)
+            return present.contains(source.lastPathComponent) && source.deletingLastPathComponent().standardizedFileURL.path == own.path
+        }
 
         /// A name for a file Vitro makes of `content`.
         func claim(_ name: String, for content: String) -> String {
@@ -598,17 +689,21 @@ enum IconFile {
             return n
         }
 
-        /// Copies the file at `path` in, unless the package holds it already (an icon saved in place). Returns its name.
+        /// Copies the file at `path` in, unless the package holds it already (an icon saved in place), or writes it as
+        /// Xcode can use it (`IconPicture`). Returns its name.
         func copy(_ path: String) throws -> String {
             if let known = copied[path] { return known }
-            let fm = FileManager.default
             let source = URL(fileURLWithPath: path)
-            let name = names.claim(source.lastPathComponent, for: path)
+            let name = names.claim(IconPicture.name(path), for: path)
             copied[path] = name
             var folderThere: ObjCBool = false
-            guard fm.fileExists(atPath: path, isDirectory: &folderThere), !folderThere.boolValue else { missing.append(name); return name }
-            if source.lastPathComponent == name, present.contains(name), source.deletingLastPathComponent().standardizedFileURL.path == own.path { return name }
-            try put(source, as: name)
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &folderThere), !folderThere.boolValue else { missing.append(name); return name }
+            if let why = IconPicture.rewritten(path) {
+                try IconPicture.write(path, to: folder.appendingPathComponent(name))
+                rewritten.append((source.lastPathComponent, name, why))
+            } else if source.lastPathComponent != name || !isOwn(path) {
+                try put(source, as: name)
+            }
             return name
         }
 
@@ -620,10 +715,14 @@ enum IconFile {
         }
     }
 
+    /// Xcode can't compile an icon with a longer layer or group name (in characters; measured).
+    static let longestName = 240
+
     private static func groupJSON(_ g: GroupModel, canvas: CGSize) -> [String: Any] {
         let fresh = g.icon == nil
         var o = g.icon?.object ?? [:]
-        if fresh || (o["name"] as? String ?? "Group") != g.name { o["name"] = g.name }   // read as "Group" when missing
+        let name = String(g.name.prefix(longestName))
+        if fresh || (o["name"] as? String ?? "Group") != name { o["name"] = name }   // read as "Group" when missing
         // Refraction is only written once it is used, so files stay readable by Icon Composer versions without it.
         putStyles(&o, g, old: fresh ? nil : group(o, assets: URL(fileURLWithPath: "/")),
                   skip: { key, base, own in key == "refractivity" && own.isEmpty && base == .refraction(false, g.refractionStrength, g.refractionHeight) }) { key, g in
@@ -651,10 +750,12 @@ enum IconFile {
 
     private static func layerJSON(_ l: LayerModel, in g: GroupModel, canvas: CGSize, files: AssetWriter,
                                   linked: Set<UUID> = [],
-                                  original: LayerModel? = nil, copyOf: UUID? = nil) throws -> [String: Any] {
+                                  original: LayerModel? = nil, copyOf: UUID? = nil,
+                                  together: LayerImages.Together? = nil) throws -> [String: Any] {
         let fresh = l.icon == nil
         var o = l.icon?.object ?? [:]
-        if fresh || (o["name"] as? String ?? o["image-name"] as? String ?? "") != l.name { o["name"] = l.name }   // read as the image's name when missing
+        let title = String(l.name.prefix(longestName))
+        if fresh || layerName(o) != title { o["name"] = title }
         // Compared with the plain reading: a layer with an image fill always writes what Icon Composer reads.
         putStyles(&o, l, old: fresh ? nil : layer(o, assets: files.own, plain: true)) { key, l in
             switch key {
@@ -673,10 +774,18 @@ enum IconFile {
             if !g.overrides.isEmpty || linked.contains(l.id) { vitro["id"] = l.id.uuidString }
         } else if l.kind == .image {
             // Keep the file's name; copy it in when it lives somewhere else (a new image, or Save As).
-            let name = try files.copy(l.path)
-            o["image-name"] = name
+            let name: String
+            if let together {   // an image per appearance (LayerImages.swift)
+                name = try together.put(into: &o, copy: files.copy)
+            } else {
+                name = try files.copy(l.path)
+                o["image-name"] = name
+            }
             if !g.overrides.isEmpty || linked.contains(l.id) { vitro["id"] = l.id.uuidString }
-            if let link = l.link { vitro["link"] = encode(link) }   // the file it follows (LinkedFiles.swift)
+            if var link = l.link {   // the file it follows (LinkedFiles.swift)
+                if files.rewritten.contains(where: { $0.name == name }), LinkedFiles.holds(l) { link.content = LinkedFiles.stamp(ofFile: files.folder.appendingPathComponent(name).path) }
+                vitro["link"] = encode(link)
+            }
             // Rotated (Rotation.swift): the layer shows the rotated file; the source stays beside it to rotate again.
             if l.rotates, let made = LayerRotation.asset(for: l) {
                 let stem = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
@@ -751,12 +860,15 @@ enum IconFile {
             vitro = ["copy-of": copyOf.uuidString]
         }
         o["vitro"] = vitro.isEmpty ? nil : vitro
+        // Its one image now takes the place of those the file had by appearance.
+        if o["image-name"] != nil, l.icon?.object["image-name"] == nil { o["image-name-specializations"] = nil }
         putMirror(&o, l.mirror)
         return o
     }
 
-    private static func safe(_ s: String) -> String {
-        let t = String(s.map { "/:\\".contains($0) ? "-" : $0 })
+    /// A layer's name as the name of a file made for it, without its extension (and with room for more words after it).
+    static func safe(_ s: String) -> String {
+        let t = String(s.map { "/:\\".contains($0) ? "-" : $0 }.drop { $0 == "." }).clipped(to: 200)
         return t.isEmpty ? "Layer" : t
     }
 
@@ -803,10 +915,13 @@ enum IconFile {
 
     /// A key's value and all its specializations' values.
     private static func values(_ o: [String: Any], _ key: String) -> [Any] {
-        var out: [Any] = []
-        if let v = o[key], !(v is NSNull) { out.append(v) }
-        for s in o[key + "-specializations"] as? [[String: Any]] ?? [] { if let v = s["value"], !(v is NSNull) { out.append(v) } }
-        return out
+        ((o[key].map { [$0] } ?? []) + specializations(o, key).compactMap { $0["value"] }).filter { !($0 is NSNull) }
+    }
+
+    /// The files a layer object names as its image, each once.
+    static func imageNames(_ o: [String: Any]) -> [String] {
+        var seen = Set<String>()
+        return values(o, "image-name").compactMap { $0 as? String }.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     static func number(_ v: Any?) -> Double? {
@@ -826,7 +941,7 @@ enum IconFile {
     static func specular(_ v: Any?) -> SpecularKind {
         switch v {
         case let s as String: s == "inside" ? .inside : s == "outside" ? .outside : .automatic
-        case let b as NSNumber: b.boolValue ? .automatic : .off
+        case let b as NSNumber where CFGetTypeID(b) == CFBooleanGetTypeID(): b.boolValue ? .automatic : .off
         default: .automatic
         }
     }

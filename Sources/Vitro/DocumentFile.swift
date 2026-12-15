@@ -28,8 +28,14 @@ extension SceneDocument {
         }
         for gi in groups.indices {
             for li in groups[gi].layers.indices {
-                if groups[gi].layers[li].kind == .image, !groups[gi].layers[li].path.isEmpty {
-                    groups[gi].layers[li].path = try change(groups[gi].layers[li].path)
+                let l = groups[gi].layers[li]
+                if l.kind == .image, !l.path.isEmpty {
+                    let path = try change(l.path)
+                    groups[gi].layers[li].path = path
+                    // A link holds for the same picture in another file, also one a save wrote anew (`IconPicture`).
+                    if path != l.path, l.link?.content != nil, LinkedFiles.holds(l), let now = LinkedFiles.stamp(ofFile: path) {
+                        groups[gi].layers[li].link?.content = now
+                    }
                 }
                 try WrittenFills.mapImagePaths(&groups[gi].layers[li], change)
             }

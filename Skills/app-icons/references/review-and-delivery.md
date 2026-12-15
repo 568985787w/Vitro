@@ -8,7 +8,7 @@ The most common mistake is approving an icon from a large render on a Mac displa
 2. **A range of sizes:** Icon Composer 27's waterfall view shows small to large sizes together. From the command line, `vitro export iconset X.icon --appearance all --sizes all --overview -o sizes` and inspect the smallest columns, 16, 29 and 40 pixels. [WWDC26] [Measured]
 3. **The smallest context:** an app folder on the iPhone Home Screen shows icons at their smallest. The icon must still be recognizable there. [WWDC26]
 4. **Different wallpapers:** Icon Composer's preview offers backgrounds and wallpapers. Check clear and tinted on light, dark and busy wallpapers.
-5. **Platforms:** `--platform watchos` for the circle, edge elements and asymmetric compositions; `--platform macos`.
+5. **Platforms:** `--platform watchos` for the circle, edge elements and asymmetric compositions; `--platform macos`. In an icon whose iOS and macOS share one design, `vitro check` must report no platform-leftovers warning: Xcode would build those values into the app though Icon Composer doesn't show them.
 6. **Among other icons:** the icon should be easy to find on a screen of third-party icons.
 7. **On a device, outdoors:** install the app on an iPhone and look at the icon in sunlight, while moving, among dozens of other icons. [WWDC26] Only the person can do this step; suggest it.
 8. **Simulators and Device Hub:** Icon Composer 27 works with the Devices app to preview several devices and appearances. [WWDC26] Use a new simulator rather than one the person already uses, or ask first.

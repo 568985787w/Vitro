@@ -12,7 +12,9 @@ struct ExportColumn: Identifiable, Hashable {
     let section: String
     let title: String
     let pixels: Int
-    let platform: Platform
+    /// The designs drawn at this size: one, or iOS's and macOS's where each has its own and the size is no device's.
+    let platforms: [Platform]
+    var platform: Platform { platforms[0] }
     let device: PreviewDevice?
     /// The full canvas: for a watch icon the 1088 pt canvas around the artwork, as Icon Composer's "Full size".
     let full: Bool
@@ -20,16 +22,36 @@ struct ExportColumn: Identifiable, Hashable {
     /// The file name part: "1024", "Watch-1088", "Mac-128@2x", "iPhone-40@2x" (iPhone and Apple Watch share sizes), "300px".
     let token: String
 
+    init(id: String, section: String, title: String, pixels: Int, platforms: [Platform], device: PreviewDevice?, full: Bool, token: String) {
+        (self.id, self.section, self.title, self.pixels) = (id, section, title, pixels)
+        (self.platforms, self.device, self.full, self.token) = (platforms, device, full, token)
+    }
+
+    init(id: String, section: String, title: String, pixels: Int, platform: Platform, device: PreviewDevice?, full: Bool, token: String) {
+        self.init(id: id, section: section, title: title, pixels: pixels, platforms: [platform], device: device, full: full, token: token)
+    }
+
+    /// The images it takes, an image a design: "iOS-1024" and "macOS-1024" for two.
+    var designs: [ExportColumn] {
+        platforms.count == 1 ? [self] : platforms.map {
+            ExportColumn(id: "\(id)-\($0.rawValue)", section: section, title: title, pixels: pixels, platform: $0, device: device, full: full,
+                         token: "\($0.title)-\(token)")
+        }
+    }
+
     static func all(for doc: SceneDocument, custom: String) -> [ExportColumn] {
         var platforms = IconFile.platforms(of: doc)
         if platforms.isEmpty { platforms = [doc.platform] }
+        let squares = platforms.filter { $0 != .watch }   // iOS and macOS apart: their full size is one column
         var out: [ExportColumn] = []
         for p in platforms {
             let canvas = p == .watch ? Int(SceneDocument.watchCanvas) : Int(doc.canvasWidth)
-            out.append(ExportColumn(id: p == .watch ? "watch-full" : "full", section: p == .watch ? "Apple Watch" : "Full Size",
-                                    title: "Full Size (\(canvas) px)", pixels: canvas, platform: p, device: nil, full: true,
-                                    token: p == .watch ? "Watch-\(canvas)" : "\(canvas)"))
-            for d in PreviewDevice.devices(for: p, squares: doc.squares) {
+            if p == .watch || p == squares[0] {
+                out.append(ExportColumn(id: p == .watch ? "watch-full" : "full", section: p == .watch ? "Apple Watch" : "Full Size",
+                                        title: "Full Size (\(canvas) px)", pixels: canvas, platforms: p == .watch ? [p] : squares, device: nil, full: true,
+                                        token: p == .watch ? "Watch-\(canvas)" : "\(canvas)"))
+            }
+            for d in PreviewDevice.devices(for: p) {
                 for pt in d.sizes {
                     for s in d.scales {
                         let px = Int((pt * Double(s)).rounded())
@@ -40,9 +62,9 @@ struct ExportColumn: Identifiable, Hashable {
                 }
             }
         }
-        let first = platforms[0]
         for v in Set(custom.split(whereSeparator: { ",; ".contains($0) }).compactMap { Int($0) }.filter { $0 >= 8 && $0 <= 4096 }).sorted(by: >) {
-            out.append(ExportColumn(id: "custom-\(v)", section: "Custom", title: "\(v) px", pixels: v, platform: first, device: nil, full: false, token: "\(v)px"))
+            out.append(ExportColumn(id: "custom-\(v)", section: "Custom", title: "\(v) px", pixels: v, platforms: squares.isEmpty ? platforms : squares,
+                                    device: nil, full: false, token: "\(v)px"))
         }
         return out
     }
@@ -155,7 +177,7 @@ final class IconSetExporter: ObservableObject {
         var jobs: [Job] = []
         for rtl in rtls {
             for a in Appearance.allCases {
-                for c in columns where settings.cells.contains(ExportSettings.key(a, c)) {
+                for c in columns.filter({ settings.cells.contains(ExportSettings.key(a, $0)) }).flatMap(\.designs) {
                     var dir = folder
                     if settings.subfolders { dir = dir.appendingPathComponent(a.token) }
                     let file = "\(name)-\(a.token)-\(c.token)\(rtl ? "-RTL" : "").png"
@@ -163,8 +185,10 @@ final class IconSetExporter: ObservableObject {
                 }
             }
         }
-        let squares = columns.contains { $0.platform == .square }
-        let icnsRows = settings.icns && squares ? Appearance.allCases.filter { a in columns.contains { settings.cells.contains(ExportSettings.key(a, $0)) } } : []
+        // (.icns files are the Mac's: macOS's own design where it has one.)
+        let squares = columns.flatMap(\.platforms).filter { $0 != .watch }
+        let mac = squares.first { $0 == .macOS } ?? squares.first
+        let icnsRows = settings.icns && mac != nil ? Appearance.allCases.filter { a in columns.contains { settings.cells.contains(ExportSettings.key(a, $0)) } } : []
         lock.lock(); cancelled = false; lock.unlock()
         running = true; done = 0; message = nil
         total = jobs.count + icnsRows.count * rtls.count * 10 + (settings.overview ? 1 : 0)
@@ -209,7 +233,7 @@ final class IconSetExporter: ObservableObject {
                         let set = scratch.appendingPathComponent("\(a.token)\(rtl ? "-RTL" : "").iconset")
                         try? FileManager.default.createDirectory(at: set, withIntermediateDirectories: true)
                         for (pt, s) in sizes {
-                            let column = ExportColumn(id: "icns", section: "", title: "", pixels: pt * s, platform: .square, device: .mac, full: false, token: "")
+                            let column = ExportColumn(id: "icns", section: "", title: "", pixels: pt * s, platform: mac ?? .square, device: .mac, full: false, token: "")
                             if let image = Self.render(base, a, column, rightToLeft: rtl, tint: tint, settings: settings, backdrop: backdrop, engine: engine) {
                                 _ = Rasterizer.writePNG(image, to: set.appendingPathComponent("icon_\(pt)x\(pt)\(s == 2 ? "@2x" : "").png"))
                             }
@@ -226,6 +250,7 @@ final class IconSetExporter: ObservableObject {
             }
             var overviewWritten = false
             if settings.overview, !isCancelled {
+                let columns = columns.flatMap(\.designs)
                 let rows: [(String, [CGImage?])] = rtls.flatMap { rtl in
                     Appearance.allCases.compactMap { a -> (String, [CGImage?])? in
                         let row = columns.map { c in jobs.first { $0.appearance == a && $0.column.id == c.id && $0.rightToLeft == rtl }.flatMap { written[$0.url.path] } }

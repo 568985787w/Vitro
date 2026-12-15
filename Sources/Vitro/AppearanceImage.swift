@@ -1,11 +1,9 @@
 import AppKit
 
-// A different image in one appearance (2026-12-07). icon.json has no per-appearance image: ictool draws a layer's
-// "image-name-specializations" with the base image in every appearance (measured: a red square in Default with a blue
-// circle for Dark rendered the red square in both). What Icon Composer and the system do honour is per-appearance
-// "hidden". So Replace for Dark (or Mono, which Clear and Tinted share) adds a copy of the layer showing the new
-// image, shown only in that appearance, and hides the original there: two layers, both drawn natively (ictool:
-// Default the square, Dark the circle).
+// A different image in one appearance (2026-12-07): Replace for Dark (or Mono, which Clear and Tinted share) adds a copy
+// of the layer showing the new image, shown only in that appearance, and hides the original there: two layers, both
+// drawn natively by Icon Composer and the system. Each has its own size, fill and place. (A file can also name an image
+// per appearance in one layer: LayerImages.swift.)
 
 enum AppearanceImage {
     /// The appearances an image can be replaced in: Dark, and Mono in an icon (scenes have Default and Dark).

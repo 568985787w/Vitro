@@ -49,8 +49,8 @@ extension CLI {
         let seen = try checkKeys(edits.map(\.key) + unset, edits, target, doc, unset: unset)
         if unset.map(styleKey).contains("position"), seen.contains("scale") { throw Failure.usage("position and scale share one value: set them or unset them") }
 
-        let variant = try variant(o, doc)
-        if variant.isEmpty, !unset.isEmpty { throw Failure.usage("--unset drops one appearance's own value: add --appearance dark or mono, or --platform watchos") }
+        let variant = try variant(o, doc, removing: edits.isEmpty)
+        if variant.isEmpty, !unset.isEmpty { throw Failure.usage("--unset drops one appearance's own value: add --appearance dark or mono, or --platform") }
         if !variant.isEmpty, let k = (edits.map(\.key) + unset).first(where: plainKeys.contains) { throw Failure.usage("“\(k)” is the same in every appearance: leave out --appearance and --platform") }
         let (out, inPlace) = try destination(o.value("output"), source: url, inPlace: o.flag("in-place"), suffix: " Edited", force: o.flag("force"))
 
@@ -188,13 +188,16 @@ extension CLI {
     }
 
     /// The specialization --appearance and --platform name; "" is the base, which Default shows (Icon Composer writes no
-    /// "light" values either).
-    private static func variant(_ o: Options, _ doc: SceneDocument) throws -> String {
+    /// "light" values either). Where iOS and macOS share one design, ios and macos only remove values left from a Unique
+    /// design (as Remove Variation on their rows in the inspector; see `Styled.unsharedValues`).
+    private static func variant(_ o: Options, _ doc: SceneDocument, removing: Bool) throws -> String {
         var parts: [String] = []
         if let p = o.value("platform") {
-            guard ["watchos", "watch"].contains(p.lowercased()) else { throw Failure.usage("--platform watchos sets the watch's own value; leave it out for every platform") }
-            _ = try platform(p, of: doc)
-            parts.append(Platform.watch.idiom)
+            var here = try platform(p, of: doc)
+            if here == .square, removing, IconFile.squares(of: doc) == .shared,
+               let own = ["ios": Platform.iOS, "ipados": .iOS, "macos": .macOS][p.lowercased()] { here = own }
+            guard here != .square else { throw Failure.usage("the icon has one design for iOS and macOS: --platform watchos sets the watch's own value, --platform ios or macos theirs with squares=unique (--unset also removes them while shared); leave it out for every platform") }
+            parts.append(here.idiom)
         }
         switch o.value("appearance")?.lowercased() {
         case nil, "default", "light", "all": break
@@ -209,10 +212,9 @@ extension CLI {
 
     private static func apply<M: Styled>(_ edits: [(key: String, value: String)], unset: [String], _ variant: String, to m: inout M, root: IconJSON?,
                                          _ target: Target, _ doc: SceneDocument, _ changes: inout [Change], _ notes: inout [String]) throws {
-        /// What the variant shows: its own value, else the watch's, the appearance's, the base.
+        /// What the variant shows: its own value, else the platform's, the appearance's, the base.
         func current(_ key: String) -> StyleValue? {
-            let chain = [variant] + (variant.contains("/") ? variant.split(separator: "/").map(String.init) : [])
-            for v in chain { if let own = m.variants?.specialized[v]?[key] { return own } }
+            for v in VariantChain.keys(of: variant) { if let own = m.variants?.specialized[v]?[key] { return own } }
             return m.baseValue(key)
         }
         for (key, raw) in edits {

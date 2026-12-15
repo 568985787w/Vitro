@@ -439,7 +439,9 @@ enum IconImport {
             // Compiled Flippable: mirrored in right-to-left languages (Apps, Calendar, Contacts, Reminders… measured).
             if stacks.contains(where: { slot[$0.variant]?["flippable"] as? Bool == true }) { o["asset-mirroring"] = ["mirrorable": true] }
             let fills = each { l -> Any in (l["fill"] as? [String: Any]).map { fillJSON($0, root: false) } ?? "automatic" }
-            if fills.values.contains(where: { $0 as? String != "automatic" }) { put(&o, "fill", fills) }
+            // No fill is the artwork's own colours. Beside another appearance's fill that is "none": an "automatic" in
+            // Dark or Mono draws Default's fill (`Styled.drawnVariant`).
+            if fills.values.contains(where: { $0 as? String != "automatic" }) { put(&o, "fill", fills.mapValues { $0 as? String == "automatic" ? "none" : $0 }) }
             put(&o, "position", each { l -> Any in
                 let f = l["frame"] as? [Double] ?? [0, 0, natural.width, natural.height]
                 let p = IconImport.place(frame: CGRect(x: f[0], y: f[1], width: f[2], height: f[3]), natural: natural, canvas: canvas)

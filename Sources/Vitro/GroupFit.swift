@@ -96,10 +96,11 @@ enum GroupFit {
     /// Where a value applies: an appearance ("dark", "tinted"…) and an idiom ("watchOS"…), nil for any.
     struct Key: Hashable { var appearance: String?; var idiom: String? }
 
-    /// `key` and `key-specializations` of `o` as values per Key (nil key → base).
+    /// `key` and `key-specializations` of `o` as values per Key (nil key → base). Beside the plain key the others count
+    /// for nothing (`IconFile.entries`).
     static func entries(_ o: [String: Any], _ key: String) -> [Key: Any] {
+        if let v = o[key] { return [Key(appearance: nil, idiom: nil): v] }
         var out: [Key: Any] = [:]
-        if let v = o[key] { out[Key(appearance: nil, idiom: nil)] = v }
         for e in o[key + "-specializations"] as? [[String: Any]] ?? [] {
             guard let v = e["value"] else { continue }
             out[Key(appearance: e["appearance"] as? String, idiom: e["idiom"] as? String)] = v
@@ -107,12 +108,14 @@ enum GroupFit {
         return out
     }
 
-    /// The value at `k` as Icon Composer picks it: platform and appearance, platform, appearance, base, default.
+    /// The value at `k` as Icon Composer picks it: platform and appearance, platform (iOS's or macOS's own, then what they
+    /// share), appearance, base, default.
     static func resolve(_ e: [Key: Any], _ k: Key, default d: Any) -> Any {
-        for c in [k, Key(appearance: nil, idiom: k.idiom), Key(appearance: k.appearance, idiom: nil), Key(appearance: nil, idiom: nil)] {
-            if let v = e[c] { return v }
+        for idiom in (["iOS", "macOS"].contains(k.idiom) ? [k.idiom, "square"] : [k.idiom]) + [nil] {
+            if let v = e[Key(appearance: k.appearance, idiom: idiom)] { return v }
+            if idiom != nil, let v = e[Key(appearance: nil, idiom: idiom)] { return v }
         }
-        return d
+        return e[Key(appearance: nil, idiom: nil)] ?? d
     }
 
     static func keys(_ all: [[Key: Any]]) -> [Key] {
@@ -176,7 +179,7 @@ enum GroupFit {
         var m: [String: Any] = [:]
         for (k, v) in g {
             let base = k.hasSuffix("-specializations") ? String(k.dropLast("-specializations".count)) : k
-            if composite.contains(base) { continue }
+            if composite.contains(base) || (base != k && g[base] != nil) { continue }
             if k == "vitro", var v = v as? [String: Any] { v["id"] = nil; if !v.isEmpty { m[k] = v }; continue }
             m[k] = v
         }
@@ -270,7 +273,7 @@ enum GroupFit {
 
     /// Plans and applies the merges for icon.json's `root`.
     static func fit(_ root: [String: Any], maximum: Int = maximum) -> Result {
-        var groups = (root["groups"] as? [[String: Any]] ?? [])
+        var groups = (root["groups"] as? [[String: Any]] ?? []).map(IconFile.modern)
         var notes: [String] = []
         let shownNow = Residual.visibleGroups(groups)
         if shownNow <= maximum {
@@ -429,7 +432,7 @@ enum GroupFit {
             try fm.createDirectory(at: assets, withIntermediateDirectories: true)
             for (name, text) in r.newAssets { try Data(text.utf8).write(to: assets.appendingPathComponent(name)) }
             // Assets only the removed effects group used go too.
-            let used = Set((r.root["groups"] as? [[String: Any]] ?? []).flatMap { ($0["layers"] as? [[String: Any]] ?? []).compactMap { $0["image-name"] as? String } }.map(IconPackage.fold))
+            let used = Set((r.root["groups"] as? [[String: Any]] ?? []).flatMap { ($0["layers"] as? [[String: Any]] ?? []).flatMap(IconFile.imageNames) }.map(IconPackage.fold))
             for name in Residual.assets(in: source) where !used.contains(IconPackage.fold(name)) { try? fm.removeItem(at: assets.appendingPathComponent(name)) }
             try IconPackage.writeJSON(r.root, into: package)
         }

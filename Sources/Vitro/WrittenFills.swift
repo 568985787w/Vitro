@@ -9,10 +9,9 @@ import AppKit
 //
 // One layer has one artwork, but its fill may differ by appearance (hello's strokes take the Default background only
 // in Dark). So the appearances (Default, Dark, Mono, on each platform the icon is made for) are sorted by the artwork
-// they need: the layer's own (its fill Automatic or None there), a bitmap with the fill (one per different bitmap), or
-// either (a colour or two-colour fill paints over any artwork alike; a hidden layer). The layer is saved once per
-// artwork, each copy shown only in its appearances, as Replace for Dark does (AppearanceImage.swift): icon.json has no
-// per-appearance image, but per-appearance "hidden" is honoured.
+// they need: the layer's own (its fill is one icon.json has), a bitmap with the fill (one per different bitmap), or
+// either (the layer is hidden there). The layer is saved once per artwork, each copy shown only in its appearances, as
+// Replace for Dark does (AppearanceImage.swift).
 //
 // The layer itself is kept in its "vitro" key ("written": the asset it was saved as, the layer, its own image's file),
 // so Vitro reads it back as it was, and the added copies ("copy-of") are dropped. A file whose layer was changed in
@@ -55,7 +54,7 @@ enum WrittenFills {
         return (platforms.isEmpty ? [.square] : platforms).flatMap { p in [Appearance.default, .dark, .tinted].map { (p, $0) } }
     }
 
-    /// The specialization key for a combination: the appearance alone for an icon made for iOS and macOS only.
+    /// The specialization key for a combination: the appearance alone for an icon with one design, not the watch's.
     static func key(_ c: (platform: Platform, appearance: Appearance), single: Bool) -> String {
         single ? c.appearance.variant : "\(c.platform.idiom)/\(c.appearance.variant)"
     }
@@ -71,7 +70,7 @@ enum WrittenFills {
         var plan = Plan(doc: doc)
         guard doc.groups.contains(where: { $0.layers.contains(where: needsWriting) }) else { return plan }
         let combos = Self.combos(doc)
-        let single = Set(combos.map(\.platform)) == [.square]
+        let single = combos.allSatisfy { $0.platform == combos[0].platform && $0.platform != .watch }
         // The document as each combination shows it, with image fills resolved: made once, when a layer needs it.
         var shown: [Int: SceneDocument] = [:]
         func showing(_ i: Int) -> SceneDocument {
@@ -116,7 +115,7 @@ enum WrittenFills {
                         if written[k] == nil, let w = write(drawn, pixelScale: pixelScale, name: l.name, key: k) { written[k] = w }
                         needs.append(written[k] != nil ? .written(k) : .own)
                     } else {
-                        needs.append([.automatic, .none].contains(v.fill.kind) ? .own : .either)
+                        needs.append(.own)
                     }
                 }
                 var artworks: [Need] = []
@@ -197,8 +196,7 @@ enum WrittenFills {
         let hash = String(key.utf8.reduce(UInt64(0xcbf29ce484222325)) { ($0 ^ UInt64($1)) &* 0x100000001b3 }, radix: 16)
         let dir = folder.appendingPathComponent(hash, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let safe = String(name.map { "/:\\".contains($0) ? "-" : $0 })
-        let url = dir.appendingPathComponent("\(safe.isEmpty ? "Layer" : safe) fill.png")
+        let url = dir.appendingPathComponent(IconFile.safe(name) + " fill.png")
         guard Rasterizer.writePNG(cropped, to: url) else { return nil }
         return Written(url: url, size: CGSize(width: cropped.width, height: cropped.height), unit: unit,
                        dx: (r.midX - Double(image.width) / 2) * unit, dy: (r.midY - Double(image.height) / 2) * unit)
