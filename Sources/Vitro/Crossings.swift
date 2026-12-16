@@ -624,7 +624,16 @@ final class CrossingCompositor {
         let style = g.crossings
         guard style.fuses, glass.count >= 2 else { return plain() }
 
-        let union = glass.reduce(CGRect.null) { $0.union($1.frame) }.integral
+        // Larger than Vitro's bitmaps (`Rasterizer.maxLayerSide`) or 16 times the render: only what the render shows and a
+        // quarter of it more on each side, further than any glass effect reaches. A layer a file scaled 20000% made a
+        // bitmap of its whole size here (and one per layer for the crossing render), 42000 pixels a side, and ran the
+        // command out of memory; in the app's 64-pixel pictures of the icon, 5000 pixels a side, over 4 GB in all.
+        var union = glass.reduce(CGRect.null) { $0.union($1.frame) }.integral
+        let shown = CGRect(x: 0, y: 0, width: document.canvasWidth * scale, height: document.canvasHeight * scale)
+        if max(union.width, union.height) > min(Rasterizer.maxLayerSide, 16 * max(shown.width, shown.height)) {
+            union = union.intersection(shown.insetBy(dx: -shown.width / 4, dy: -shown.height / 4)).integral
+            guard !union.isEmpty else { return plain() }
+        }
         let mergedKey = "fused|" + glass.map { "\($0.key)@\($0.frame)\($0.opacity)\($0.blend)" }.joined(separator: ",")
         guard let merged = bitmap(mergedKey, { Self.composite(glass, in: union, clipOut: [:], clear: nil) }) else { return plain() }
         let fused = PlacedLayer(id: g.id, image: merged, frame: union, opacity: 1, blend: 0, glass: true, key: mergedKey)
@@ -862,9 +871,7 @@ final class CrossingCompositor {
 
     /// 8-bit sRGB, or half-float extended sRGB when a layer's bitmap is (colours outside sRGB, see `Rasterizer.wide`).
     private static func context(_ w: Int, _ h: Int, wide: Bool) -> CGContext? {
-        wide ? Rasterizer.extendedContext(Double(max(w, 1)), Double(max(h, 1)))
-             : CGContext(data: nil, width: max(w, 1), height: max(h, 1), bitsPerComponent: 8, bytesPerRow: 0, space: Rasterizer.sRGB,
-                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        wide ? Rasterizer.extendedContext(Double(w), Double(h)) : Rasterizer.context(Double(w), Double(h))   // nil past Rasterizer.maxPixels
     }
 
     private static func isWide(_ image: CGImage) -> Bool { image.bitsPerComponent > 8 }

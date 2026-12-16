@@ -713,16 +713,19 @@ struct NumberField: View {
                     .textFieldStyle(.plain)
                     .monospacedDigit()
                     .onSubmit {
-                        if let v = Double(draft.replacingOccurrences(of: ",", with: ".")) { value = min(max(v / factor, range.lowerBound), range.upperBound) }
+                        // "nan" and "inf" read as numbers, which no field takes (NaN passed the clamp: a scale of NaN crashed).
+                        if let v = Double(draft.replacingOccurrences(of: ",", with: ".")), v.isFinite { value = min(max(v / factor, range.lowerBound), range.upperBound) }
                         draft = ""
                     }
             } else {
                 // The field writes the value at every keystroke. One out of range stays in the field, unapplied, until
                 // Return clamps and applies it (leaving the field drops it): clamped at once, the "1" of "12" in a
                 // 2…20 field became 2 and the field read "2", then "25". The binding must give the typed value back,
-                // or the field reverts to the old one before Return.
+                // or the field reverts to the old one before Return. The number format reads "NaN" (and "∞") as a number:
+                // dropped, the field goes back to the value (NaN passed the clamp below: a scale of NaN crashed).
                 TextField("", value: Binding(get: { (typed ?? value) * factor }, set: {
                     let v = $0 / factor
+                    guard v.isFinite else { typed = nil; return }
                     if range.contains(v) { typed = nil; value = v } else { typed = v }
                 }), format: .number.precision(.fractionLength(0...digits)).grouping(.never))
                     .labelsHidden()   // outside a LabeledContent, a Form would give the empty label a column
@@ -1676,7 +1679,7 @@ struct LayerSections: View {
                 }.equatable()
                 if all.count == 1, let link = l.link { LinkedRow(id: l.id, link: link, problems: store.linkProblemsState) }   // LinkedFiles.swift
                 if all.count == 1, Rasterizer.isSVG(l.path), !l.followsOthers { SVGContentRows(id: l.id, path: l.path, showsColors: SVGEdit.showsOwnColors(l), store: store) }   // SVGEdit.swift
-                if store.isIcon { SVGStrokesNote(id: l.id, path: l.path, store: store) }
+                if store.isIcon { SVGLoopsNote(path: l.path); SVGStrokesNote(id: l.id, path: l.path, store: store) }
             }
             }
             if !l.followsOthers {   // a ring stays centred at its size (centreRings), a highlight on its sources (followHighlights)
@@ -1799,6 +1802,28 @@ struct SVGStrokesNote: View {
         if r.hidden > 0 { what.append(r.hidden == 1 ? "1 invisible shape" : "\(r.hidden) invisible shapes") }
         // iOS 26 and Icon Composer's 26 preview fill them in; Vitro's 26 preview draws the SVG as it is.
         return "In iOS 26, this SVG’s " + what.joined(separator: " and ") + (r.strokes + r.hidden == 1 ? " is" : " are") + " drawn filled."
+    }
+}
+
+/// Under an SVG layer whose `<use>` elements show themselves (`SVGLoops`): Vitro draws it without them, but Icon Composer
+/// and Xcode hang or fail on the file itself.
+struct SVGLoopsNote: View {
+    let path: String
+
+    var body: some View {
+        let r = SVGLoops.report(path: path)
+        if r.loops {
+            Label {
+                Text(r.uses == 1 ? "A <use> element in this SVG shows itself in a loop. Vitro leaves it out; Icon Composer and Xcode can’t read the file."
+                                 : "\(r.uses) <use> elements in this SVG show themselves in a loop. Vitro leaves them out; Icon Composer and Xcode can’t read the file.")
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 4)
+        }
     }
 }
 
@@ -2360,7 +2385,7 @@ enum ImageClipboard {
         let pb = NSPasteboard.general
         pb.clearContents()
         var items: [NSPasteboardWriting] = []
-        if let image = NSImage(contentsOfFile: path) { items.append(image) }
+        if let image = NSImage(contentsOfFile: Rasterizer.drawableSVG(path)) { items.append(image) }
         items.append(URL(fileURLWithPath: path) as NSURL)
         pb.writeObjects(items)
     }

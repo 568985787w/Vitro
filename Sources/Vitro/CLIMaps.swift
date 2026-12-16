@@ -13,8 +13,7 @@ extension CLI {
         let list = try appearances(o.value("appearance"), default: [.default])
         guard list.count == 1, let appearance = list.first else { throw Failure.usage("--appearance takes one appearance") }
         let platform = try platform(o.value("platform"), of: doc)
-        let size = try o.number("size").map { Int($0) } ?? 1024
-        guard (256...4096).contains(size) else { throw Failure.usage("--size is 256…4096 pixels") }
+        let size = try o.integer("size", in: 256...4096, "--size is 256…4096 pixels") ?? 1024
         if let g = try generation(o.value("generation")) { doc.generation = g }
         let folder = outputURL(o.value("output"), default: name + " Maps")
         // --raw (the app's canvas overlay): per group one file of half floats, w × h × (height, x, y, edge blur),

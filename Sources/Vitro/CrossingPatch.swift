@@ -81,6 +81,7 @@ enum CrossingPatch {
     static func fit(icon: URL, settings s: Settings, output: URL, work: URL, log: (String) -> Void) throws -> Outcome {
         let started = CFAbsoluteTimeGetCurrent()
         let doc = try read(icon), ref = try read(s.reference), square = square(doc)
+        let unreadable = SVGLoops.looping(in: doc)   // ictool hangs or crashes on them
         let json = try iconJSON(icon)
         guard let groups = json["groups"] as? [[String: Any]], groups.indices.contains(s.group) else {
             throw Failure(message: "the icon has no group \(s.group) (0 is the top group)")
@@ -309,7 +310,7 @@ enum CrossingPatch {
             // Fitted with ictool when it is there, as Icon Composer draws them. (Vitro drew a white Plus Lighter bitmap
             // in clear and tinted much brighter until 2026-12-06, when it began handing opaque fills to the renderer:
             // the knot's crossings were 1.31 levels from the reference in Vitro, 3.99 in ictool.)
-            let checker = CLI.ictoolPath()
+            let checker = unreadable.isEmpty ? CLI.ictoolPath() : nil
             if checker != nil { log("  (fitted with ictool)") }
             func liftSweep(rim: Bool, fixed: [Class: Double]) throws -> [Class: Double] {
                 let list = Class.allCases.filter { liftNames[rim]![$0] != nil }
@@ -359,7 +360,8 @@ enum CrossingPatch {
 
         // Icon Composer's renderer on the files, when it is there.
         var ictool: [Appearance: (Double, Double)]?, liftICTool: [Appearance: (before: Double, after: Double)]?
-        if let tool = CLI.ictoolPath() {
+        if !unreadable.isEmpty { log("Not checked with ictool: " + CLI.ictoolCannotRead(unreadable)) }
+        if unreadable.isEmpty, let tool = CLI.ictoolPath() {
             log("Checking with ictool…")
             var rows: [Appearance: (Double, Double)] = [:], liftRows: [Appearance: (Double, Double)] = [:]
             for a in all {

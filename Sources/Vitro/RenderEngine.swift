@@ -440,46 +440,160 @@ final class RenderEngine {
     /// again in place), its version goes up (the live Clear renders are kept by image identity and version), and cache
     /// entries that still point to the old image under the old content's key are dropped (another layer with that
     /// content draws its own).
+    /// A buffer goes only with its engine and the last image over it (`Pages`), and the finaliser may keep images for long,
+    /// so it is not kept to one size either: it has
+    /// room for half as much again, and the layer drawn at another size that fits goes on in it (a scale typed or
+    /// dragged), its pages past the bitmap given back. One its slot's frames stopped using is spare: all its pages go
+    /// back, and the next bitmap that fits is drawn into it. That is after a frame at other pixel scales (the canvas
+    /// zoomed: each step its own), a size it was too small for, or `idleFrames` frames at its own (a layer hidden or
+    /// gone; the renders that take turns on an engine). A new buffer for each size and pixel scale, the old one kept,
+    /// took 5 MB a scale typed on a 420 pt layer and 500 MB zooming in and out five steps twelve times.
     private final class Reused {
         var image: CGImage
-        let buffer: UnsafeMutableRawPointer
+        let pages: Pages
+        let slot: Int
+        let pixelScale: Double
         var version = 0
-        init(image: CGImage, buffer: UnsafeMutableRawPointer) { self.image = image; self.buffer = buffer }
+        var frame: Int   // the last frame of its slot that used it
+        init(image: CGImage, pages: Pages, slot: Int, pixelScale: Double, frame: Int) {
+            self.image = image; self.pages = pages; self.slot = slot; self.pixelScale = pixelScale; self.frame = frame
+        }
+    }
+    /// Memory for layer bitmaps. Each image over it holds it (`wrap`), so it is unmapped only once its engine and every
+    /// such image have let go: an engine let go of kept its buffers for good, 116 MB after B1 was drawn at three scales
+    /// six times by new engines (an icon set's export makes one per size). Pages the engine doesn't need meanwhile go back
+    /// to the system: an image still over them reads zeros (or what was there).
+    private final class Pages {
+        let base: UnsafeMutableRawPointer
+        let capacity: Int
+        private var held: Int   // bytes from `base` not given back
+        /// Room for `bytes` and half as much again.
+        init?(_ bytes: Int) {
+            let page = Int(getpagesize())
+            capacity = (bytes + bytes / 2 + page - 1) / page * page
+            guard let mapped = mmap(nil, capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+                  mapped != UnsafeMutableRawPointer(bitPattern: -1) else { return nil }
+            base = mapped
+            held = capacity
+            Pages.count(capacity)
+        }
+        deinit {
+            munmap(base, capacity)
+            Pages.count(-capacity)
+        }
+        /// Bytes mapped by all engines' buffers (`--limitscheck`).
+        static var mapped: Int { lock.lock(); defer { lock.unlock() }; return total }
+        private static let lock = NSLock()
+        nonisolated(unsafe) private static var total = 0   // guarded by lock
+        private static func count(_ bytes: Int) { lock.lock(); total += bytes; lock.unlock() }
+        /// Ready for a bitmap of `bytes`, the pages past it given back (0: all of them).
+        func hold(_ bytes: Int) {
+            let page = Int(getpagesize()), need = min(capacity, (bytes + page - 1) / page * page)
+            if need > held { madvise(base + held, need - held, MADV_FREE_REUSE) }
+            if need < held { madvise(base + need, held - need, MADV_FREE_REUSABLE) }
+            held = need
+        }
     }
     private var reused: [String: Reused] = [:]            // render queue only
+    private var retired: [Reused] = []                    // render queue only: replaced, its image maybe still another layer's
+    private var spare: [Pages] = []                       // render queue only
+    private var slotFrames = [0, 0, 0, 0]                 // render queue only: frames drawn with each cache slot
+    private static let idleFrames = 4
+    /// Bytes of layer buffers all engines have mapped now (`--limitscheck`).
+    static var mappedBufferBytes: Int { Pages.mapped }
+    /// Bytes of layer buffers this engine has mapped, all told (`--limitscheck`).
+    private(set) var bufferBytes = 0
     private let noReuse = LaunchEnvironment.values["VITRO_NOREUSE"] != nil   // comparison: a new bitmap each time
     private var reusedVersions: [ObjectIdentifier: Int] = [:]   // render queue only
-
     /// `inUse`: the bitmaps this frame has already handed out (another layer with the old content may hold this one).
     private func reuse(_ image: CGImage, layer: UUID, pixelScale: Double, inUse: [String: CGImage]) -> CGImage {
         guard !noReuse, let data = image.dataProvider?.data, let space = image.colorSpace else { return image }
         let key = "\(layer)|\(pixelScale)|\(slot)", bytes = image.bytesPerRow * image.height
         guard CFDataGetLength(data) >= bytes else { return image }
-        if let r = reused[key], r.image.width == image.width, r.image.height == image.height, r.image.bytesPerRow == image.bytesPerRow,
-           r.image.bitsPerComponent == image.bitsPerComponent, r.image.bitsPerPixel == image.bitsPerPixel,
-           r.image.bitmapInfo == image.bitmapInfo, r.image.colorSpace == space, !inUse.values.contains(where: { $0 === r.image }) {
-            guard let again = Self.wrap(r.buffer, like: image, space: space) else { return image }
-            cache = cache.filter { $0.value !== r.image }
-            memcpy(r.buffer, CFDataGetBytePtr(data), bytes)
+        let old = reused[key]
+        if let r = old, bytes <= r.pages.capacity, !inUse.values.contains(where: { $0 === r.image }) {
+            guard let again = Self.wrap(r.pages, like: image, space: space) else { return image }
+            forget(r.image)
+            r.pages.hold(bytes)
+            memcpy(r.pages.base, CFDataGetBytePtr(data), bytes)
             reusedVersions[ObjectIdentifier(r.image)] = nil
             r.image = again
             r.version += 1
+            r.frame = slotFrames[slot]
             reusedVersions[ObjectIdentifier(again)] = r.version
             return again
         }
-        // Never freed: the finaliser keeps the images over it.
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 64)
-        memcpy(buffer, CFDataGetBytePtr(data), bytes)
-        guard let copy = Self.wrap(buffer, like: image, space: space) else { buffer.deallocate(); return image }
-        if let old = reused[key] { reusedVersions[ObjectIdentifier(old.image)] = nil }
-        reused[key] = Reused(image: copy, buffer: buffer)
+        // Other pages: the smallest spare ones it fits in, or new ones. The old ones stay as they are while their image
+        // may still be another layer's (`sweep`).
+        let pages: Pages
+        if let i = spare.indices.filter({ spare[$0].capacity >= bytes }).min(by: { spare[$0].capacity < spare[$1].capacity }) {
+            pages = spare.remove(at: i)
+        } else {
+            guard let new = Pages(bytes) else { return image }
+            pages = new
+            bufferBytes += new.capacity
+        }
+        pages.hold(bytes)
+        memcpy(pages.base, CFDataGetBytePtr(data), bytes)
+        guard let copy = Self.wrap(pages, like: image, space: space) else {
+            pages.hold(0)
+            spare.append(pages)
+            return image
+        }
+        if let old {
+            reusedVersions[ObjectIdentifier(old.image)] = nil
+            retired.append(old)
+        }
+        reused[key] = Reused(image: copy, pages: pages, slot: slot, pixelScale: pixelScale, frame: slotFrames[slot])
         reusedVersions[ObjectIdentifier(copy)] = 0
         return copy
     }
 
-    /// A new image over `buffer` (not copied, never freed by the image) with `image`'s layout.
-    static func wrap(_ buffer: UnsafeMutableRawPointer, like image: CGImage, space: CGColorSpace) -> CGImage? {
-        guard let provider = CGDataProvider(dataInfo: nil, data: buffer, size: image.bytesPerRow * image.height, releaseData: { _, _, _ in }) else { return nil }
+    /// Drops `image` from this slot's cache, with the parts cut from it (`key|content`), before its pixels change: a
+    /// part cut from an image is drawn from the same pixels.
+    private func forget(_ image: CGImage) {
+        for key in caches[slot].filter({ $0.value === image }).map(\.key) {
+            caches[slot][key] = nil
+            caches[slot][key + "|content"] = nil
+        }
+    }
+
+    /// After a frame, with its bitmaps `used` (the cache now): this slot's layer buffers it doesn't use become spare, a
+    /// frame later when replaced or at another pixel scale, `idleFrames` frames later at the same.
+    private func sweep(_ used: [String: CGImage]) {
+        slotFrames[slot] += 1
+        let now = slotFrames[slot], shown = Set(used.values.map(ObjectIdentifier.init))
+        let scales = Set(reused.values.filter { $0.slot == slot && shown.contains(ObjectIdentifier($0.image)) }.map(\.pixelScale))
+        /// Whether `r` goes. (A frame's grace: the canvas's live Clear tile stays up until the one after it has drawn.)
+        func idle(_ r: Reused, replaced: Bool = false) -> Bool {
+            guard r.slot == slot else { return false }
+            if shown.contains(ObjectIdentifier(r.image)) { r.frame = now; return false }
+            return now - r.frame > (replaced || !scales.contains(r.pixelScale) ? 1 : Self.idleFrames)
+        }
+        func give(_ r: Reused) {
+            reusedVersions[ObjectIdentifier(r.image)] = nil
+            r.pages.hold(0)
+            spare.append(r.pages)
+        }
+        for (key, r) in reused where idle(r) {
+            reused[key] = nil
+            give(r)
+        }
+        retired.removeAll { r in
+            guard idle(r, replaced: true) else { return false }
+            give(r)
+            return true
+        }
+    }
+
+    /// A new image over `pages` (not copied) with `image`'s layout; it holds the pages until it goes.
+    private static func wrap(_ pages: Pages, like image: CGImage, space: CGColorSpace) -> CGImage? {
+        let info = Unmanaged.passRetained(pages).toOpaque()
+        guard let provider = CGDataProvider(dataInfo: info, data: pages.base, size: image.bytesPerRow * image.height,
+                                            releaseData: { info, _, _ in info.map { Unmanaged<Pages>.fromOpaque($0).release() } }) else {
+            Unmanaged<Pages>.fromOpaque(info).release()
+            return nil
+        }
         return CGImage(width: image.width, height: image.height, bitsPerComponent: image.bitsPerComponent, bitsPerPixel: image.bitsPerPixel,
                        bytesPerRow: image.bytesPerRow, space: space, bitmapInfo: image.bitmapInfo, provider: provider,
                        decode: nil, shouldInterpolate: image.shouldInterpolate, intent: image.renderingIntent)
@@ -756,7 +870,10 @@ final class RenderEngine {
                 // An image fill or a gradient of more than two colours is drawn into the bitmap (ImageFill.swift,
                 // GradientStops.swift): the renderer's vector path only takes a colour or two.
                 // (A layer being transformed is turned in its bitmap, LayerRotation.previewing: not its file's vector artwork.)
-                if !Self.bitmapSVGs, !l.rotates, l.kind == .image, Rasterizer.isSVG(l.path), !l.fill.drawsImage, !l.fill.isMultiStop {
+                // So is one over 16384 pixels a side, Vitro's smaller bitmap standing in: the renderer drew the SVG at the
+                // layer's whole size, 42000 pixels a side for an ellipse at 20000% in a 512-pixel render, and ran out of memory.
+                if !Self.bitmapSVGs, !l.rotates, l.kind == .image, Rasterizer.isSVG(l.path), !l.fill.drawsImage, !l.fill.isMultiStop,
+                   max(page.width, page.height) <= 16384 {
                     p.vector = Self.vector(l, page: page, generation: document.generation)
                 }
                 if translucentFill { (p.color, p.gradient) = Self.rendererFill(l0, generation: document.generation) }
@@ -793,6 +910,7 @@ final class RenderEngine {
         if cached {   // drop bitmaps the scene no longer needs
             cache = used
             contentRects = usedRects.compactMapValues { $0 }
+            sweep(used)
         }
 
         var frame = RenderedFrame(image: nil, pixelSize: pixelSize)
@@ -1047,7 +1165,9 @@ final class RenderEngine {
     static func vector(_ l: LayerModel, page: CGRect, generation: Int = 27) -> VectorLayer {
         let (color, gradient) = rendererFill(l, generation: generation)
         // Generation 26 fills an SVG's unfilled strokes and invisible shapes (see Rasterizer.rendererSVG); 27 as in Icon Composer.
-        var url = generation == 26 ? Rasterizer.rendererSVG(path: l.path) : URL(fileURLWithPath: l.path)
+        // (Without <use> elements that show themselves, which CoreSVG follows for ever: SVGLoops.)
+        let file = Rasterizer.drawableSVG(l.path)
+        var url = generation == 26 ? Rasterizer.rendererSVG(path: file) : URL(fileURLWithPath: file)
         if l.displayP3 == true { url = Rasterizer.displayP3SVG(url) }   // "Use Display P3 if untagged"
         if l.mirrored == true { url = Rasterizer.mirroredSVG(url) }   // right to left: the page flipped, the fill as it is
         return VectorLayer(url: url, page: page, color: color, gradient: gradient)

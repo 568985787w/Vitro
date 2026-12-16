@@ -1703,7 +1703,9 @@ struct ClockOptionsForm: View {
         LabeledContent(label) {
             HStack {
                 Slider(value: value, in: 0...360)
-                TextField("", value: value, format: .number.precision(.fractionLength(0...1)))
+                // The number format reads "NaN" and "∞" as numbers; a hand's angle of either crashed taking the time.
+                TextField("", value: Binding(get: { value.wrappedValue }, set: { if $0.isFinite { value.wrappedValue = $0 } }),
+                          format: .number.precision(.fractionLength(0...1)))
                     .frame(width: 48).multilineTextAlignment(.trailing)
                 Text("°")
             }

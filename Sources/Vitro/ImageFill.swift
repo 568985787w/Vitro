@@ -106,7 +106,7 @@ enum ImageFill {
         let r = CGRect(x: rect.minX + p[0] * rect.width, y: rect.maxY - (p[1] + p[3]) * rect.height, width: p[2] * rect.width, height: p[3] * rect.height)
         layer.interpolationQuality = .high
         if Rasterizer.isSVG(path) {
-            guard let svg = NSImage(contentsOfFile: path) else { return }
+            guard let svg = NSImage(contentsOfFile: Rasterizer.drawableSVG(path)) else { return }
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: layer, flipped: false)
             svg.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1)

@@ -1095,6 +1095,7 @@ enum SelfTest {
         if let out = value("--newcheck") { MainActor.assumeIsolated { runNewCheck(folder: out) }; return true }
         if let out = value("--savecheck") { MainActor.assumeIsolated { runSaveCheck(folder: out) }; return true }
         if let out = value("--compatcheck") { MainActor.assumeIsolated { runCompatCheck(folder: out) }; return true }
+        if let out = value("--limitscheck") { MainActor.assumeIsolated { runLimitsCheck(folder: out) }; return true }
         if let out = value("--setcheck") { MainActor.assumeIsolated { runSetCheck(folder: out) }; return true }
         if let out = value("--structurecheck") { MainActor.assumeIsolated { runStructureCheck(folder: out) }; return true }
         if let out = value("--arrangecheck") { MainActor.assumeIsolated { runArrangeCheck(folder: out) }; return true }

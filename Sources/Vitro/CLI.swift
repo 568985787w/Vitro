@@ -182,8 +182,16 @@ import GlassRenderer
         func values(_ name: String) -> [String] { repeated[name] ?? [] }
         func number(_ name: String) throws -> Double? {
             guard let v = value(name) else { return nil }
-            guard let d = Double(v) else { throw Failure.usage("--\(name) takes a number, not “\(v)”") }
+            // Double() reads "nan", "inf" and "1e400" (infinite) too, which no option takes.
+            guard let d = Double(v), d.isFinite else { throw Failure.usage("--\(name) takes a number, not “\(v)”") }
             return d
+        }
+        /// A whole number in `range` (a fraction is cut off, as before), or `message`, which gives the range, as the
+        /// usage error: checked before it becomes an Int, which traps past Int's own range (--size 1e308 crashed).
+        func integer(_ name: String, in range: ClosedRange<Int>, _ message: String) throws -> Int? {
+            guard let d = try number(name) else { return nil }
+            guard d > Double(range.lowerBound) - 1, d < Double(range.upperBound) + 1, range.contains(Int(d)) else { throw Failure.usage(message) }
+            return Int(d)
         }
     }
 
@@ -397,8 +405,7 @@ import GlassRenderer
         var doc = try readIcon(url)
         let list = try appearances(o.value("appearance"), default: [.default])
         let platform = try platform(o.value("platform"), of: doc)
-        let size = try o.number("size").map { Int($0) }
-        if let s = size, !(8...4096).contains(s) { throw Failure.usage("--size is 8…4096 pixels") }
+        let size = try o.integer("size", in: 8...4096, "--size is 8…4096 pixels")
         if let g = try generation(o.value("generation")) { doc.generation = g }
         let tint = try tint(o.value("tint"), doc: doc)
         if o.flag("plain") { doc = try plain(doc) }
@@ -842,8 +849,10 @@ import GlassRenderer
         let doc = try readIcon(url)
         let strict = o.flag("strict")
         var problems = structureProblems(doc, url: url)
-        // Vitro's own effects: what Icon Composer and the system would not draw (measured, small).
-        let effects = try effectsDifference(doc)
+        // Vitro's own effects: what Icon Composer and the system would not draw (measured, small). Not measured for an
+        // icon without a "vitro" key, which is all Icon Composer's: four renders for nothing, and 144 s and 9 GB for one
+        // with 61 layers of a 30000-element SVG (a render of it takes ictool 32 s and 5 GB).
+        let effects = hasVitroKeys(url) ? try effectsDifference(doc) : (max: 0, share: 0)
         let baked = !Residual.assets(in: url).isEmpty
         if effects.max >= 3 {
             let note = baked ? ", so they are baked into the file (the “\(Residual.groupName)” group; vitro verify compares it with Icon Composer)"
@@ -930,6 +939,13 @@ import GlassRenderer
                     continue
                 }
                 if l.path.lowercased().hasSuffix(".svg") {
+                    let loops = SVGLoops.report(path: l.path)
+                    if loops.loops {
+                        problems.append(Problem(severity: .error, code: "svg-loops",
+                                                message: "\(where_): " + (loops.uses == 1 ? "a <use> element of the SVG shows itself in a loop (Vitro leaves it out)"
+                                                                                         : "\(loops.uses) <use> elements of the SVG show themselves in a loop (Vitro leaves them out)")
+                                                    + "; Icon Composer and Xcode can’t read the file"))
+                    }
                     let s = SVGStrokes.report(path: l.path)
                     if s.any {
                         var what: [String] = []
@@ -988,6 +1004,18 @@ import GlassRenderer
     /// The images icon.json names that aren't in Assets.
     static func missingAssets(_ url: URL) -> [String] {
         namedAssets(url).keys.sorted().filter { !FileManager.default.fileExists(atPath: url.appendingPathComponent("Assets").appendingPathComponent($0).path) }
+    }
+
+    /// Whether the .icon at `url` holds anything only Vitro reads, a "vitro" key anywhere in its icon.json. Without one
+    /// Vitro reads it as Icon Composer does (`IconFile.read(_:plain:)` the same either way). True when it can't tell.
+    static func hasVitroKeys(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url.appendingPathComponent("icon.json")),
+              let root = try? JSONSerialization.jsonObject(with: data) else { return true }
+        func has(_ v: Any) -> Bool {
+            if let d = v as? [String: Any] { return d["vitro"] != nil || d.values.contains(where: has) }
+            return (v as? [Any])?.contains(where: has) ?? false
+        }
+        return has(root)
     }
 
     /// How far the icon with Vitro's effects is from the plain one, Default and Dark at 256 px: the largest difference
@@ -1185,8 +1213,7 @@ import GlassRenderer
         let url = try iconURL(o.positional.first)
         let force = o.flag("force")
         let dryRun = o.flag("dry-run")
-        let maximum = Int(try o.number("max") ?? Double(GroupFit.maximum))
-        guard (1...4).contains(maximum) else { throw Failure.usage("--max is 1…4") }
+        let maximum = try o.integer("max", in: 1...4, "--max is 1…4") ?? GroupFit.maximum
         let (out, inPlace) = try destination(o.value("output"), source: url, inPlace: o.flag("in-place"), suffix: " Fitted", force: force)
         let list = try appearances(o.value("appearance"), default: Appearance.allCases)
         let data = try Data(contentsOf: url.appendingPathComponent("icon.json"))
@@ -1211,7 +1238,8 @@ import GlassRenderer
         let doc = try readIcon(url)
         let platform = IconFile.platforms(of: doc).first ?? .square
         let icPlatform = icName(platform)
-        let tool = ictoolPath()
+        let unreadable = SVGLoops.looping(in: doc)   // ictool hangs or crashes on them
+        let tool = unreadable.isEmpty ? ictoolPath() : nil
         let engine = RenderEngine()
         let work = try scratchFolder("fit")
         let original = work.appendingPathComponent("original.icon")
@@ -1249,7 +1277,7 @@ import GlassRenderer
         }
         r.json["renderer"] = tool == nil ? "vitro" : "ictool"
         r.json["differences"] = rows
-        if tool == nil { r.say("(compared with Vitro's renders: ictool not found)") }
+        if tool == nil { r.say(unreadable.isEmpty ? "(compared with Vitro's renders: ictool not found)" : "(compared with Vitro's renders: " + ictoolCannotRead(unreadable) + ")") }
         let compiled = try compile(out, platform: cliName(platform), into: try scratchFolder("fit-car"))
         r.say(compiled.errors.isEmpty ? "actool: compiles" : "actool: " + compiled.errors.joined(separator: "; "))
         r.json["actool"] = ["ok": compiled.errors.isEmpty, "errors": compiled.errors, "warnings": compiled.warnings]
@@ -1264,7 +1292,7 @@ import GlassRenderer
         let list = try appearances(o.value("appearance"), default: Appearance.allCases)
         let platformName = o.value("platform")?.lowercased()
         let platform = try platform(platformName, of: doc)
-        let size = Int(try o.number("size") ?? 1024)
+        let size = try o.integer("size", in: 8...4096, "--size is 8…4096 pixels") ?? 1024
         let keepFolder = o.value("output").map { outputURL($0, default: "") }
         if let keepFolder { try makeFolder(keepFolder) }
         var problems = 0
@@ -1281,8 +1309,10 @@ import GlassRenderer
         if !compiled.errors.isEmpty { problems += 1 }
 
         // 2. Icon Composer's renderer (ictool) against Vitro's, without and with Vitro's effects.
-        guard let ictool = ictoolPath() else {
-            r.say("ictool not found (Xcode's Icon Composer): renders not compared")
+        let unreadable = SVGLoops.looping(in: doc)
+        if !unreadable.isEmpty { problems += 1 }
+        guard unreadable.isEmpty, let ictool = ictoolPath() else {
+            r.say(unreadable.isEmpty ? "ictool not found (Xcode's Icon Composer): renders not compared" : ictoolCannotRead(unreadable) + ": renders not compared")
             r.json["renders"] = NSNull()
             if problems > 0 { r.code = 1 }
             return
@@ -1332,6 +1362,11 @@ import GlassRenderer
     }
 
     /// Icon Composer's command-line renderer, in the selected Xcode (or an Icon Composer installed on its own).
+    /// Why ictool isn't run on an icon with SVGs whose `<use>` elements loop (`SVGLoops`): it hangs or crashes on them.
+    static func ictoolCannotRead(_ files: [String]) -> String {
+        "ictool can’t read " + files.joined(separator: ", ") + " (<use> elements in a loop)"
+    }
+
     static func ictoolPath() -> String? {
         var candidates: [String] = []
         let dev = SelfTest.run("/usr/bin/xcode-select", ["-p"]).output.trimmingCharacters(in: .whitespacesAndNewlines)

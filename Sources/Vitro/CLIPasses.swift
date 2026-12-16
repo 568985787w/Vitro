@@ -9,8 +9,7 @@ extension CLI {
         let list = try appearances(o.value("appearance"), default: [.default])
         guard list.count == 1, let appearance = list.first else { throw Failure.usage("--appearance takes one appearance") }
         let platform = try platform(o.value("platform"), of: doc)
-        let size = try o.number("size").map { Int($0) } ?? 1024
-        guard (256...4096).contains(size) else { throw Failure.usage("--size is 256…4096 pixels") }
+        let size = try o.integer("size", in: 256...4096, "--size is 256…4096 pixels") ?? 1024
         let generationOption = o.value("generation")
         if let g = try generation(generationOption) { doc.generation = g }
         if o.flag("plain") { doc = try plain(doc) }

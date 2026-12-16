@@ -12,15 +12,44 @@ enum Rasterizer {
     static let extendedSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB)!
 
     static func context(_ width: Double, _ height: Double) -> CGContext? {
-        CGContext(data: nil, width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded())),
-                  bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let (w, h) = pixels(width, height) else { return nil }
+        return CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
     /// Half-float extended sRGB, for colours outside sRGB.
     static func extendedContext(_ width: Double, _ height: Double) -> CGContext? {
-        CGContext(data: nil, width: max(1, Int(width.rounded())), height: max(1, Int(height.rounded())),
-                  bitsPerComponent: 16, bytesPerRow: 0, space: extendedSRGB,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+        guard let (w, h) = pixels(width, height) else { return nil }
+        return CGContext(data: nil, width: w, height: h, bitsPerComponent: 16, bytesPerRow: 0, space: extendedSRGB,
+                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+    }
+
+    /// The most pixels a bitmap here has, 16384 × 16384. Past it a size is a mistake: CG made a 62 TB bitmap for a layer
+    /// a file scaled 100000 times (lazily, until copying it failed), and a scale of 1e19 overflowed Int.
+    static let maxPixels = 16384.0 * 16384
+
+    /// A bitmap's size in whole pixels, at least 1 × 1; nil when it is not a number or over `maxPixels`.
+    private static func pixels(_ width: Double, _ height: Double) -> (Int, Int)? {
+        let w = max(1, width.rounded()), h = max(1, height.rounded())
+        guard width.isFinite, height.isFinite, w * h <= maxPixels else { return nil }
+        return (Int(w), Int(h))
+    }
+
+    /// The most pixels a side a layer's bitmap gets. Drawing one took about five times its memory at once (measured): over
+    /// 5 GB at 16384 a side, more than an 8 GB Mac has, about 1.3 GB at 8192.
+    /// With no limit, a 1024 pt SVG at 2000% passed 5 GB in the app, and a layer at 100000% crashed it.
+    static let maxLayerSide = 8192.0
+
+    /// The pixels per canvas unit to draw a layer whose page is `size` at, for a render of `pixelScale`: as asked, or
+    /// fewer where its bitmap would get larger than `maxLayerSide` a side, or than 16384 canvas units (16 icon canvases)
+    /// take in the render, so a small render of a huge layer draws a small bitmap. Such a layer is drawn softer than
+    /// asked (in a 1024-pixel render, one over 8 canvases wide; 4 in a 2048-pixel one); an SVG the renderer draws from
+    /// its file stays sharp up to 16384 pixels (`RenderEngine.renderFrame`). The renderer places the bitmap by the
+    /// layer's frame, whatever its pixels. nil when the size is not a number.
+    static func affordable(_ pixelScale: Double, page size: CGSize, layer l: LayerModel) -> Double? {
+        let side = max(size.width, size.height) * pixelScale * l.scale
+        guard side.isFinite, size.width.isFinite, size.height.isFinite else { return nil }
+        let most = min(maxLayerSide, 16384 * pixelScale)
+        return side > most ? pixelScale * most / side : pixelScale
     }
 
     /// `image` as an SDR picture: a copy that says content headroom 1 when it says more. The renderer's images say 1.2,
@@ -107,7 +136,8 @@ enum Rasterizer {
         // Being transformed (a ⌘T drag): turned here, in memory, instead of its rotated file (Rotation.swift).
         let turn = l.rotates ? LayerRotation.turn(l) : nil
         let size = turn?.grown ?? l.contentSize
-        let scale = pixelScale * l.scale
+        guard let density = affordable(pixelScale, page: size, layer: l) else { return nil }
+        let scale = density * l.scale
         guard let ctx = wide(l) ? extendedContext(size.width * scale, size.height * scale)
                                 : context(size.width * scale, size.height * scale) else { return nil }
         let w = Double(ctx.width), h = Double(ctx.height)
@@ -181,7 +211,8 @@ enum Rasterizer {
             if isSVG(l.path) {
                 // Vector: draw at the output size so edges stay sharp at any zoom.
                 // Gradients get the renderer's mixing (SVGGradients); colours their P3 reading first.
-                var source = l.displayP3 == true ? displayP3SVG(URL(fileURLWithPath: l.path)) : URL(fileURLWithPath: l.path)
+                let file = URL(fileURLWithPath: drawableSVG(l.path))
+                var source = l.displayP3 == true ? displayP3SVG(file) : file
                 // A layer with a fill of its own is the SVG's shape to the renderer: partial opacities count as full.
                 if [.solid, .gradient, .systemLight, .systemDark].contains(l.fill.kind) || l.fill.drawsImage { source = shapeSVG(source) }
                 guard let svg = NSImage(contentsOfFile: gradientSVG(source).path) else { return false }
@@ -395,7 +426,7 @@ enum Rasterizer {
 
     static func load(path: String) -> CGImage? {
         if isSVG(path) {   // ImageIO does not read SVG; AppKit does
-            guard let svg = NSImage(contentsOfFile: path), svg.size.width > 0, svg.size.height > 0 else { return nil }
+            guard let svg = NSImage(contentsOfFile: drawableSVG(path)), svg.size.width > 0, svg.size.height > 0 else { return nil }
             var rect = CGRect(origin: .zero, size: svg.size)
             return svg.cgImage(forProposedRect: &rect, context: nil, hints: nil)
         }
@@ -490,7 +521,7 @@ enum Rasterizer {
         if let known = drawnAreas[path] { drawnAreaLock.unlock(); return known }
         drawnAreaLock.unlock()
         var area: CGRect?
-        if let svg = NSImage(contentsOfFile: path), svg.size.width > 0, svg.size.height > 0 {
+        if let svg = NSImage(contentsOfFile: drawableSVG(path)), svg.size.width > 0, svg.size.height > 0 {
             let k = 1024 / max(svg.size.width, svg.size.height)
             let w = max(1, (svg.size.width * k).rounded()), h = max(1, (svg.size.height * k).rounded())
             if let ctx = context(w, h) {
@@ -521,7 +552,7 @@ enum Rasterizer {
         if let known = lightSVGs[path] { drawnAreaLock.unlock(); return known }
         drawnAreaLock.unlock()
         var light = false
-        if let data = FileManager.default.contents(atPath: path), let colors = GRSVGPaintColors(data) {
+        if let data = FileManager.default.contents(atPath: drawableSVG(path)), let colors = GRSVGPaintColors(data) {
             light = colors.allSatisfy { isLight(($0 as! CGColor)) }
         }
         drawnAreaLock.lock()
@@ -600,6 +631,13 @@ enum Rasterizer {
     /// A copy of an SVG whose gradients mix as the renderer's do (`SVGGradients.densified`), for Vitro's own bitmaps.
     static func gradientSVG(_ url: URL) -> URL { copy(of: url, tag: "gradients") { SVGGradients.densified($0) } }
 
+    /// The file to hand CoreSVG (AppKit's and the renderer's SVG reader) for an SVG: itself, or a copy without the `<use>`
+    /// elements that show themselves (`SVGLoops`), which CoreSVG follows for ever. Anything else is itself.
+    static func drawableSVG(_ path: String) -> String {
+        guard isSVG(path) else { return path }
+        return copy(of: URL(fileURLWithPath: path), tag: "unlooped") { SVGLoops.broken($0) }.path
+    }
+
     /// An SVG's text changed by `change` in a copy kept in the imports folder's SVG folder (by path, modification date and
     /// `tag`); the file itself when `change` gives nothing or the same text.
     private static func copy(of url: URL, tag: String, _ change: (String) -> String?) -> URL {
@@ -647,11 +685,31 @@ enum Rasterizer {
     /// A self-closing shape element whose own `opacity` is 0 (not `fill-opacity` or `stroke-opacity`).
     private static let invisibleShape = #"<(?:rect|path|circle|ellipse|polygon|polyline|line)\b[^>]*?(?<![-\w])opacity\s*=\s*["']0*(?:\.0*)?["'][^>]*/>"#
 
-    /// An image file's size in points, as Icon Composer places it: an SVG's own size, a bitmap's pixels.
+    /// An image file's size in points, as Icon Composer places it: an SVG's own size, a bitmap's pixels. Kept for the
+    /// file as it is: an icon's layers may share one (61 layers of a 30,000-element SVG took 5 s and 1.8 GB to open,
+    /// the SVG read for each).
     static func naturalSize(path: String) -> CGSize? {
-        if isSVG(path) { return NSImage(contentsOfFile: path).map(\.size).flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil } }
-        return load(path: path).map { CGSize(width: $0.width, height: $0.height) }
+        let key = (try? FileManager.default.attributesOfItem(atPath: path)).map {
+            "\(path)|\(($0[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)|\(($0[.size] as? NSNumber)?.intValue ?? -1)"
+        }
+        if let key {
+            drawnAreaLock.lock()
+            let known = naturalSizes[key]
+            drawnAreaLock.unlock()
+            if let known { return known }
+        }
+        let size: CGSize? = autoreleasepool {
+            if isSVG(path) { return NSImage(contentsOfFile: drawableSVG(path)).map(\.size).flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil } }
+            return load(path: path).map { CGSize(width: $0.width, height: $0.height) }
+        }
+        if let key {
+            drawnAreaLock.lock()
+            naturalSizes[key] = .some(size)
+            drawnAreaLock.unlock()
+        }
+        return size
     }
+    nonisolated(unsafe) private static var naturalSizes: [String: CGSize?] = [:]   // drawnAreaLock
 
     /// Gradient, hard edges and text: makes refraction and blur easy to judge. Laid out for 16:9, stretched otherwise.
     private static func drawTestCard(_ ctx: CGContext, width: Double, height: Double) {

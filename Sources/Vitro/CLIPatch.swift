@@ -9,7 +9,7 @@ extension CLI {
         let spots = try o.values("spot").map { try point($0, option: "spot") }
         let exclude: [(CGPoint, Double)] = try o.values("exclude").map { v in
             let n = v.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-            guard n.count == 3, n[2] > 0 else { throw Failure.usage("--exclude takes x,y,radius, not “\(v)”") }
+            guard n.count == 3, n.allSatisfy(\.isFinite), n[2] > 0 else { throw Failure.usage("--exclude takes x,y,radius, not “\(v)”") }
             return (CGPoint(x: n[0], y: n[1]), n[2])
         }
         let lifts = try o.values("lift").map { try point($0, option: "lift") }
@@ -18,7 +18,8 @@ extension CLI {
         if let v = radius { guard (1...300).contains(v) else { throw Failure.usage("--radius is 1…300") } }
         if let v = feather { guard (1...200).contains(v) else { throw Failure.usage("--feather is 1…200") } }
         if let v = liftRadius { guard (1...400).contains(v) else { throw Failure.usage("--lift-radius is 1…400") } }
-        if let v = group { guard v >= 0, v == v.rounded() else { throw Failure.usage("--group is 0 (the top group), 1, …") } }
+        // (Under a million before it becomes an Int, which traps past Int's range; the icon's own groups are checked later.)
+        if let v = group { guard v >= 0, v == v.rounded(), v < 1_000_000 else { throw Failure.usage("--group is 0 (the top group), 1, …") } }
         let keepReference = o.flag("keep-reference")
         let bake = o.flag("bake")
         let name = o.value("name")
@@ -210,7 +211,7 @@ extension CLI {
 
     static func point(_ v: String, option: String) throws -> CGPoint {
         let n = v.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-        guard n.count == 2 else { throw Failure.usage("--\(option) takes x,y, not “\(v)”") }
+        guard n.count == 2, n.allSatisfy(\.isFinite) else { throw Failure.usage("--\(option) takes x,y, not “\(v)”") }
         return CGPoint(x: n[0], y: n[1])
     }
 }

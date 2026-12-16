@@ -333,7 +333,9 @@ struct SVGDocument {
             throw parser.parserError ?? CocoaError(.fileReadCorruptFile)
         }
         let box = reader.viewBox ?? reader.shapes.reduce(CGRect.null) { $0.union($1.path.boundingBoxOfPath) }
-        return SVGDocument(viewBox: box.isNull ? CGRect(x: 0, y: 0, width: 100, height: 100) : box,
+        // (Shapes as far as 1e400 make an infinite box: measured on it, as a NaN one was, `vitro check` crashed.)
+        let measurable = !box.isNull && [box.minX, box.minY, box.width, box.height].allSatisfy(\.isFinite)
+        return SVGDocument(viewBox: measurable ? box : CGRect(x: 0, y: 0, width: 100, height: 100),
                            shapes: reader.shapes, skipped: reader.skipped, unpainted: reader.unpainted)
     }
 }
@@ -390,7 +392,8 @@ private final class SVGReader: NSObject, XMLParserDelegate {
         switch name {
         case "svg":
             if stack.count == 2 {
-                if let vb = attrs["viewBox"].map(Self.numbers), vb.count == 4 {
+                // A viewBox or size that is not a number ("nan", or "1e400", infinite) counts as none.
+                if let vb = attrs["viewBox"].map(Self.numbers), vb.count == 4, vb.allSatisfy(\.isFinite) {
                     viewBox = CGRect(x: vb[0], y: vb[1], width: vb[2], height: vb[3])
                 } else if let w = attrs["width"].flatMap(Self.length), let h = attrs["height"].flatMap(Self.length) {
                     viewBox = CGRect(x: 0, y: 0, width: w, height: h)
@@ -543,12 +546,13 @@ private final class SVGReader: NSObject, XMLParserDelegate {
         return out
     }
 
+    /// A length in user units; nil for one that is not a number, "nan" and "inf" included (Double reads both).
     static func length(_ s: String) -> Double? {
         let t = s.trimmingCharacters(in: .whitespaces)
         for unit in ["px", "pt", "%"] where t.hasSuffix(unit) {
-            return Double(t.dropLast(unit.count)).map { unit == "pt" ? $0 * 4 / 3 : $0 }
+            return Double(t.dropLast(unit.count)).map { unit == "pt" ? $0 * 4 / 3 : $0 }.flatMap { $0.isFinite ? $0 : nil }
         }
-        return Double(t)
+        return Double(t).flatMap { $0.isFinite ? $0 : nil }
     }
 
     static func fraction(_ s: String) -> Double? {
