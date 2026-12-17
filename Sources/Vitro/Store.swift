@@ -395,12 +395,25 @@ final class Store: ObservableObject {
 
     /// The preview grid in place of the canvas (PreviewGrid.swift): the icon in each appearance and at its point sizes.
     /// The canvas does not render meanwhile.
-    @Published var previewGrid = false {
-        didSet { if !previewGrid, oldValue { render() }; if !previewGrid, previewBar { previewBar = false }; syncPanels() }
+    /// Publish visibility only to the preview, its controls and the movie bar.
+    /// Invalidating the whole editor here also lays out the sidebar and inspector.
+    let previewVisibility = Snapshot(false)
+    var previewGrid: Bool {
+        get { previewVisibility.value }
+        set {
+            guard newValue != previewGrid else { return }
+            previewVisibility.update(newValue)
+            if !newValue {
+                if !canvasFrameIsCurrent { render() }
+                previewBar.update(false)
+            }
+            canvasSink?()
+            syncPanels()
+        }
     }
     /// The preview's bar at the top: it materializes as the preview comes and goes as the preview starts leaving (not
     /// once the boards have flown back).
-    @Published var previewBar = false
+    let previewBar = Snapshot(false)
     /// The preview flying back into the canvas: the canvas renders again from the start of it (while the preview is
     /// up it does not; an appearance chosen there came back as the old frame, then jumped to the new one).
     private(set) var previewLeaving = false
@@ -438,21 +451,18 @@ final class Store: ObservableObject {
         guard previewGrid || isIcon else { return }   // point sizes and appearances are an icon's
         // (The preview opens on each device's largest size in the large place.)
         if previewGrid, let leave = leavePreview {
-            withAnimation(Self.previewBarMotion) { previewBar = false }
-            if !previewLeaving { previewLeaving = true; render() }
+            withAnimation(Self.previewBarMotion) { previewBar.update(false) }
+            if !previewLeaving { previewLeaving = true; if !canvasFrameIsCurrent { render() } }
             leave { [weak self] in self?.previewLeaving = false; self?.previewGrid = false; self?.previewSettings.hero = nil }
         } else if previewGrid {
-            withAnimation(Self.previewBarMotion) { previewBar = false }
+            withAnimation(Self.previewBarMotion) { previewBar.update(false) }
             previewGrid = false
             previewSettings.hero = nil
         } else {
             if exploded { exploded = false }
             previewGrid = true
-            // (The next turn: an update of its own, animated, not the one that puts the preview in.)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.previewGrid else { return }
-                withAnimation(Self.previewBarMotion) { self.previewBar = true }
-            }
+            // The bar has its own transaction. Let it lay out before the first spring tick.
+            withAnimation(Self.previewBarMotion) { previewBar.update(true) }
         }
     }
     // Arrange menu and the grid control (view settings, kept between launches; not part of the scene)
@@ -496,6 +506,7 @@ final class Store: ObservableObject {
     /// The whole frame the canvas shows under a part of it (`RenderedFrame.region`): the last whole frame, or a base frame.
     private var baseFrame: RenderedFrame?
     var lastFrameImage: CGImage? { lastFrame?.region == nil ? lastFrame?.image : baseFrame?.image }   // self-test
+    var lastFrameSurface: IOSurface? { lastFrame?.region == nil ? lastFrame?.surface : baseFrame?.surface }
     private var lastPanelNotice = 0.0
     private var panelNoticeScheduled = false
 

@@ -2,6 +2,9 @@ import SwiftUI
 import AppKit
 import Combine
 import CoreImage
+import CoreVideo
+import IOSurface
+import Observation
 import GlassRenderer
 
 // The preview: in place of the canvas, one canvas that zooms and pans, holding a board per appearance, as a type
@@ -283,33 +286,94 @@ final class PreviewZoomReadout: ObservableObject {
     }
 }
 
-/// What a tile shows: a render (reaching `pad` points past the artwork on each side, for a shadow), or the system's
-/// live layers (reaching `pad` past it: a watch icon's larger canvas).
+/// What a tile shows: a render (with an IOSurface ready for Core Animation, reaching `pad` points past the artwork on
+/// each side, for a shadow), or the system's live layers (reaching `pad` past it: a watch icon's larger canvas).
 enum PreviewTileContent {
-    case image(CGImage, pad: Double)
+    case image(CGImage, surface: IOSurface?, pad: Double)
     case live(GRLiveTile, pad: Double)
 }
 
-/// Renders tiles in the background, newest request only: one engine per column (it keeps that size's bitmaps), the
-/// columns at once, the largest first.
+/// A magnified render's pixel-square surface (or fallback bitmap) of `n × n` screen pixels per rendered pixel.
+struct PreviewSquares {
+    let contents: AnyObject
+    let n: Int
+}
+
+/// Double-buffered 'RGhA' IOSurfaces for magnified pixel-square tiles: writing the next frame never touches the surface
+/// currently on screen and never hands Core Animation a 64-bit float CGImage to convert on the main thread.
+final class BlockSurfacePool {
+    private var slots: [(w: Int, h: Int, space: CFString?, surface: IOSurface)?] = [nil, nil]
+    private var next = 0
+
+    func make(_ image: CGImage, _ n: Int) -> IOSurface? {
+        guard n >= 2, image.bitsPerComponent == 16, image.bitsPerPixel == 64,
+              image.bitmapInfo.contains(.floatComponents), image.alphaInfo == .premultipliedLast,
+              let data = image.dataProvider?.data, let space = image.colorSpace else { return nil }
+        let w = image.width, h = image.height, outW = w * n, outH = h * n
+        guard w > 0, h > 0, CFDataGetLength(data) >= image.bytesPerRow * (h - 1) + w * 8 else { return nil }
+        let i = next
+        next = 1 - next
+        let name = space.name
+        let surface: IOSurface
+        // A quick reversal can catch the compositor still reading the older slot.
+        if let hit = slots[i], hit.w == outW, hit.h == outH, !IOSurfaceIsInUse(hit.surface) {
+            surface = hit.surface
+            if hit.space != name {
+                if let list = space.copyPropertyList() { IOSurfaceSetValue(surface, kIOSurfaceColorSpace, list) }
+                slots[i] = (outW, outH, name, surface)
+            }
+        } else {
+            guard let made = IOSurface(properties: [.width: outW, .height: outH, .bytesPerElement: 8,
+                                                    .pixelFormat: kCVPixelFormatType_64RGBAHalf]) else { return nil }
+            if let list = space.copyPropertyList() { IOSurfaceSetValue(made, kIOSurfaceColorSpace, list) }
+            slots[i] = (outW, outH, name, made)
+            surface = made
+        }
+        PreviewCanvasNSView.fillBlocks(image, data: data, n: n, into: surface)
+        return surface
+    }
+}
+
+/// Renders tiles in the background, newest request only: one engine per pixel size (it keeps that size's bitmaps), up
+/// to four sizes at once, the largest first.
 final class PreviewTileRenderer {
     private let queue = DispatchQueue(label: "glass.preview", qos: .userInitiated)
     private let lock = NSLock()
     private var generation = 0                                  // guarded by lock
-    private var engines: [String: RenderEngine] = [:]           // queue only (each used by one iteration of a pass)
+    private var engines: [String: RenderEngine] = [:]           // queue only (each used by one job of a pass)
+    private var renderPools: [PreviewTileKey: BlockSurfacePool] = [:]   // guarded by lock
     /// Live tiles made before, for the document they show (guarded by lock). The same tile comes back when the preview
     /// is shown again: each new one the system finalises stays in memory for good (about 45 MB a visit, measured).
     private var liveTiles: [PreviewTileKey: (doc: SceneDocument, tile: GRLiveTile, pad: Double)] = [:]
-    /// Default and Dark renders made before, for the document they show (guarded by lock): shown again at once.
-    private var images: [PreviewTileKey: (doc: SceneDocument, image: CGImage, pad: Double)] = [:]
+    /// Renders made before, for the document they show (and, for Clear/Tinted on a solid backdrop, that backdrop's
+    /// colour), guarded by lock: shown again at once with their IOSurface.
+    private var images: [PreviewTileKey: (doc: SceneDocument, image: CGImage, surface: IOSurface?, pad: Double, solid: CGColor?)] = [:]
     /// The canvas's backdrop as last drawn for the preview (main thread): kept too, as the live tiles were handed
     /// pieces of it.
-    var shownBackdrop: (key: String, light: CGImage?, dark: CGImage?, materials: (light: CGImage?, dark: CGImage?))?
+    var shownBackdrop: (key: String, pad: CGFloat, light: CGImage?, dark: CGImage?, materials: (light: CGImage?, dark: CGImage?))?
+
+    func cancel() {
+        lock.lock(); generation += 1; lock.unlock()
+    }
+
+    private func squares(for key: PreviewTileKey, content: PreviewTileContent, n: Int?, pool: BlockSurfacePool? = nil) -> PreviewSquares? {
+        guard case .image(let image, _, _) = content, let n, n >= 2 else { return nil }
+        let usedPool: BlockSurfacePool
+        if let pool {
+            usedPool = pool
+        } else {
+            lock.lock()
+            if let hit = renderPools[key] { usedPool = hit } else { let p = BlockSurfacePool(); renderPools[key] = p; usedPool = p }
+            lock.unlock()
+        }
+        return PreviewCanvasNSView.makeSquares(image, n, pool: usedPool)
+    }
 
     /// Calls `done` on the main thread for each tile. A Clear or Tinted tile that cannot be the system's live layers
     /// is rendered over `backdrops[key]`, what is behind it now.
     func render(_ doc: SceneDocument, tiles: [PreviewTileKey], first: PreviewTileKey, backdrops: [PreviewTileKey: IconBackdrop],
-                stills: Set<PreviewTileKey> = [], done: @escaping (PreviewTileKey, PreviewTileContent) -> Void) {
+                entering: Bool, movingBackdrop: Bool, stills: Set<PreviewTileKey> = [], blocks: [PreviewTileKey: Int] = [:],
+                done: @escaping (PreviewTileKey, PreviewTileContent, PreviewSquares?) -> Void) {
         lock.lock(); generation += 1; let mine = generation; lock.unlock()
         let asked = CFAbsoluteTimeGetCurrent()
         queue.async { [self] in
@@ -321,7 +385,7 @@ final class PreviewTileRenderer {
             }
             func current() -> Bool { lock.lock(); defer { lock.unlock() }; return generation == mine }
             guard current() else { return }
-            func column(_ k: PreviewTileKey) -> String { "\(k.device.rawValue) \(k.points) \(k.scale)" }
+            func column(_ k: PreviewTileKey) -> String { "\(k.device.rawValue) \(Int(k.pixels))" }
             var byColumn: [String: [PreviewTileKey]] = [:]
             for t in tiles { byColumn[column(t), default: []].append(t) }
             let jobs = byColumn.sorted { a, b in
@@ -331,69 +395,158 @@ final class PreviewTileRenderer {
                 if engines[name] == nil { engines[name] = RenderEngine() }
                 return (engines[name]!, keys.sorted { ($0 == first ? 0 : $0.appearance == first.appearance ? 1 : 2) < ($1 == first ? 0 : $1.appearance == first.appearance ? 1 : 2) })
             }
-            DispatchQueue.concurrentPerform(iterations: jobs.count) { j in
-                let (engine, keys) = jobs[j]
-                for key in keys {
-                    guard current() else { return }
-                    let content: PreviewTileContent? = autoreleasepool { tile(doc, key: key, engine: engine, backdrop: backdrops[key], still: stills.contains(key)) }
-                    if let content { DispatchQueue.main.async { if current() { done(key, content) } } }
+            guard !jobs.isEmpty else { return }
+            // Leave headroom for the first SwiftUI layout and the canvas-to-grid flight.
+            let workers = min(jobs.count, entering ? 2 : 4)
+            let jobLock = NSLock()
+            var nextJob = 0
+            DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                while current() {
+                    jobLock.lock()
+                    let j = nextJob
+                    if j < jobs.count { nextJob += 1 }
+                    jobLock.unlock()
+                    guard j < jobs.count else { break }
+                    let (engine, keys) = jobs[j]
+                    for key in keys {
+                        guard current() else { return }
+                        let built: (PreviewTileContent, PreviewSquares?)? = autoreleasepool {
+                            let still = stills.contains(key)
+                            let c: PreviewTileContent?
+                            if still, !key.ghost, key.appearance.isMono, movingBackdrop {
+                                // Live cache keys include layer bitmap identities. Draw the first
+                                // frame on the same engine as subsequent pans, off the main thread.
+                                c = followQueue.sync {
+                                    followScenes[key] = nil
+                                    return tile(doc, key: key, engine: followEngine(for: key), backdrop: backdrops[key], still: true)
+                                }
+                            } else {
+                                c = tile(doc, key: key, engine: engine, backdrop: backdrops[key], still: still)
+                            }
+                            guard let c else { return nil }
+                            return (c, squares(for: key, content: c, n: blocks[key]))
+                        }
+                        if let (content, sq) = built { DispatchQueue.main.async { if current() { done(key, content, sq) } } }
+                    }
                 }
             }
         }
     }
 
-    private final class FollowLane {
-        let queue = DispatchQueue(label: "glass.preview.follow", qos: .userInteractive)
-        var engines: [PreviewTileKey: RenderEngine] = [:]   // queue only
-        var busy = false                                    // main thread
-    }
-    private let followLanes = [FollowLane(), FollowLane()]
-    private var followNext: (() -> Void)?
-    private var followSequence: UInt64 = 0
-    private var deliveredSequence: [PreviewTileKey: UInt64] = [:]
+    private let followQueue = DispatchQueue(label: "glass.preview.follow", qos: .userInteractive)
+    private var followEngines: [PreviewTileKey: RenderEngine] = [:]   // followQueue only
+    private var followPools: [PreviewTileKey: BlockSurfacePool] = [:] // followQueue only
+    // Only the current preview revision, at most one hero per Mono appearance.
+    private var sceneRevision: UUID?
+    private var followScenes: [PreviewTileKey: GRScene] = [:]       // followQueue only
+    private var followBusy = false                                    // main thread
+    private var followNext: (() -> Void)?                             // main thread
+    private var followSequence: UInt64 = 0                            // main thread
+    private var deliveredSequence: UInt64 = 0                         // main thread
 
-    /// At most two small frames in flight. Larger tiles keep a single lane to bound their texture memory.
-    /// `blocks`: the tiles to come with their pixels made squares too, of so many screen pixels (see the canvas's
-    /// `blocks`): done here, not on the main thread, each frame of a drag.
-    func follow(_ doc: SceneDocument, tiles: [PreviewTileKey], backdrops: [PreviewTileKey: IconBackdrop], blocks: [PreviewTileKey: Int] = [:],
-                done: @escaping (PreviewTileKey, PreviewTileContent, (image: CGImage, n: Int)?) -> Void) {
-        let small = tiles.allSatisfy { $0.pixels <= 64 }
-        let lanes = followLanes.prefix(small ? 2 : 1)
-        guard let lane = lanes.first(where: { !$0.busy }) else {
-            followNext = { [weak self] in self?.follow(doc, tiles: tiles, backdrops: backdrops, blocks: blocks, done: done) }
+    private func followEngine(for key: PreviewTileKey) -> RenderEngine {
+        if let engine = followEngines[key] { return engine }
+        let engine = RenderEngine()
+        followEngines[key] = engine
+        return engine
+    }
+
+    /// One coalesced pass in flight, rendering all visible Clear/Tinted stills together in a single Core Animation flush
+    /// and Metal fence (`GRRenderer.render(_:)`), with pixel-square IOSurfaces built off the main thread.
+    func follow(_ doc: SceneDocument, revision: UUID, tiles: [PreviewTileKey], backdrops: [PreviewTileKey: IconBackdrop], blocks: [PreviewTileKey: Int] = [:],
+                done: @escaping ([(PreviewTileKey, PreviewTileContent, PreviewSquares?)]) -> Void) {
+        guard !followBusy else {
+            followNext = { [weak self] in self?.follow(doc, revision: revision, tiles: tiles, backdrops: backdrops, blocks: blocks, done: done) }
             return
         }
         followNext = nil
-        lane.busy = true
+        followBusy = true
         followSequence += 1
         let sequence = followSequence
         let asked = CFAbsoluteTimeGetCurrent()
-        lane.queue.async { [self] in
+        followQueue.async { [self] in
+            if sceneRevision != revision {
+                followScenes.removeAll(keepingCapacity: true)
+                sceneRevision = revision
+            }
             defer {
                 if LaunchEnvironment.values["VITRO_PREVIEWLOG"] != nil {
-                    print(String(format: "preview follow: %d in %.0f ms", tiles.count, (CFAbsoluteTimeGetCurrent() - asked) * 1000)); fflush(stdout)
+                    print(String(format: "preview follow: %d in %.1f ms", tiles.count, (CFAbsoluteTimeGetCurrent() - asked) * 1000)); fflush(stdout)
                 }
             }
-            let engines = tiles.map { key -> RenderEngine in
-                if let engine = lane.engines[key] { return engine }
-                let engine = RenderEngine()
-                lane.engines[key] = engine
-                return engine
-            }
-            DispatchQueue.concurrentPerform(iterations: tiles.count) { i in
-                let key = tiles[i]
-                let content = autoreleasepool { tile(doc, key: key, engine: engines[i], backdrop: backdrops[key], still: true) }
-                guard let content else { return }
-                var squares: (image: CGImage, n: Int)?
-                if case .image(let image, _) = content, let n = blocks[key], n >= 2, let made = PreviewCanvasNSView.blocks(image, n) { squares = (made, n) }
-                DispatchQueue.main.async { [self] in
-                    guard sequence > deliveredSequence[key, default: 0] else { return }
-                    deliveredSequence[key] = sequence
-                    done(key, content, squares)
+            let built: [(PreviewTileKey, PreviewTileContent, PreviewSquares?)] = autoreleasepool {
+                var results = [(PreviewTileKey, PreviewTileContent, PreviewSquares?)?](repeating: nil, count: tiles.count)
+                var batchScenes: [GRScene] = []
+                var batchIndices: [Int] = []
+                var batchPads: [Double] = []
+                var plates: [(RenderEngine, GRScene, IconBackdrop)] = []
+                for (i, key) in tiles.enumerated() {
+                    let engine = followEngine(for: key)
+                    let pool: BlockSurfacePool
+                    if let hit = followPools[key] { pool = hit } else { let p = BlockSurfacePool(); followPools[key] = p; pool = p }
+                    let backdrop = backdrops[key]
+                    if let scene = followScenes[key], let backdrop {
+                        plates.append((engine, scene, backdrop))
+                        batchScenes.append(scene)
+                        batchIndices.append(i)
+                        batchPads.append(0)
+                        continue
+                    }
+                    var d = doc
+                    d.appearance = key.appearance
+                    d.showCurrent()
+                    if let b = backdrop, b.picture == nil, b.checker == nil {
+                        lock.lock(); let known = images[key]; lock.unlock()
+                        if let known, known.doc == d, known.solid == b.color {
+                            let c = PreviewTileContent.image(known.image, surface: known.surface, pad: known.pad)
+                            results[i] = (key, c, squares(for: key, content: c, n: blocks[key], pool: pool))
+                            continue
+                        }
+                    }
+                    let grow = key.shadow ? 1 / (1 - 2 * PreviewLayout.shadowInset) : 1
+                    engine.shadowInset = key.shadow ? PreviewLayout.shadowInset : 0
+                    engine.iconBackdrop = key.appearance.isMono ? backdrop : nil
+                    let scale = key.pixels * grow / d.previewCanvas.width
+                    let pad = key.shadow ? key.points * (grow - 1) / 2 : 0
+                    if let scene = engine.capturedScene(d, scale: scale) {
+                        if scene.backdrop != nil, !key.shadow, d.background.kind != .video { followScenes[key] = scene }
+                        batchScenes.append(scene)
+                        batchIndices.append(i)
+                        batchPads.append(pad)
+                    } else if let c = tile(doc, key: key, engine: engine, backdrop: backdrop, still: true) {
+                        results[i] = (key, c, squares(for: key, content: c, n: blocks[key], pool: pool))
+                    }
                 }
+                if !batchScenes.isEmpty {
+                    // There is one engine and scene per visible key. Prepare their
+                    // independent crops in parallel, then submit one ordered batch.
+                    let updates = plates
+                    let width = doc.previewCanvas.width
+                    DispatchQueue.concurrentPerform(iterations: updates.count) { i in
+                        let (engine, scene, backdrop) = updates[i]
+                        engine.updateBackdrop(backdrop, on: scene, canvasWidth: width)
+                    }
+                    let rendered = GRRenderer.render(batchScenes)
+                    for (j, idx) in batchIndices.enumerated() where j < rendered.count {
+                        let raw = rendered[j] as AnyObject
+                        guard !(raw is NSNull) else { continue }
+                        let image = raw as! CGImage
+                        let key = tiles[idx], pad = batchPads[j]
+                        // Magnified tiles present the block surface directly. Keep the
+                        // source pixels for zooming back out, without copying them twice.
+                        let sq = blocks[key].flatMap { PreviewCanvasNSView.makeSquares(image, $0, pool: followPools[key]!) }
+                        let surface = sq == nil ? RenderEngine.surface(image) : nil
+                        results[idx] = (key, .image(image, surface: surface, pad: pad), sq)
+                    }
+                }
+                return results.compactMap { $0 }
             }
             DispatchQueue.main.async { [self] in
-                lane.busy = false
+                if sequence > deliveredSequence {
+                    deliveredSequence = sequence
+                    done(built)
+                }
+                followBusy = false
                 let next = followNext
                 followNext = nil
                 next?()
@@ -418,9 +571,21 @@ final class PreviewTileRenderer {
                 return .live(live.tile, pad: live.inset)
             }
         }
+        let solidColor = key.appearance.isMono ? backdrop.flatMap { $0.picture == nil && $0.checker == nil ? $0.color : nil } : nil
         if !key.appearance.isMono {
+            lock.lock()
+            let known = images[key]
+            var baseHit: (doc: SceneDocument, image: CGImage, surface: IOSurface?, pad: Double, solid: CGColor?)?
+            if known == nil || known?.doc != d, key.ghost {
+                var base = key; base.ghost = false; base.drawn = 0
+                baseHit = images[base]
+            }
+            lock.unlock()
+            if let known, known.doc == d { return .image(known.image, surface: known.surface, pad: known.pad) }
+            if let baseHit, baseHit.doc == d { return .image(baseHit.image, surface: baseHit.surface, pad: baseHit.pad) }
+        } else if let solidColor {
             lock.lock(); let known = images[key]; lock.unlock()
-            if let known, known.doc == d { return .image(known.image, pad: known.pad) }
+            if let known, known.doc == d, known.solid == solidColor { return .image(known.image, surface: known.surface, pad: known.pad) }
         }
         // A render at the tile's own pixels, as ictool's export. With the shadow, on a canvas grown so the icon stays `px` wide.
         let grow = key.shadow ? 1 / (1 - 2 * PreviewLayout.shadowInset) : 1
@@ -430,9 +595,14 @@ final class PreviewTileRenderer {
         // 1024 px is that canvas scaled down; cut to the 1024 pt artwork, the circle lost its sides).
         let scale = px * grow / d.previewCanvas.width
         guard let shown = engine.render(d, scale: scale, cached: true).image else { return nil }
+        let surface = RenderEngine.surface(shown)
         let pad = key.shadow ? key.points * (grow - 1) / 2 : 0
-        if !key.appearance.isMono { lock.lock(); images[key] = (d, shown, pad); lock.unlock() }
-        return .image(shown, pad: pad)
+        if !key.appearance.isMono {
+            lock.lock(); images[key] = (d, shown, surface, pad, nil); lock.unlock()
+        } else if let solidColor {
+            lock.lock(); images[key] = (d, shown, surface, pad, solidColor); lock.unlock()
+        }
+        return .image(shown, surface: surface, pad: pad)
     }
 
     /// Pixels shown as squares once magnified, as Icon Composer previews a size.
@@ -475,11 +645,15 @@ final class PreviewCanvasNSView: NSView {
         var pad: Double = 0                // points past the artwork on each side, at zoom 1
         var ready = false
         var fallback = false               // Clear or Tinted drawn as a render (over what was behind it then)
+        var movingThumbnail = false       // redraw the full glass plate on the first idle tick
         var shownRect = CGRect.null        // where it was last placed, view points
+        var backdropToken = ""             // uniform backdrop key last handed to a live tile
         var points = 0.0                   // the size its layer is drawn for (another tile's, taken over: see `adopt`)
         var stale = false                  // showing the tile it took over, until its own comes (then crossfading)
         var fadeIn: CFTimeInterval?        // its own just came, over the old
         var image: CGImage?                // its render (not live), as rendered
+        var surface: IOSurface?            // `image` in an 'RGhA' IOSurface for Core Animation
+        var blockPool: BlockSurfacePool?   // double-buffered 'RGhA' IOSurfaces when magnified at rest
         var blocks = 0                     // its pixels shown as squares of so many screen pixels (0: the render as is)
     }
     private var placed: [PreviewTileKey: Placed] = [:]
@@ -494,18 +668,29 @@ final class PreviewCanvasNSView: NSView {
     private static let shapeMorph = 0.42
     private var pending: Set<PreviewTileKey> = []
     private var cutLayers: [Appearance: CALayer] = [:]    // each card's cut in its material's mask
-    /// Each board's labels (SwiftUI): its header, the line over its large icon with its pixels, its waterfall's sizes.
-    private var heads: [Appearance: (labels: BoardLabels, header: LabelHost<BoardHeader>, pills: LabelHost<BoardPills>, born: CFTimeInterval)] = [:]
-    private var planCount = 0     // a new plan each layout: its labels move to their new places with the tiles   // each board's header, and its large icon's pixels
+    private struct Head {
+        let box: BoardOverlayView
+        let headerModel: BoardHeaderModel
+        let pillsModel: BoardPillsModel
+        let header: LabelHost<BoardHeader>
+        let pills: LabelHost<BoardPills>
+        let born: CFTimeInterval
+        var plan = 0
+    }
+    /// Each board's labels (SwiftUI, laid out at 1× and scaled by AppKit/Core Animation).
+    private var heads: [Appearance: Head] = [:]
+    private var planCount = 0     // a new plan each layout: its labels move to their new places with the tiles
 
     /// The cards (0: none, 1: shown), crossfading when Background is switched.
     private var cardsFade: (from: Double, to: Double, start: CFTimeInterval) = (0, 0, 0)
 
-    // The backdrop at the view's pixels: what the live tiles are handed pieces of.
+    // The backdrop at the view's pixels (with a margin around the view on picture backdrops): what live tiles cut from.
+    private static let backdropMargin: CGFloat = 160
     private var shownLight: CGImage?
     private var shownDark: CGImage?
     private var materialLight: CGImage?   // the materials (Background on): the backdrop blurred, lightened or darkened
     private var materialDark: CGImage?
+    private var shownPad: CGFloat = 0
     private var shownKey = ""
     private var pictures: [String: CGImage] = [:]   // url + dark → picture
 
@@ -520,7 +705,14 @@ final class PreviewCanvasNSView: NSView {
     private var link: CADisplayLink?
     private var settleWork: DispatchWorkItem?
     private var cameraDirty = false
-    private var followRevision = 0
+    private var liveCatchUpNeeded = false
+    private typealias Camera = (zoom: CGFloat, origin: CGPoint)
+    // Input keeps accumulating at full precision. While a magnified plate is in flight,
+    // keep the last complete frame on screen, then commit geometry and pixels together.
+    private var lastFollowedCamera: Camera?
+    private var displayedCamera: Camera = (1, .zero)
+    private var following = false
+    private var followRevision = UUID()
     private var followedRects: [PreviewTileKey: CGRect] = [:]
     private var bench: (start: CFTimeInterval, times: [Double], gaps: [Double], last: CFTimeInterval)?
 
@@ -532,7 +724,8 @@ final class PreviewCanvasNSView: NSView {
     private var boardMoves: [Appearance: (from: CGRect, delay: Double)] = [:]
     private var moveStart: CFTimeInterval = 0
     private var newBoards: Set<Appearance> = []   // boards come with the last change: their labels fade in once the tiles have moved
-    private static let stagger = 0.035, moveResponse = 0.5
+    private static let stagger = 0.035
+    fileprivate static let moveResponse = 0.5
 
     private struct Flight {
         var from: CGRect
@@ -543,6 +736,7 @@ final class PreviewCanvasNSView: NSView {
     }
 
     private static let flight = 0.5   // the canvas's tile's spring
+    private static let spreadStart = flight * 0.55
     private static let top = 66.0, bottom = 76.0, side = 28.0   // room left for the controls and the switchers
 
     init(store: Store, settings: PreviewSettings) {
@@ -572,8 +766,60 @@ final class PreviewCanvasNSView: NSView {
         pictureLayer.contentsGravity = .resize
         pictureLayer.zPosition = 2
         tileHost.addSublayer(pictureLayer)
+    }
+
+    /// Prepare just the labels and the static wallpaper, never the document's
+    /// icon layers. A click at any point takes over with the remaining boards.
+    private func prepareLabels() {
+        guard let store, !store.previewGrid, window?.isVisible == true, !bounds.isEmpty else { return }
+        if inLiveResize || NSEvent.pressedMouseButtons != 0 {
+            schedulePreparation()
+            return
+        }
+        if layoutLabels(store, oneBoard: true) {
+            schedulePreparation()
+        } else if store.backdropKind == .picture, let picture = store.backdrop,
+                  !picture.dynamic, store.backdropVideo.path == nil, !settings.cards {
+            // Stage the same padded CGImage used by the glass. Its first upload
+            // otherwise competes with the anchor's first frame.
+            makeBackdrops()
+        }
+    }
+
+    /// If the preview opens before the idle passes finish, lay out the remaining
+    /// hosts together with the controls, before starting either animation.
+    @discardableResult
+    private func layoutLabels(_ store: Store, oneBoard: Bool) -> Bool {
+        if heads.isEmpty || !oneBoard {
+            plan = PreviewLayout(platform: store.document.platform, current: store.document.appearance, settings: settings, area: clearArea.size)
+            displayedCamera = fitCamera(plan.bounds)
+        }
+        let missing = plan.boards.filter { heads[$0.appearance] == nil }
+        guard !missing.isEmpty else { return false }
+        for board in missing.prefix(oneBoard ? 1 : missing.count) {
+            makeLabels(board.appearance, fadeIn: false)
+        }
+        placeChips(time: CACurrentMediaTime())
+        return true
+    }
+
+    fileprivate func schedulePreparation() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in self?.prepareLabels() }
+    }
+
+    fileprivate func activate() {
+        guard let store else { return }
         let on = settings.cards ? 1.0 : 0
         cardsFade = (on, on, 0)
+        if window != nil {
+            makeBackdrops()
+            if settings.compare, settings.appearances.count > 1, !bounds.isEmpty {
+                layoutLabels(store, oneBoard: false)
+            }
+        }
+        store.previewCanvas = self
+        store.previewSink = { [weak self] in self?.documentChanged() }
+        store.leavePreview = { [weak self] finish in self?.leave(finish) }
         settings.command = { [weak self] in self?.perform($0) }
         // What is shown changes in place (each a glide, see Move): other boards or another device fit the view again;
         // another size in the large place or another scale leave the camera where it is.
@@ -592,6 +838,20 @@ final class PreviewCanvasNSView: NSView {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] on in self?.switchCards(on) }
             .store(in: &observers)
+        if window != nil { enterAfterLayout() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, store?.previewCanvas === self { enterAfterLayout() }
+    }
+
+    private func enterAfterLayout() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window != nil, self.store?.previewCanvas === self,
+                  self.phase == .entering, self.phaseStart == 0 else { return }
+            self.enter()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -599,25 +859,24 @@ final class PreviewCanvasNSView: NSView {
     deinit { if LaunchEnvironment.values["VITRO_PREVIEWLOG"] != nil { print("preview: canvas freed"); fflush(stdout) } }
 
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { store?.previewCanvas === self }
 
     // MARK: Entering and leaving
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard window != nil, let store else { return }
-        store.previewSink = { [weak self] in self?.documentChanged() }
-        store.leavePreview = { [weak self] finish in self?.leave(finish) }
-        DispatchQueue.main.async { [weak self] in self?.enter() }   // once laid out
-    }
-
     func detach() {
+        stopAnchorSpring()
         settleWork?.cancel()
-        followRevision += 1
+        renderer.cancel()
+        followRevision = UUID()
         link?.invalidate()
         link = nil
         settings.command = nil
-        if store?.previewCanvas === self { store?.previewSink = nil; store?.leavePreview = nil }
+        observers.removeAll()
+        if store?.previewCanvas === self {
+            store?.previewCanvas = nil
+            store?.previewSink = nil
+            store?.leavePreview = nil
+        }
     }
 
     private var clearArea: CGRect {
@@ -642,7 +901,7 @@ final class PreviewCanvasNSView: NSView {
         // canvas in 0.15, and the canvas's icon showed through half faded for a few frames.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pictureLayer.contents = canvasPicture
+        setPicture(canvasPictureContents)
         CATransaction.commit()
         // The canvas's tile leaves the canvas's icon and shrinks into its place; the others spread from there.
         let anchorTo = view(plan.anchor)
@@ -653,13 +912,15 @@ final class PreviewCanvasNSView: NSView {
             if t.key == plan.anchor {
                 flights[t.key] = Flight(from: icon, to: to, delay: 0, response: Self.flight, fade: (1, 1, 0, 0))
             } else {
-                let delay = Self.flight * 0.55 + Double(t.block) * 0.05 + Double(t.row) * 0.035 + Double(min(t.column, 12)) * 0.022
+                let delay = Self.spreadStart + Double(t.block) * 0.05 + Double(t.row) * 0.035 + Double(min(t.column, 12)) * 0.022
                 let from = CGRect(x: anchorTo.midX - anchorTo.width / 2, y: anchorTo.midY - anchorTo.height / 2, width: anchorTo.width, height: anchorTo.height)
                 flights[t.key] = Flight(from: from, to: to, delay: delay, response: Self.flight * 0.8, fade: (0, 1, delay, 0.18))
             }
         }
         phase = .entering
         phaseStart = CACurrentMediaTime()
+        startAnchorSpring(pictureLayer)
+        if Self.logging { perf = ([], [], 0, phaseStart) }
         startLink()
         place()
         if let at = LaunchEnvironment.values["VITRO_PANTEST"].flatMap(Double.init) {   // pans for 4 s, `at` s in
@@ -667,11 +928,56 @@ final class PreviewCanvasNSView: NSView {
         }
     }
 
+    /// The first spring is visible while SwiftUI lays out the controls and RenderBox warms
+    /// its pipelines. Drive both copies from the same Core Animation clock through that work.
+    private func startAnchorSpring(_ layer: CALayer, points: Double? = nil, pad: Double = 0) {
+        guard phase == .entering, let flight = flights[plan.anchor] else { return }
+        let duration = flight.response * 1.6
+        guard CACurrentMediaTime() < phaseStart + duration else { return }
+        func spring(_ key: String, _ from: Any, _ to: Any) -> CASpringAnimation {
+            let a = CASpringAnimation(keyPath: key)
+            let omega = 2 * Double.pi / flight.response
+            a.mass = 1
+            a.stiffness = omega * omega
+            a.damping = 2 * 0.86 * omega
+            a.fromValue = from
+            a.toValue = to
+            a.duration = duration
+            return a
+        }
+        let group = CAAnimationGroup()
+        let from = flight.from, to = flight.to
+        if let points {
+            let k0 = from.width / points, k1 = to.width / points
+            group.animations = [
+                spring("position", from.insetBy(dx: -pad * k0, dy: -pad * k0).origin, to.insetBy(dx: -pad * k1, dy: -pad * k1).origin),
+                spring("transform.scale", k0, k1)
+            ]
+        } else {
+            group.animations = [
+                spring("position", CGPoint(x: from.midX, y: from.midY), CGPoint(x: to.midX, y: to.midY)),
+                spring("bounds.size", from.size, to.size)
+            ]
+        }
+        group.duration = duration
+        group.beginTime = layer.convertTime(phaseStart, from: nil)
+        layer.add(group, forKey: "previewEntry")
+    }
+
+    private func stopAnchorSpring() {
+        pictureLayer.removeAnimation(forKey: "previewEntry")
+        placed[plan.anchor]?.layer.removeAnimation(forKey: "previewEntry")
+    }
+
     private func leave(_ finish: @escaping () -> Void) {
         guard let store, phase != .leaving else { return }
+        stopAnchorSpring()
         settleWork?.cancel()
-        followRevision += 1
+        renderer.cancel()
+        arrivals.removeAll()
+        followRevision = UUID()
         cameraDirty = false
+        following = false
         cameraFlight = nil
         // The picture flying back: the canvas's frame if it shows the scene as it is now, else (another appearance or
         // platform chosen here: the canvas renders again only from now) the large icon's own render until that frame
@@ -679,7 +985,11 @@ final class PreviewCanvasNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         pictureStale = !store.canvasFrameIsCurrent
-        pictureLayer.contents = pictureStale ? anchorPicture : canvasPicture ?? pictureLayer.contents
+        if let pic = pictureStale ? anchorPictureContents : (canvasPictureContents ?? currentPictureContents) {
+            setPicture(pic)
+        } else {
+            pictureLayer.contents = nil
+        }
         CATransaction.commit()
         let anchorNow = view(plan.anchor)
         let icon = store.canvasIconRect.width > 0 ? store.canvasIconRect : anchorNow
@@ -700,20 +1010,29 @@ final class PreviewCanvasNSView: NSView {
 
     private var pictureStale = false
 
-    /// The large icon's render in the canvas's appearance, cut to the icon (nil while it is live glass).
-    private var anchorPicture: CGImage? {
-        guard let p = placed[plan.anchor], p.ready, !p.stale, let image = p.image else { return nil }
-        let points = p.points > 0 ? p.points : plan.anchor.points, o = p.pad / (points + 2 * p.pad) * Double(image.width)
-        guard o > 0 else { return image }
-        return image.cropping(to: CGRect(x: o, y: o, width: Double(image.width) - 2 * o, height: Double(image.height) - 2 * o))
+    private var currentPictureContents: (contents: AnyObject, rect: CGRect)? {
+        (pictureLayer.contents as AnyObject?).map { ($0, pictureLayer.contentsRect) }
     }
 
-    /// The canvas's last frame, cut to the icon (a watch icon's canvas is larger than its artwork).
-    private var canvasPicture: CGImage? {
-        guard let store, let image = store.lastFrameImage else { return nil }
-        let d = store.document, o = d.previewInset / d.previewCanvas.width * Double(image.width)
-        guard o > 0 else { return image }
-        return image.cropping(to: CGRect(x: o, y: o, width: Double(image.width) - 2 * o, height: Double(image.height) - 2 * o))
+    private func setPicture(_ pic: (contents: AnyObject, rect: CGRect)?) {
+        pictureLayer.contents = pic?.contents
+        pictureLayer.contentsRect = pic?.rect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    /// The large icon's render in the canvas's appearance, cut to the icon via `contentsRect` (nil while it is live glass).
+    private var anchorPictureContents: (contents: AnyObject, rect: CGRect)? {
+        guard let p = placed[plan.anchor], p.ready, !p.stale, let image = p.image else { return nil }
+        let points = p.points > 0 ? p.points : plan.anchor.points, f = p.pad / max(points + 2 * p.pad, 1)
+        let rect = f > 0 ? CGRect(x: f, y: f, width: 1 - 2 * f, height: 1 - 2 * f) : CGRect(x: 0, y: 0, width: 1, height: 1)
+        return (p.surface ?? image, rect)
+    }
+
+    /// The canvas's last frame (already an IOSurface), cut to the icon via `contentsRect`.
+    private var canvasPictureContents: (contents: AnyObject, rect: CGRect)? {
+        guard let store, let contents: AnyObject = store.lastFrameSurface ?? store.lastFrameImage else { return nil }
+        let d = store.document, f = d.previewInset / max(d.previewCanvas.width, 1)
+        let rect = f > 0 ? CGRect(x: f, y: f, width: 1 - 2 * f, height: 1 - 2 * f) : CGRect(x: 0, y: 0, width: 1, height: 1)
+        return (contents, rect)
     }
 
     // MARK: Tiles
@@ -777,8 +1096,9 @@ final class PreviewCanvasNSView: NSView {
             }
         }
         for (a, l) in cutLayers where !shown.contains(a) { l.removeFromSuperlayer(); cutLayers[a] = nil }
-        for (a, h) in heads where !shown.contains(a) { for v in [h.header, h.pills] { v.removeFromSuperview() }; heads[a] = nil }
+        for (a, h) in heads where !shown.contains(a) { h.box.removeFromSuperview(); heads[a] = nil }
         planCount += 1
+        chipState = nil
         for b in plan.boards {
             let a = b.appearance
             if cutLayers[a] == nil {
@@ -792,20 +1112,26 @@ final class PreviewCanvasNSView: NSView {
         }
     }
 
-    /// Coming into the preview, the boards' labels are made a board a frame while the tiles fly (they show 0.25 s in):
-    /// all at once, their first layout held the first frame up some 30 ms.
+    /// An immediate entry can precede preparation. Finish one missing board
+    /// per frame before their shared fade at 0.25 s.
     private var labelsLater = false
 
     private func makeLabels(_ a: Appearance, fadeIn: Bool) {
-        let labels = BoardLabels()
-        let header = LabelHost(rootView: BoardHeader(labels: labels)), pills = LabelHost(rootView: BoardPills(labels: labels))
+        let box = BoardOverlayView()
+        box.wantsLayer = true
+        let headerModel = BoardHeaderModel(), pillsModel = BoardPillsModel()
+        let header = LabelHost(rootView: BoardHeader(model: headerModel)), pills = LabelHost(rootView: BoardPills(model: pillsModel))
         // (No safe area: under a sidebar, the window's safe area squeezed the labels against its edge.)
         header.sizingOptions = []; header.safeAreaRegions = []
         pills.sizingOptions = []; pills.safeAreaRegions = []
-        overlay.addSubview(header)
-        overlay.addSubview(pills)
-        heads[a] = (labels, header, pills, fadeIn ? CACurrentMediaTime() : 0)
+        box.addSubview(pills)
+        box.addSubview(header)
+        overlay.addSubview(box)
+        chipState = nil
+        heads[a] = Head(box: box, headerModel: headerModel, pillsModel: pillsModel, header: header, pills: pills, born: fadeIn ? CACurrentMediaTime() : 0)
     }
+
+    private var backdropIsUniform: Bool { store?.backdropKind == .solid }
 
     /// Whether the backdrop is dark (labels and outlines on it light).
     private static func darkBackdrop(_ store: Store?) -> Bool {
@@ -813,12 +1139,25 @@ final class PreviewCanvasNSView: NSView {
         return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent <= 0.5
     }
 
+    /// Screen-pixel square size for a magnified render tile (0 when unmagnified).
+    private static func desiredBlocks(points: Double, pad: Double, width: CGFloat, imageWidth: Int, scale: CGFloat) -> Int {
+        guard points > 0, imageWidth > 0 else { return 0 }
+        let k = width / points
+        let m = (points + 2 * pad) * k * scale / CGFloat(imageWidth)
+        return m >= 1.5 ? min(Int(m), max(1, 2048 / imageWidth)) : 0
+    }
+
     /// Asks for tiles: every one (the document changed), or those not drawn yet and the Clear and Tinted renders, whose
     /// backdrop moved.
     private func refresh(all: Bool, afterMotion: Bool = false) {
         guard let store else { return }
-        followRevision += 1
-        if !afterMotion { followedRects.removeAll(keepingCapacity: true) }
+        if !afterMotion {
+            followRevision = UUID()
+            followedRects.removeAll(keepingCapacity: true)
+            lastFollowedCamera = nil
+            following = false
+        }
+        let revision = followRevision
         let keys: [PreviewTileKey]
         if all {
             keys = plan.tiles.map(\.key)
@@ -828,6 +1167,7 @@ final class PreviewCanvasNSView: NSView {
                 let k = tile.key
                 guard let p = placed[k] else { return nil }
                 if pending.contains(k) || !p.ready || p.stale { return k }
+                if p.fallback && backdropIsUniform { return nil }
                 if p.fallback && afterMotion && followedRects[k] == view(tile.rect) { return nil }
                 return p.fallback || (k.appearance.isMono && (p.live == nil) != wantsStill(k)) ? k : nil
             }
@@ -835,12 +1175,34 @@ final class PreviewCanvasNSView: NSView {
         guard !keys.isEmpty else { return }
         pending.formUnion(keys)
         var backdrops: [PreviewTileKey: IconBackdrop] = [:]
-        let rects = Dictionary(plan.tiles.map { ($0.key, $0.rect) }, uniquingKeysWith: { a, _ in a })
-        for key in keys where key.appearance.isMono {
-            backdrops[key] = iconBackdrop(for: key, at: rects[key].map { view($0) } ?? .zero)
+        var blocks: [PreviewTileKey: Int] = [:]
+        let stills = Set(keys.filter(wantsStill))
+        let backing = window?.backingScaleFactor ?? 2
+        let rects = Dictionary(plan.tiles.map { ($0.key, view($0.rect)) }, uniquingKeysWith: { a, _ in a })
+        for key in keys {
+            let vRect = rects[key] ?? .zero
+            if key.appearance.isMono {
+                backdrops[key] = iconBackdrop(for: key, at: vRect)
+            }
+            if !key.appearance.isMono || stills.contains(key) {
+                let grow = key.shadow ? 1 / (1 - 2 * PreviewLayout.shadowInset) : 1
+                let pad = key.shadow ? key.points * (grow - 1) / 2 : 0
+                let n = Self.desiredBlocks(points: key.points, pad: pad, width: vRect.width, imageWidth: Int((key.pixels * grow).rounded()), scale: backing)
+                if n >= 2 { blocks[key] = n }
+            }
         }
-        renderer.render(store.document, tiles: keys, first: plan.anchor, backdrops: backdrops, stills: Set(keys.filter(wantsStill))) { [weak self] key, content in
-            self?.receive(key, content, paced: afterMotion)
+        renderer.render(store.document, tiles: keys, first: plan.anchor, backdrops: backdrops, entering: phase == .entering, movingBackdrop: !backdropIsUniform, stills: stills, blocks: blocks) { [weak self] key, content, squares in
+            guard let self else { return }
+            if stills.contains(key), let rect = rects[key] {
+                guard self.followRevision == revision else { self.pending.remove(key); return }
+                // An older settle pass must never replace a newer pan frame.
+                if !self.backdropIsUniform && rect != self.view(key) && (afterMotion || self.placed[key]?.fallback == true && self.placed[key]?.stale == false) {
+                    self.pending.remove(key)
+                    return
+                }
+                self.followedRects[key] = rect
+            }
+            self.receive(key, content, squares: squares, paced: afterMotion)
         }
     }
 
@@ -861,6 +1223,10 @@ final class PreviewCanvasNSView: NSView {
         let base = store.map { CanvasNSView.stageColor($0) } ?? CGColor(gray: 0.5, alpha: 1)
         var b = IconBackdrop(color: base)
         b.space = window?.colorSpace?.cgColorSpace
+        if backdropIsUniform, !settings.cards, let store {
+            b.color = store.backdropColor.cgColor
+            return b
+        }
         guard let doc = store?.document, r.width > 0, let (crop, c) = backdropCrop(r.insetBy(dx: -r.width * 0.08, dy: -r.height * 0.08), of: surface(key.appearance)) else { return b }
         let u = doc.canvasWidth / r.width
         b.picture = crop
@@ -870,16 +1236,21 @@ final class PreviewCanvasNSView: NSView {
 
     /// What is behind a board's tiles: its card's material, or the backdrop.
     private func surface(_ a: Appearance) -> CGImage? {
-        settings.cards ? (a.isDark ? materialDark : materialLight) : shownLight
+        if settings.cards {
+            ensureMaterials()
+            return a.isDark ? materialDark : materialLight
+        }
+        return shownLight
     }
 
     /// Background switched: the cards crossfade, the live tiles are handed what is now behind them and the Clear and
     /// Tinted renders drawn over it again.
     private func switchCards(_ on: Bool) {
+        if on { ensureMaterials() }
         let now = CACurrentMediaTime()
         cardsFade = (cardsLevel(at: now), on ? 1 : 0, now)
-        for key in placed.keys { placed[key]?.shownRect = .null }
-        chipZoom = -1
+        for key in placed.keys { placed[key]?.shownRect = .null; placed[key]?.backdropToken = "" }
+        chipState = nil
         refresh(all: false)
         startLink()
         place()
@@ -890,7 +1261,7 @@ final class PreviewCanvasNSView: NSView {
     }
 
     /// Rendered tiles waiting to be put in (see `receive`), oldest first.
-    private var arrivals: [(key: PreviewTileKey, content: PreviewTileContent)] = []
+    private var arrivals: [(key: PreviewTileKey, content: PreviewTileContent, squares: PreviewSquares?)] = []
 
     private var gliding: Bool { phase == .resting && (!moves.isEmpty || !boardMoves.isEmpty) }
 
@@ -898,29 +1269,47 @@ final class PreviewCanvasNSView: NSView {
     /// the window server with the frame it comes in: thirty at once took a frame of 33 to 67 ms), and the system's live
     /// layers once the glide is over (the tile they take over from glides in their place meanwhile). Coming into the
     /// preview, three a frame, live ones too, the first to fly out first (all at once, the first frame took 75 to 110 ms).
-    private func receive(_ key: PreviewTileKey, _ content: PreviewTileContent, paced: Bool) {
-        guard paced || gliding || phase == .entering || !arrivals.isEmpty else { install(key, content); return }
+    private func receive(_ key: PreviewTileKey, _ content: PreviewTileContent, squares: PreviewSquares?, paced: Bool) {
+        guard phase != .leaving else { return }
+        guard paced || gliding || phase == .entering || !arrivals.isEmpty else { install(key, content, squares: squares); return }
         arrivals.removeAll { $0.key == key }
-        arrivals.append((key, content))
+        arrivals.append((key, content, squares))
         startLink()
     }
 
-    private func installArrivals() {
+    private func installArrivals(elapsed: CFTimeInterval) {
         let glide = gliding
         var budget = glide ? 2 : phase == .entering ? 3 : 4
-        var kept: [(key: PreviewTileKey, content: PreviewTileContent)] = []
-        // Coming in: the tiles that fly out first first (the canvas's, then by their delay).
+        var kept: [(key: PreviewTileKey, content: PreviewTileContent, squares: PreviewSquares?)] = []
+        // Live layers are expensive at transaction commit, even when invisible.
+        // Keep the anchor immediate. Stagger the rest just before the spread,
+        // allowing extra installs if a tile is about to fly (e.g. on a watch).
+        let lead = 0.06
+        var installedLive = false
         if phase == .entering { arrivals.sort { (flights[$0.key]?.delay ?? 9) < (flights[$1.key]?.delay ?? 9) } }
         for a in arrivals {
             if budget == 0 { kept.append(a); continue }
-            if glide, case .live = a.content { kept.append(a); continue }
-            install(a.key, a.content)
+            if case .live = a.content {
+                if glide { kept.append(a); continue }
+                if phase == .entering, let flight = flights[a.key], flight.delay > elapsed + lead,
+                   elapsed < Self.spreadStart - lead || installedLive {
+                    kept.append(a)
+                    continue
+                }
+                installedLive = true
+            }
+            if !backdropIsUniform, !a.key.ghost, let rect = followedRects[a.key], rect != view(a.key),
+               let current = placed[a.key], current.fallback && !current.stale {
+                pending.remove(a.key)
+                continue
+            }
+            install(a.key, a.content, squares: a.squares)
             budget -= 1
         }
         arrivals = kept
     }
 
-    private func install(_ key: PreviewTileKey, _ content: PreviewTileContent, squares: (image: CGImage, n: Int)? = nil) {
+    private func install(_ key: PreviewTileKey, _ content: PreviewTileContent, squares: PreviewSquares? = nil) {
         let began = CFAbsoluteTimeGetCurrent()
         defer { if perf != nil { perf?.installs += (CFAbsoluteTimeGetCurrent() - began) * 1000 } }
         guard var p = placed[key] else { return }
@@ -928,7 +1317,7 @@ final class PreviewCanvasNSView: NSView {
         // The same as it shows (a live tile kept by the renderer, a render it had): nothing to put in.
         if p.ready, !p.stale {
             if case .live(let tile, _) = content, p.live === tile { return }
-            if case .image(let image, _) = content, p.live == nil, (p.layer.contents as AnyObject?) === image { return }
+            if case .image(let image, _, _) = content, p.live == nil, p.image === image, p.blocks == (squares?.n ?? 0) { return }
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -958,7 +1347,7 @@ final class PreviewCanvasNSView: NSView {
             p.layer = new
         }
         switch content {
-        case .image(let image, let pad):
+        case .image(let image, let surface, let pad):
             if p.live != nil || fresh {   // was live (or is coming in over the old): a plain layer
                 let l = CALayer()
                 l.anchorPoint = .zero
@@ -972,25 +1361,31 @@ final class PreviewCanvasNSView: NSView {
                 old.transform = CATransform3DScale(old.transform, f, f, 1)
             }
             p.layer.bounds = CGRect(x: 0, y: 0, width: key.points + 2 * pad, height: key.points + 2 * pad)
-            p.layer.contents = squares?.image ?? image
+            p.layer.contents = squares?.contents ?? surface ?? image
             p.layer.magnificationFilter = squares != nil ? .linear : .nearest
             p.image = image
-            p.blocks = squares?.n ?? 0   // (else made squares when placed)
+            p.surface = surface
+            p.blocks = squares?.n ?? 0
             p.pad = pad
             p.fallback = key.appearance.isMono
         case .live(let tile, let pad):
             put(tile.layer)
             p.image = nil
+            p.surface = nil
             p.live = tile
             p.pad = pad
             p.fallback = false
+            p.backdropToken = ""
         }
         p.points = key.points
         p.ready = true
         p.shownRect = .null   // placed again below, with its backdrop
         placed[key] = p
         CATransaction.commit()
-        if key == plan.anchor, anchorReady == nil { anchorReady = CACurrentMediaTime() }
+        if key == plan.anchor {
+            if anchorReady == nil { anchorReady = CACurrentMediaTime() }
+            startAnchorSpring(p.layer, points: p.points, pad: p.pad)
+        }
         if fresh { startLink() }
         if link == nil { place() }
     }
@@ -1073,6 +1468,7 @@ final class PreviewCanvasNSView: NSView {
         guard let store, phase != .leaving else { return }
         let began = CFAbsoluteTimeGetCurrent()
         defer { if Self.logging { print(String(format: "preview relayout: %.1f ms", (CFAbsoluteTimeGetCurrent() - began) * 1000)); fflush(stdout) } }
+        if phase == .entering { stopAnchorSpring() }
         let old = plan
         plan = PreviewLayout(platform: store.document.platform, current: store.document.appearance, settings: settings, area: clearArea.size)
         let animate = animated && phase == .resting
@@ -1123,8 +1519,9 @@ final class PreviewCanvasNSView: NSView {
 
     // MARK: Camera
 
-    private func view(_ r: CGRect) -> CGRect {
-        CGRect(x: origin.x + r.minX * zoom, y: origin.y + r.minY * zoom, width: r.width * zoom, height: r.height * zoom)
+    private func view(_ r: CGRect, camera: Camera? = nil) -> CGRect {
+        let (z, o) = camera ?? (zoom, origin)
+        return CGRect(x: o.x + r.minX * z, y: o.y + r.minY * z, width: r.width * z, height: r.height * z)
     }
 
     private func view(_ key: PreviewTileKey) -> CGRect {
@@ -1154,50 +1551,80 @@ final class PreviewCanvasNSView: NSView {
     private var spent: (follow: Double, install: Double, n: Int) = (0, 0, 0)
 
     private func followStills() {
+        guard let store, !backdropIsUniform else { return }
+        let currentCamera = (zoom, origin)
+        if let last = lastFollowedCamera, last.zoom == currentCamera.0, last.origin == currentCamera.1 { return }
+        lastFollowedCamera = currentCamera
         let requested = CFAbsoluteTimeGetCurrent()
         defer { spent.follow += (CFAbsoluteTimeGetCurrent() - requested) * 1000 }
-        guard let store else { return }
         // (not the sizes in the large places dimmed in their slots: drawn again once the canvas stops)
         let shown = plan.tiles.filter { t in !t.key.ghost && placed[t.key].map { $0.fallback && $0.ready && !$0.stale } == true && view(t.rect).intersects(bounds) }
-        guard !shown.isEmpty else { return }
+        guard !shown.isEmpty else {
+            if following { following = false; followRevision = UUID() }
+            return
+        }
+        following = true
         let rects = Dictionary(uniqueKeysWithValues: shown.map { ($0.key, view($0.rect)) })
         let revision = followRevision
         let backdrops = rects.reduce(into: [PreviewTileKey: IconBackdrop]()) {
             $0[$1.key] = iconBackdrop(for: $1.key, at: $1.value)
         }
-        let blocks = Dictionary(shown.compactMap { t in placed[t.key].flatMap { $0.blocks >= 2 ? (t.key, $0.blocks) : nil } }, uniquingKeysWith: { a, _ in a })
-        renderer.follow(store.document, tiles: shown.map(\.key), backdrops: backdrops, blocks: blocks) { [weak self] key, content, squares in
-            guard let self, self.followRevision == revision, self.placed[key]?.fallback == true,
-                  !self.pending.contains(key) else { return }
-            self.followedRects[key] = rects[key]
-            if Self.followTiming {
-                print(String(format: "preview applied: %.6f %@ age %.1f ms", CFAbsoluteTimeGetCurrent(),
-                             key.appearance.rawValue, (CFAbsoluteTimeGetCurrent() - requested) * 1000))
-            }
+        let backing = window?.backingScaleFactor ?? 2
+        let blocks = Dictionary(shown.compactMap { t -> (PreviewTileKey, Int)? in
+            guard let p = placed[t.key] else { return nil }
+            let n = Self.desiredBlocks(points: p.points > 0 ? p.points : t.key.points, pad: p.pad, width: rects[t.key]?.width ?? 0,
+                                       imageWidth: p.image?.width ?? Int(t.key.pixels), scale: backing)
+            return n >= 2 ? (t.key, n) : nil
+        }, uniquingKeysWith: { a, _ in a })
+        renderer.follow(store.document, revision: revision, tiles: shown.map(\.key), backdrops: backdrops, blocks: blocks) { [weak self] batch in
+            guard let self, self.followRevision == revision, self.phase != .leaving else { return }
             let began = CFAbsoluteTimeGetCurrent()
-            if case .image(let image, let pad) = content, var p = self.placed[key],
-               !p.stale, p.pad == pad, p.blocks == (squares?.n ?? 0) {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                p.layer.contents = squares?.image ?? image
-                p.image = image
-                self.placed[key] = p
-                CATransaction.commit()
-            } else {
-                self.install(key, content, squares: squares)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            var deferred: [(PreviewTileKey, PreviewTileContent, PreviewSquares?)] = []
+            for (key, content, squares) in batch {
+                guard self.placed[key]?.fallback == true else { continue }
+                self.pending.remove(key)
+                self.arrivals.removeAll { $0.key == key }
+                self.followedRects[key] = rects[key]
+                if Self.followTiming {
+                    print(String(format: "preview applied: %.6f %@ age %.1f ms", CFAbsoluteTimeGetCurrent(),
+                                 key.appearance.rawValue, (CFAbsoluteTimeGetCurrent() - requested) * 1000))
+                }
+                if case .image(let image, let surface, let pad) = content, var p = self.placed[key], !p.stale, p.pad == pad {
+                    p.layer.contents = squares?.contents ?? surface ?? image
+                    p.layer.magnificationFilter = squares != nil ? .linear : .nearest
+                    p.image = image
+                    p.surface = surface
+                    p.blocks = squares?.n ?? 0
+                    self.placed[key] = p
+                } else {
+                    deferred.append((key, content, squares))
+                }
+                self.spent.n += 1
             }
+            self.displayedCamera = currentCamera
+            self.following = currentCamera != (self.zoom, self.origin)
+            for (key, content, squares) in deferred { self.install(key, content, squares: squares) }
             self.spent.install += (CFAbsoluteTimeGetCurrent() - began) * 1000
-            self.spent.n += 1
+            self.place(cameraCommit: true)
+            if self.liveCatchUpNeeded { self.startLink() }
+            CATransaction.commit()
         }
     }
 
     private func cameraMoved() {
         cameraDirty = true
         startLink()
-        // Clear and Tinted renders are drawn again over what is behind them once the canvas stops.
         settleWork?.cancel()
-        guard placed.values.contains(where: \.fallback) else { return }
-        let work = DispatchWorkItem { [weak self] in self?.refresh(all: false, afterMotion: true) }
+        guard !backdropIsUniform, placed.values.contains(where: \.fallback) else { return }
+        // Multiple wheel events can land in a single refresh. The display link
+        // samples the accumulated camera before placing any layer.
+        // Dimmed slot copies (and any tile whose last follow missed the final stop) catch up once motion rests.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.phase == .resting, !self.gliding else { return }
+            self.refresh(all: false, afterMotion: true)
+        }
         settleWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
@@ -1346,6 +1773,7 @@ final class PreviewCanvasNSView: NSView {
 
     override func layout() {
         super.layout()
+        guard phaseStart > 0 else { return }
         makeBackdrops()
         // The boards made for the view's room again when it changes (the window resized, a sidebar shown or hidden).
         if phase == .resting, abs(clearArea.width - plan.area.width) > 0.5 || abs(clearArea.height - plan.area.height) > 0.5 {
@@ -1361,15 +1789,59 @@ final class PreviewCanvasNSView: NSView {
         needsLayout = true
     }
 
-    /// The backdrop as the window shows it, light and dark, at the view's pixels: drawn in two layers fixed to the
-    /// view, and cut into pieces for what lies behind each live tile.
+    /// The backdrop as the window shows it, at the view's pixels (with a margin around the view on picture backdrops, so
+    /// tiles crossing the window's edge still cut their piece with zero-copy `CGImage.cropping`). Card materials are
+    /// blurred lazily when Cards is turned on.
     private func makeBackdrops() {
         guard let store, bounds.width >= 1, bounds.height >= 1 else { return }
         let scale = window?.backingScaleFactor ?? 2
-        let key = "\(bounds.size) \(scale) \(store.backdropKind) \(store.backdropColor) \(store.backdropURL?.path ?? "")"
-        guard key != shownKey else { return }
+        let uniform = store.backdropKind == .solid
+        let key = uniform ? "solid \(store.backdropColor)" : "\(bounds.size) \(scale) \(store.backdropKind) \(store.backdropColor) \(store.backdropURL?.path ?? "")"
+        guard key != shownKey else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for l in [backLayer, lightMaterial, darkMaterial, lightMask, darkMask] where l.frame != bounds { l.frame = bounds }
+            CATransaction.commit()
+            if settings.cards || cardsFade.from > 0 || cardsFade.to > 0 { ensureMaterials() }
+            return
+        }
         shownKey = key
-        let w = Int((bounds.width * scale).rounded()), h = Int((bounds.height * scale).rounded())
+        let padPt: CGFloat = uniform ? 0 : Self.backdropMargin
+        shownPad = padPt
+        let w = uniform ? 64 : Int((bounds.width * scale).rounded())
+        let h = uniform ? 64 : Int((bounds.height * scale).rounded())
+        let padPx = uniform ? 0 : Int((padPt * scale).rounded())
+        let totalW = w + 2 * padPx, totalH = h + 2 * padPx
+        let unitRect = padPx > 0
+            ? CGRect(x: CGFloat(padPx) / CGFloat(totalW), y: CGFloat(padPx) / CGFloat(totalH),
+                     width: CGFloat(w) / CGFloat(totalW), height: CGFloat(h) / CGFloat(totalH))
+            : CGRect(x: 0, y: 0, width: 1, height: 1)
+        if let kept = renderer.shownBackdrop, kept.key == key {
+            shownPad = kept.pad
+            shownLight = kept.light
+            shownDark = kept.dark
+            (materialLight, materialDark) = kept.materials
+        } else {
+            shownLight = drawBackdrop(dark: false, width: w, height: h, padPx: padPx)
+            shownDark = nil
+            materialLight = nil
+            materialDark = nil
+            renderer.shownBackdrop = (key, padPt, shownLight, nil, (nil, nil))
+        }
+        if settings.cards || cardsFade.from > 0 || cardsFade.to > 0 { ensureMaterials() }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for l in [backLayer, lightMaterial, darkMaterial, lightMask, darkMask] { l.frame = bounds }
+        for l in [backLayer, lightMaterial, darkMaterial] { l.contentsRect = unitRect }
+        backLayer.contents = shownLight
+        lightMaterial.contents = materialLight
+        darkMaterial.contents = materialDark
+        CATransaction.commit()
+        for k in placed.keys { placed[k]?.shownRect = .null; placed[k]?.backdropToken = "" }
+    }
+
+    private func drawBackdrop(dark: Bool, width w: Int, height h: Int, padPx: Int) -> CGImage? {
+        guard let store else { return nil }
         func picture(dark: Bool) -> CGImage? {
             guard store.backdropKind == .picture, let url = store.backdropURL else { return nil }
             let name = url.path + (dark ? " dark" : "")
@@ -1382,55 +1854,92 @@ final class PreviewCanvasNSView: NSView {
             pictures[name] = loaded
             return loaded
         }
+        let totalW = w + 2 * padPx, totalH = h + 2 * padPx
         // (BGRA, the system's own order: pieces of it are handed to the live tiles as they move, and an RGBA piece
         // had its channels swapped every time.)
-        func draw(dark: Bool) -> CGImage? {
-            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: Rasterizer.sRGB,
-                                      bitmapInfo: Rasterizer.bgra) else { return nil }
-            ctx.interpolationQuality = .high
-            let all = CGRect(x: 0, y: 0, width: w, height: h)
-            switch store.backdropKind {
-            case .solid:
-                ctx.setFillColor(store.backdropColor.cgColor)
-                ctx.fill(all)
-            case .picture:
-                ctx.setFillColor(CanvasNSView.stageColor(store))
-                ctx.fill(all)
-                if let p = picture(dark: dark) ?? picture(dark: !dark) {
-                    ctx.draw(p, in: BackdropPicture.fill(CGSize(width: p.width, height: p.height), in: all))
-                }
+        guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: 0, space: Rasterizer.sRGB,
+                                  bitmapInfo: Rasterizer.bgra) else { return nil }
+        ctx.interpolationQuality = .high
+        let all = CGRect(x: 0, y: 0, width: totalW, height: totalH)
+        let inner = CGRect(x: padPx, y: padPx, width: w, height: h)
+        switch store.backdropKind {
+        case .solid:
+            ctx.setFillColor(store.backdropColor.cgColor)
+            ctx.fill(all)
+        case .picture:
+            ctx.setFillColor(CanvasNSView.stageColor(store))
+            ctx.fill(all)
+            if let p = picture(dark: dark) ?? picture(dark: !dark) {
+                ctx.saveGState()
+                ctx.clip(to: inner)
+                ctx.draw(p, in: BackdropPicture.fill(CGSize(width: p.width, height: p.height), in: inner))
+                ctx.restoreGState()
             }
-            if dark {   // dimmed, as a dark appearance dims what is behind
-                ctx.setFillColor(CGColor(gray: 0, alpha: 0.42))
-                ctx.fill(all)
-            }
-            return ctx.makeImage()
         }
-        if let kept = renderer.shownBackdrop, kept.key == key {
-            shownLight = kept.light
-            shownDark = kept.dark
-            (materialLight, materialDark) = kept.materials
-        } else {
-            shownLight = draw(dark: false)
-            shownDark = draw(dark: true)
-            materialLight = Self.material(shownLight, dark: false, scale: scale)
-            materialDark = Self.material(shownDark, dark: true, scale: scale)
-            renderer.shownBackdrop = (key, shownLight, shownDark, (materialLight, materialDark))
+        if dark {   // dimmed, as a dark appearance dims what is behind
+            ctx.setFillColor(CGColor(gray: 0, alpha: 0.42))
+            ctx.fill(all)
         }
+        return ctx.makeImage()
+    }
+
+    private func ensureMaterials() {
+        guard materialLight == nil || materialDark == nil, let store, bounds.width >= 1, bounds.height >= 1 else { return }
+        let scale = window?.backingScaleFactor ?? 2
+        let uniform = store.backdropKind == .solid
+        let w = uniform ? 64 : Int((bounds.width * scale).rounded())
+        let h = uniform ? 64 : Int((bounds.height * scale).rounded())
+        let padPx = uniform ? 0 : Int((shownPad * scale).rounded())
+        if shownLight == nil { shownLight = drawBackdrop(dark: false, width: w, height: h, padPx: padPx) }
+        if shownDark == nil { shownDark = drawBackdrop(dark: true, width: w, height: h, padPx: padPx) }
+        if materialLight == nil { materialLight = Self.material(shownLight, dark: false, scale: uniform ? 1 : scale) }
+        if materialDark == nil { materialDark = Self.material(shownDark, dark: true, scale: uniform ? 1 : scale) }
+        renderer.shownBackdrop = (shownKey, shownPad, shownLight, shownDark, (materialLight, materialDark))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for l in [backLayer, lightMaterial, darkMaterial, lightMask, darkMask] { l.frame = bounds }
-        backLayer.contents = shownLight
         lightMaterial.contents = materialLight
         darkMaterial.contents = materialDark
         CATransaction.commit()
-        for key in placed.keys { placed[key]?.shownRect = .null }
     }
 
     private static let imaging = CIContext(options: [.cacheIntermediates: false])
 
-    /// `image` with each pixel a square of n × n.
-    fileprivate static func blocks(_ image: CGImage, _ n: Int) -> CGImage? {
+    /// Copies `image`'s 64-bit half-float pixels directly into `surface`, replicating each pixel into an `n × n` square.
+    fileprivate static func fillBlocks(_ image: CGImage, data: CFData, n: Int, into surface: IOSurface) {
+        let w = image.width, h = image.height, outRowBytes = w * n * 8
+        let srcBase = CFDataGetBytePtr(data)!, srcStride = image.bytesPerRow
+        surface.lock(options: [], seed: nil)
+        let dstBase = surface.baseAddress, dstStride = surface.bytesPerRow
+        func fillRow(_ y: Int) {
+            let srcRow = UnsafeRawPointer(srcBase + y * srcStride)
+            let firstPtr = dstBase + (y * n) * dstStride
+            let row0 = firstPtr.assumingMemoryBound(to: UInt64.self)
+            var out = 0
+            for x in 0..<w {
+                let px = srcRow.loadUnaligned(fromByteOffset: x * 8, as: UInt64.self)
+                for _ in 0..<n { row0[out] = px; out += 1 }
+            }
+            for dy in 1..<n { memcpy(firstPtr + dy * dstStride, firstPtr, outRowBytes) }
+        }
+        if w * n * h * n >= 512 * 512 && h >= 16 {
+            let chunks = min(8, h), per = (h + chunks - 1) / chunks
+            DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                let y0 = c * per, y1 = min(h, y0 + per)
+                if y0 < y1 { for y in y0..<y1 { fillRow(y) } }
+            }
+        } else {
+            for y in 0..<h { fillRow(y) }
+        }
+        surface.unlock(options: [], seed: nil)
+    }
+
+    fileprivate static func makeSquares(_ image: CGImage, _ n: Int, pool: BlockSurfacePool) -> PreviewSquares? {
+        if let surface = pool.make(image, n) { return PreviewSquares(contents: surface, n: n) }
+        return blocks(image, n).map { PreviewSquares(contents: $0, n: n) }
+    }
+
+    /// `image` with each pixel a square of n × n (fallback and check reference).
+    static func blocks(_ image: CGImage, _ n: Int) -> CGImage? {
         let w = image.width * n, h = image.height * n
         // In the render's own format and colour space (drawn into another, every pixel was converted), else in its
         // colour space where a bitmap of 8-bit components can be (not an extended one).
@@ -1460,29 +1969,40 @@ final class PreviewCanvasNSView: NSView {
         return imaging.createCGImage(tint.composited(over: blurred), from: all, format: .RGBA8, colorSpace: Rasterizer.sRGB)
     }
 
-    /// A piece of `image` (a backdrop at the view's pixels), `r` in view points (cut to the view), and where it lies.
+    /// A piece of `image` (a backdrop at the view's pixels), `r` in view points, and where it lies.
     private func backdropCrop(_ r: CGRect, of image: CGImage?) -> (CGImage, CGRect)? {
         guard let image else { return nil }
-        let scale = CGFloat(image.width) / max(bounds.width, 1)
-        let px = CGRect(x: r.minX * scale, y: r.minY * scale, width: r.width * scale, height: r.height * scale)
+        if backdropIsUniform { return (image, r) }
+        let totalWidth = bounds.width + 2 * shownPad
+        let scale = CGFloat(image.width) / max(totalWidth, 1)
+        let sr = r.offsetBy(dx: shownPad, dy: shownPad)
+        let px = CGRect(x: sr.minX * scale, y: sr.minY * scale, width: sr.width * scale, height: sr.height * scale)
             .integral.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
         guard !px.isNull, px.width >= 1, px.height >= 1, let crop = image.cropping(to: px) else { return nil }
-        return (crop, CGRect(x: px.minX / scale, y: px.minY / scale, width: px.width / scale, height: px.height / scale))
+        return (crop, CGRect(x: px.minX / scale - shownPad, y: px.minY / scale - shownPad, width: px.width / scale, height: px.height / scale))
     }
 
-    /// What lies behind `r` (view points), all of it, for a live tile's plate: past the view's edge, the backdrop's
-    /// colour as a stand-in. (Handed only the part inside the view, the system's plate drew its glass over
-    /// part of a tile that crossed the edge, the rest showing the backdrop bare.) At most 4096 pixels a side: a tile
-    /// zoomed far in gets its backdrop at a lower resolution, stretched over it by the plate.
+    /// What lies behind `r` (view points), all of it, for a live tile's plate: the pre-padded picture backdrop lets
+    /// tiles crossing the view's edge still cut their piece with zero-copy `CGImage.cropping`.
     private func backdropPiece(_ r: CGRect, of image: CGImage?) -> (CGImage, CGRect)? {
         guard let image else { return nil }
+        if backdropIsUniform { return (image, r) }
+        let totalWidth = bounds.width + 2 * shownPad
+        let scale = CGFloat(image.width) / max(totalWidth, 1)
+        let sr = r.offsetBy(dx: shownPad, dy: shownPad)
+        let px = CGRect(x: sr.minX * scale, y: sr.minY * scale, width: sr.width * scale, height: sr.height * scale).integral
+        let imgBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        if imgBounds.contains(px), px.width >= 1, px.height >= 1, let crop = image.cropping(to: px) {
+            return (crop, CGRect(x: px.minX / scale - shownPad, y: px.minY / scale - shownPad, width: px.width / scale, height: px.height / scale))
+        }
         let standIn = store.map { CanvasNSView.stageColor($0) } ?? CGColor(gray: 0.5, alpha: 1)
-        return BackdropPicture.piece(of: image, viewWidth: bounds.width, rect: r, standIn: standIn)
+        guard let (piece, pr) = BackdropPicture.piece(of: image, viewWidth: totalWidth, rect: sr, standIn: standIn) else { return nil }
+        return (piece, pr.offsetBy(dx: -shownPad, dy: -shownPad))
     }
 
     /// Where a tile is now, in view points, and how opaque.
     private func now(_ t: PreviewLayout.Tile, at time: CFTimeInterval) -> (CGRect, Float) {
-        let rest = view(t.rect)
+        let rest = view(t.rect, camera: displayedCamera)
         if phase == .resting, let m = moves[t.key] {
             let e = time - moveStart - m.delay
             if m.appears { return (rest, Float(ease(e / 0.25))) }
@@ -1568,10 +2088,11 @@ final class PreviewCanvasNSView: NSView {
         mask.path = p
     }
 
-    private func place(at time: CFTimeInterval = CACurrentMediaTime()) {
+    private func place(at time: CFTimeInterval = CACurrentMediaTime(), cameraCommit: Bool = false) {
         // Nothing before the entering animation starts: laid out first, with no start time yet the backdrop came out
         // fully faded in, over the canvas's icon, before the canvas's picture was up (a frame with no icon at all).
         guard phaseStart > 0 else { return }
+        if !following { displayedCamera = (zoom, origin) }
         let started = CFAbsoluteTimeGetCurrent()
         let elapsed = time - phaseStart
         CATransaction.begin()
@@ -1591,19 +2112,29 @@ final class PreviewCanvasNSView: NSView {
             labels = 1 - ease(elapsed / 0.12)
             backLayer.opacity = Float(1 - ease((elapsed - Self.flight) / 0.12))
         }
-        if abs(overlay.alphaValue - labels) > 0.001 { overlay.alphaValue = labels }
+        // Keep the overlay in layout at zero opacity. Each incoming board gets its real labels
+        // and frames on its own tick, before the shared fade begins at 250 ms.
+        if overlay.alphaValue != labels { overlay.alphaValue = labels }
         // The boards come with the tiles, and go first; the cards as Background has them.
         let boardsShown: Float = phase == .entering ? Float(ease((elapsed - 0.2) / 0.25)) : phase == .leaving ? Float(1 - ease(elapsed / 0.12)) : 1
         let cards = cardsLevel(at: time)
         lightMaterial.opacity = min(backLayer.opacity, boardsShown) * Float(cards)
         darkMaterial.opacity = lightMaterial.opacity
         cardHost.opacity = boardsShown
-        for b in plan.boards {
-            let r = view(boardNow(b, at: time)), radius = min(22, 22 * zoom)
+        // A hidden material does not need a moving mask. The first nonzero
+        // frame of a cards transition places every cut at the current camera.
+        for b in plan.boards where cards > 0 {
+            let r = view(boardNow(b, at: time), camera: displayedCamera), radius = min(22, 22 * displayedCamera.zoom)
             if let cut = cutLayers[b.appearance] { cut.frame = r; cut.cornerRadius = radius }
         }
         var updated = 0
-        let visible = bounds.insetBy(dx: -40, dy: -40)
+        var waterfallUpdates = 0
+        liveCatchUpNeeded = false
+        let paceWaterfallCatchUp = !cameraCommit && !following && !cameraDirty && bench == nil && cameraFlight == nil && phase == .resting
+        let uniformBackdrop = backdropIsUniform
+        // During a pan, refreshing a live tile beyond the clipped window
+        // wastes a synchronous plate draw. Keep the margin for flying icons.
+        let visible = cameraCommit && phase == .resting && !gliding ? bounds : bounds.insetBy(dx: -40, dy: -40)
         for t in plan.tiles {
             guard var p = placed[t.key] else { continue }
             let (r, opacity) = now(t, at: time)
@@ -1660,46 +2191,69 @@ final class PreviewCanvasNSView: NSView {
             if shows {
                 p.layer.position = CGPoint(x: r.minX - pad, y: r.minY - pad)
                 p.layer.transform = CATransform3DMakeScale(k, k, 1)
-                // Magnified: its pixels first made squares of whole screen pixels, the rest of the way smoothed. (Magnified
-                // square all the way, a square came a screen pixel wider or narrower by turns as the canvas moved: its
-                // edges shimmered.)
-                // (Not while it flies or glides: its magnification changes every frame, and each new square image was
-                // made and handed to the window server.)
+                // Magnified: its pixels first made squares of whole screen pixels in an IOSurface, the rest smoothed.
                 let flying = phase != .resting || moves[t.key] != nil
                 if let image = p.image, p.live == nil, !flying {
-                    let m = (points + 2 * p.pad) * k * (window?.backingScaleFactor ?? 2) / CGFloat(max(1, image.width))
-                    let n = m >= 1.5 ? min(Int(m), max(1, 2048 / max(image.width, image.height))) : 0
+                    let n = Self.desiredBlocks(points: points, pad: p.pad, width: r.width, imageWidth: image.width, scale: window?.backingScaleFactor ?? 2)
                     if n != p.blocks {
                         p.blocks = n
-                        let squares = n >= 2 ? Self.blocks(image, n) : nil
-                        p.layer.contents = squares ?? image
+                        let pool = p.blockPool ?? { let b = BlockSurfacePool(); p.blockPool = b; return b }()
+                        let squares = n >= 2 ? Self.makeSquares(image, n, pool: pool) : nil
+                        if squares == nil, p.surface == nil { p.surface = RenderEngine.surface(image) }
+                        p.layer.contents = squares?.contents ?? p.surface ?? image
                         p.layer.magnificationFilter = squares != nil ? .linear : .nearest
                     }
                 }
                 // Gliding (a change of what the boards show), a live tile keeps what was behind it, and gets what is
-                // behind it once it rests: handed a new piece every frame, the large ones of every board, the window
-                // server fell behind (20 frames a second, and the glide drawn out over three). Coming into the preview
-                // it is handed what is behind where it lands, once; going, it keeps what it had (each new piece is
-                // drawn again by the system, about half of each frame's work while the tiles flew).
-                let gliding = phase == .resting && moves[t.key].map { !$0.appears } == true
+                // behind it once it rests. On a solid backdrop, once handed its colour it needs nothing while moving.
+                let tileGliding = phase == .resting && moves[t.key].map { !$0.appears } == true
                 let at = phase == .entering ? view(t.rect) : r
-                if let live = p.live, at != p.shownRect, !gliding, phase != .leaving {
-                    // What is behind it, reaching 8 % past it, placed in the tile's own points.
-                    let m = at.width * 0.08, ak = at.width / points
-                    if let (crop, c) = backdropPiece(at.insetBy(dx: -m, dy: -m), of: surface(t.key.appearance)) {
-                        live.setBackdrop(crop, rect: CGRect(x: (c.minX - at.minX) / ak + p.pad, y: (c.minY - at.minY) / ak + p.pad,
-                                                            width: c.width / ak, height: c.height / ak))
-                        updated += 1
+                if let live = p.live, !tileGliding, phase != .leaving {
+                    if uniformBackdrop {
+                        let token = "\(shownKey)|\(settings.cards)|\(points)"
+                        if p.backdropToken != token {
+                            let m = at.width * 0.08, ak = at.width / points
+                            if let (crop, c) = backdropPiece(at.insetBy(dx: -m, dy: -m), of: surface(t.key.appearance)) {
+                                live.setBackdrop(crop, rect: CGRect(x: (c.minX - at.minX) / ak + p.pad, y: (c.minY - at.minY) / ak + p.pad,
+                                                                    width: c.width / ak, height: c.height / ak))
+                                p.movingThumbnail = false
+                                p.backdropToken = token
+                                updated += 1
+                            }
+                        }
+                        p.shownRect = at
+                    } else if (p.movingThumbnail && !cameraCommit)
+                        || abs(at.minX - p.shownRect.minX) > 0.05 || abs(at.minY - p.shownRect.minY) > 0.05
+                        || abs(at.width - p.shownRect.width) > 0.05 {
+                        if paceWaterfallCatchUp && t.row > 0 && waterfallUpdates >= 10 {
+                            liveCatchUpNeeded = true
+                        } else {
+                            let m = at.width * 0.08, ak = at.width / points
+                            if let (crop, c) = backdropPiece(at.insetBy(dx: -m, dy: -m), of: surface(t.key.appearance)) {
+                                // A 512 pt Mac thumbnail can occupy only 50 pt. At
+                                // quarter scale or smaller a 1x plate still samples
+                                // at least twice per screen pixel on a Retina display.
+                                let moving = cameraCommit && t.row > 0 && t.key.device == .mac && t.key.scale == 2
+                                    && points >= 256 && ak <= 0.25 && !flying
+                                let rect = CGRect(x: (c.minX - at.minX) / ak + p.pad, y: (c.minY - at.minY) / ak + p.pad,
+                                                  width: c.width / ak, height: c.height / ak)
+                                live.setBackdrop(crop, rect: rect, movingThumbnail: moving)
+                                p.movingThumbnail = moving
+                                if moving { startLink() }
+                                updated += 1
+                                if t.row > 0 { waterfallUpdates += 1 }
+                            }
+                            p.shownRect = at
+                        }
                     }
                 }
-                if !gliding, phase != .leaving { p.shownRect = at }
             }
             placed[t.key] = p
             if shows, let o = outline, let m = morph { Self.cut(p.layer, points: points, pad: p.pad, circle: !m.fromCircle, outline: o) }
             if t.key == plan.anchor { placePicture(r, time: time) }
         }
         CATransaction.commit()
-        placeChips(cards: cards, time: time)
+        if !heads.isEmpty { placeChips(time: time) }
         if var b = bench {
             b.times.append((CFAbsoluteTimeGetCurrent() - started) * 1000)
             b.gaps.append((time - b.last) * 1000)
@@ -1711,8 +2265,8 @@ final class PreviewCanvasNSView: NSView {
 
     /// The canvas's picture over the canvas's tile: while it flies, until its own render is in (then crossfading).
     private func placePicture(_ r: CGRect, time: CFTimeInterval) {
-        if phase == .leaving, pictureStale, store?.canvasFrameIsCurrent == true, let picture = canvasPicture {
-            pictureLayer.contents = picture   // (the canvas's new frame came)
+        if phase == .leaving, pictureStale, store?.canvasFrameIsCurrent == true, let picture = canvasPictureContents {
+            setPicture(picture)   // (the canvas's new frame came)
             pictureStale = false
         }
         pictureLayer.frame = r
@@ -1732,11 +2286,8 @@ final class PreviewCanvasNSView: NSView {
         pictureLayer.isHidden = pictureLayer.opacity < 0.001
     }
 
-    private var chipZoom: CGFloat = -1
+    private var chipState: (zoom: CGFloat, plan: Int, cards: Bool, count: Int)?
 
-    /// The labels where their boards are, on whole pixels: the boards' own size, smaller only zoomed out (hidden too
-    /// small to read). Without cards on white glass; on a card bare, of the card's tone. The header's numbers and the
-    /// large icon's pixels roll to their new values (SwiftUI's numeric text).
     /// How far a label made with the last change has come in: once the tiles have moved.
     private func chipShown(born: CFTimeInterval, at time: CFTimeInterval) -> CGFloat {
         born == 0 ? 1 : CGFloat(ease((time - max(born, moveStart) - 0.3) / 0.2))
@@ -1746,74 +2297,105 @@ final class PreviewCanvasNSView: NSView {
         heads.values.contains { chipShown(born: $0.born, at: time) < 1 }
     }
 
-    private func placeChips(cards: Double, time: CFTimeInterval) {
-        let k = max(0.05, (min(1, zoom) * 20).rounded() / 20)
-        chipZoom = k
-        let unit = 1 / (window?.backingScaleFactor ?? 2)
-        func snap(_ v: CGFloat) -> CGFloat { (v / unit).rounded() * unit }
-        // Translate all labels in their parent's coordinate system. Whole backing pixels keep the
-        // header snapping and AppKit hit testing aligned; only the fractional remainder is local.
-        let shift = CGPoint(x: snap(origin.x), y: snap(origin.y))
-        let boundsOrigin = CGPoint(x: -shift.x, y: -shift.y)
+    /// The labels where their boards are: laid out at 1× in SwiftUI and scaled to the board by AppKit's bounds transform,
+    /// so panning, camera flights and board glides never re-evaluate SwiftUI views or rebuild glass capsules.
+    private func placeChips(time: CFTimeInterval) {
+        let (zoom, origin) = displayedCamera
+        let boundsOrigin = CGPoint(x: -origin.x, y: -origin.y)
         if overlay.bounds.origin != boundsOrigin { overlay.setBoundsOrigin(boundsOrigin) }
         let onCards = settings.cards
+        let fading = chipsFading(at: time)
+        let state = (zoom: zoom, plan: planCount, cards: onCards, count: heads.count)
+        let layoutChanged = chipState.map { $0 != state } ?? true
+        if !layoutChanged && !gliding && !fading { return }
+        let s = max(0.05, min(1, zoom)), u = zoom / s   // u == 1 whenever zoom <= 1
+        let px = Int((plan.hero * Double(plan.scale)).rounded())
+        let pxText = "· \(px) px"
+        let fullSpec = Self.textWidth(PreviewLayout.points(plan.hero), 1, .medium) + Self.textWidth("@\(plan.scale)x", 1, .regular)
+            + Self.textWidth(pxText, 1, .regular) + 32
+        var blockSlots: [[PreviewLayout.Slot]] = Array(repeating: [], count: plan.boards.count)
+        for slot in plan.slots where slot.block < blockSlots.count { blockSlots[slot.block].append(slot) }
         for (i, b) in plan.boards.enumerated() {
             let a = b.appearance
             guard let head = heads[a] else { continue }
-            // Where the board is now (gliding with its tiles).
-            let now = boardNow(b, at: time), dx = (now.minX - b.rect.minX) * zoom, dy = (now.minY - b.rect.minY) * zoom
-            let board = view(b.rect).offsetBy(dx: dx, dy: dy)
-            let place = view(b.place).offsetBy(dx: dx, dy: dy), mid = origin.y + b.header * zoom + dy
-            let l = head.labels
-            if l.k != k { l.k = k }
-            if l.title.isEmpty { l.title = a.title; l.note = a.isMono }
-            if l.title != a.title {   // (the one board, another appearance)
-                withAnimation(.smooth(duration: 0.3)) { l.title = a.title; l.note = a.isMono }
-            }
-            if l.cards != onCards { l.cards = onCards }
-            if l.dark != a.isDark { l.dark = a.isDark }
-            let pw = plan.label * k
-            if l.pillWidth != pw { l.pillWidth = pw }
-            // Room in the header for the scale too: its two capsules' widths as SwiftUI lays them out.
-            let pxText = "· \(Int((plan.hero * Double(plan.scale)).rounded())) px"
-            let title = Self.textWidth(a.title, k, .semibold, digits: false) + 22 * k
-            let full = Self.textWidth(PreviewLayout.points(plan.hero), k, .medium) + Self.textWidth("@\(plan.scale)x", k, .regular)
-                + Self.textWidth(pxText, k, .regular) + 10 * k + 22 * k
-            let info = a.isMono ? BoardHeader.info * k + 6 * k : 0
-            let roomy = title + info + 8 * k + full <= place.width - 6 * k   // (SwiftUI's capsules came a little wider)
-            if l.showScale != roomy { l.showScale = roomy }
-            // The waterfall's labels by their place in it (not their size): another device's slide there and roll
-            // to their numbers, as the tiles glide.
-            let pills = plan.slots.filter { $0.block == i }.enumerated().map { n, slot in
-                BoardLabels.Pill(id: n, points: slot.points, x: (slot.label.x - b.rect.minX) * zoom, y: (slot.label.y - b.rect.minY) * zoom, selected: slot.hero)
-            }
-            let px = Int((plan.hero * Double(plan.scale)).rounded())
-            if l.points == 0 {
-                l.points = plan.hero; l.scale = plan.scale; l.pixels = px; l.pills = pills; l.plan = planCount
-            } else if l.plan != planCount {
-                l.plan = planCount
-                withAnimation(.spring(response: Self.moveResponse, dampingFraction: 0.86)) {
-                    l.points = plan.hero; l.scale = plan.scale; l.pixels = px; l.pills = pills
-                }
-            } else if l.pills != pills {
-                l.pills = pills   // (zoomed: no animation)
-            }
-            let h = snap(30 * k)   // (room for the glass's edge)
-            let headerFrame = CGRect(x: snap(place.minX - 2 * k) - shift.x, y: snap(mid - h / 2) - shift.y,
-                                     width: snap(place.width + 4 * k), height: h)
-            if head.header.frame != headerFrame { head.header.frame = headerFrame }
-            // The note's button takes the mouse; the rest of the header lets it through to the canvas.
-            let d = BoardHeader.info * k
-            head.header.hot = a.isMono ? CGRect(x: 2 * k + title + 6 * k, y: (h - d) / 2, width: d, height: d).insetBy(dx: -2, dy: -2) : nil
-            head.header.isHidden = k < 0.4
-            let pillFrame = board.offsetBy(dx: -shift.x, dy: -shift.y).insetBy(dx: -40, dy: -10)
-            if head.pills.frame != pillFrame { head.pills.frame = pillFrame }
-            head.pills.isHidden = k < 0.55
-            if l.inset != 40 || l.insetY != 10 { l.inset = 40; l.insetY = 10 }
+            let now = boardNow(b, at: time)
+            let boxFrame = CGRect(x: now.minX * zoom - 40 * s, y: now.minY * zoom - 10 * s,
+                                  width: now.width * zoom + 80 * s, height: now.height * zoom + 20 * s)
+            let boxBounds = CGRect(x: -40, y: -10, width: now.width * u + 80, height: now.height * u + 20)
+            if head.box.frame != boxFrame { head.box.frame = boxFrame }
+            if head.box.bounds != boxBounds { head.box.bounds = boxBounds }
+
             let shown = chipShown(born: head.born, at: time)
-            for v in [head.header, head.pills] where abs(v.alphaValue - shown) > 0.001 { v.alphaValue = shown }
+            if head.box.alphaValue != shown { head.box.alphaValue = shown }
+            guard layoutChanged || head.plan != planCount else { continue }
+            // Give each board its own update on the same stagger as its icons.
+            if head.plan != 0 && head.plan != planCount && gliding && time - moveStart < Double(i) * Self.stagger { continue }
+
+            let hm = head.headerModel, pm = head.pillsModel
+            let rollDigits = plan.boards.count == 1
+            if hm.rollDigits != rollDigits { hm.rollDigits = rollDigits }
+            if pm.rollDigits != rollDigits { pm.rollDigits = rollDigits }
+            if hm.title.isEmpty {
+                hm.title = a.title; hm.note = a.isMono
+            } else if hm.title != a.title {
+                withAnimation(.smooth(duration: 0.25)) { hm.title = a.title; hm.note = a.isMono }
+            }
+            if hm.cards != onCards { hm.cards = onCards }
+            if hm.dark != a.isDark { hm.dark = a.isDark }
+
+            let placeWidth = b.place.width * u
+            let titleWidth = Self.textWidth(a.title, 1, .semibold, digits: false) + 22
+            let info = a.isMono ? BoardHeader.info + 6 : 0
+            let roomy = titleWidth + info + 8 + fullSpec <= placeWidth - 6
+
+            let headerFrame = CGRect(x: (b.place.minX - b.rect.minX) * u - 2, y: (b.header - b.rect.minY) * u - 15,
+                                     width: placeWidth + 4, height: 30)
+            if head.header.frame != headerFrame { head.header.frame = headerFrame }
+            let d = BoardHeader.info
+            head.header.hot = a.isMono ? CGRect(x: 2 + titleWidth + 6, y: (30 - d) / 2, width: d, height: d).insetBy(dx: -2, dy: -2) : nil
+            let hideHeader = s < 0.4
+            if head.header.isHidden != hideHeader { head.header.isHidden = hideHeader }
+
+            if pm.cards != onCards { pm.cards = onCards }
+            if pm.dark != a.isDark { pm.dark = a.isDark }
+            let pills = blockSlots[i].enumerated().map { n, slot in
+                BoardPillsModel.Pill(id: n, points: slot.points, x: (slot.label.x - b.rect.minX) * u, y: (slot.label.y - b.rect.minY) * u, selected: slot.hero)
+            }
+            // A slot keeps its identity across devices. Transition the text and glass
+            // once per plan, never for the first layout or a zoom/drag update.
+            let roll = phase == .resting && hm.points != 0 && head.plan != planCount
+            let visible = overlay.bounds
+            if head.plan != planCount { heads[a]?.plan = planCount }
+            let motion = Animation.spring(response: Self.moveResponse, dampingFraction: 0.86)
+            // Animate the text and its enclosing glass in the same transaction.
+            // A camera-only move must not start a spring or remeasure any text.
+            if hm.points != plan.hero || hm.scale != plan.scale || hm.pixels != px || hm.showScale != roomy {
+                let headerVisible = !hideHeader && head.box.convert(headerFrame, to: overlay).intersects(visible)
+                withAnimation(roll && headerVisible ? motion : nil) {
+                    hm.points = plan.hero
+                    hm.scale = plan.scale
+                    hm.pixels = px
+                    hm.showScale = roomy
+                }
+            }
+            let rowsVisible = s >= 0.55 && pills.contains { pill in
+                let r = CGRect(x: pill.x - plan.label / 2, y: pill.y, width: plan.label, height: PreviewLayout.labelHeight)
+                return head.box.convert(r, to: overlay).intersects(visible)
+            }
+            if pm.pills != pills || pm.pillWidth != plan.label {
+                withAnimation(roll && rowsVisible ? motion : nil) {
+                    pm.pillWidth = plan.label
+                    pm.pills = pills
+                }
+            }
+            let pillFrame = CGRect(x: -40, y: -10, width: b.rect.width * u + 80, height: b.rect.height * u + 20)
+            if head.pills.frame != pillFrame { head.pills.frame = pillFrame }
+            let hidePills = s < 0.55
+            if head.pills.isHidden != hidePills { head.pills.isHidden = hidePills }
+
+            if phase == .entering && overlay.alphaValue == 0 { head.box.layoutSubtreeIfNeeded() }
         }
-        _ = cards
+        chipState = state
     }
 
     /// A label's width as SwiftUI sets it (13 pt at the zoom), measured once.
@@ -1856,12 +2438,12 @@ final class PreviewCanvasNSView: NSView {
         defer {
             if Self.logging, var p = perf {
                 p.gaps.append((time - p.last) * 1000)
-                if (time - p.last) * 1000 > 20 { print(String(format: "preview gap %.1f ms at %.0f ms, installs so far %.1f ms", (time - p.last) * 1000, (time - moveStart) * 1000, p.installs)) }
+                if (time - p.last) * 1000 > 20 { print(String(format: "preview gap %.1f ms at %.0f ms, installs so far %.1f ms", (time - p.last) * 1000, (time - max(moveStart, phaseStart)) * 1000, p.installs)) }
                 p.last = time
                 p.places.append((CFAbsoluteTimeGetCurrent() - placeStarted) * 1000)
                 perf = p
-                if moves.isEmpty && boardMoves.isEmpty {
-                    let g = p.gaps.dropFirst().sorted(), q = p.places.sorted()
+                if phase == .resting && moves.isEmpty && boardMoves.isEmpty {
+                    let g = p.gaps.sorted(), q = p.places.sorted()
                     print(String(format: "preview glide: %d frames, gaps p50 %.1f max %.1f (over 20: %d), frame work p50 %.1f max %.1f ms, installs %.1f ms",
                                  p.gaps.count, g.isEmpty ? 0 : g[g.count / 2], g.last ?? 0, g.filter { $0 > 20 }.count, q[q.count / 2], q.last ?? 0, p.installs))
                     fflush(stdout)
@@ -1880,7 +2462,13 @@ final class PreviewCanvasNSView: NSView {
             let w = CGPoint(x: fromWorld.x + (toWorld.x - fromWorld.x) * s, y: fromWorld.y + (toWorld.y - fromWorld.y) * s)
             zoom = z
             origin = CGPoint(x: mid.x - w.x * z, y: mid.y - w.y * z)
-            if s >= 1 { zoom = c.to.0; origin = c.to.1; cameraFlight = nil; cameraMoved() } else { busy = true; cameraDirty = true }
+            if s >= 1 {
+                zoom = c.to.0; origin = c.to.1; cameraFlight = nil
+                if !gliding { cameraMoved() } else { settings.zoomReadout.update(zoom) }
+            } else {
+                busy = true
+                if !gliding { cameraDirty = true } else { settings.zoomReadout.update(zoom) }
+            }
         }
         if let b = bench {
             let t = time - b.start
@@ -1922,14 +2510,16 @@ final class PreviewCanvasNSView: NSView {
             if !leaving.isEmpty || !shapeMorphs.isEmpty || placed.values.contains(where: { $0.fadeIn != nil }) { busy = true }
             if chipsFading(at: time) { busy = true }
         }
-        if !arrivals.isEmpty { installArrivals(); busy = true }
-        place(at: time)
-        if cameraDirty {
+        if !arrivals.isEmpty { installArrivals(elapsed: elapsed); busy = true }
+        let movingCamera = cameraDirty
+        if movingCamera {
             busy = true
             cameraDirty = false
             settings.zoomReadout.update(zoom)
-            followStills()
+            if phase == .resting && !gliding { followStills() }
         }
+        if !following || liveCatchUpNeeded || !leaving.isEmpty || !arrivals.isEmpty { place(at: time, cameraCommit: movingCamera) }
+        if liveCatchUpNeeded { busy = true }
         if !busy { link?.invalidate(); link = nil }
     }
 
@@ -1976,7 +2566,17 @@ final class PassThroughView: NSView {
 final class LabelsView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard alphaValue > 0.5 else { return nil }   // (coming in or going)
+        guard !isHidden, alphaValue > 0.5 else { return nil }   // (coming in or going)
+        let v = super.hitTest(point)
+        return v === self ? nil : v
+    }
+}
+
+/// One board's label container: scaled via `bounds` when zoomed below 100 %, so its SwiftUI views stay laid out at 1×.
+final class BoardOverlayView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.5 else { return nil }
         let v = super.hitTest(point)
         return v === self ? nil : v
     }
@@ -1991,94 +2591,133 @@ final class LabelHost<Content: View>: NSHostingView<Content> {
     }
 }
 
-/// A board's header and its large icon's pixels (SwiftUI, for numbers that roll to their new values).
-final class BoardLabels: ObservableObject {
-    @Published var title = ""
-    @Published var points = 0.0
-    @Published var scale = 2
-    @Published var pixels = 0
-    @Published var cards = false   // on a card: bare
-    @Published var dark = false    // a dark board
-    @Published var k: CGFloat = 1  // the zoom, when under 100 %
-    @Published var showScale = true   // the header has room for the scale
-    @Published var note = false       // a Clear or Tinted board: the note on solid backdrops, by its title
-    /// A waterfall's label: its place in the line, its size, and its middle-top in the labels' view.
+/// A board's header model, isolated from its waterfall pills so header updates never invalidate waterfall capsules.
+@MainActor
+@Observable
+final class BoardHeaderModel {
+    var rollDigits = true
+    var title = ""
+    var points = 0.0
+    var scale = 2
+    var pixels = 0
+    var cards = false      // on a card: bare
+    var dark = false       // a dark board
+    var showScale = true   // the header has room for the scale
+    var note = false       // a Clear or Tinted board: the note on solid backdrops, by its title
+}
+
+/// A board's waterfall size labels, laid out at 1×.
+@MainActor
+@Observable
+final class BoardPillsModel {
+    var rollDigits = true
     struct Pill: Identifiable, Equatable {
         let id: Int
         let points: Double
         let x: CGFloat, y: CGFloat
         let selected: Bool
     }
-    @Published var pills: [Pill] = []
-    @Published var pillWidth: CGFloat = 30
-    @Published var inset: CGFloat = 0    // the labels' view's margin round the board, across
-    @Published var insetY: CGFloat = 0   // and down
-    var plan = 0                   // the layout its numbers and places are from
+    var pills: [Pill] = []
+    var pillWidth: CGFloat = 30
+    var cards = false
+    var dark = false
 }
 
 private extension View {
-    /// A label's capsule: white glass, or bare on a card.
-    func boardChip(_ k: CGFloat, bare: Bool) -> some View {
-        padding(.horizontal, 11 * k)
-            .frame(height: 26 * k)
+    /// Concurrent numeric transitions across multiple glass boards miss
+    /// display deadlines. Keep the same width spring and fade their text.
+    func previewNumber(_ value: Double, roll: Bool) -> some View {
+        monospacedDigit()
+            .contentTransition(roll ? .numericText(value: value) : .opacity)
+    }
+
+    /// A label's capsule at 1×: white glass, or bare on a card.
+    func boardChip(bare: Bool) -> some View {
+        padding(.horizontal, 11)
+            .frame(height: 26)
             .glassEffect(bare ? .identity : .regular.tint(.white.opacity(0.62)), in: .capsule)
     }
 }
 
 /// The appearance on the left (a Clear or Tinted board's with the note's button), the size and scale on the right.
 struct BoardHeader: View {
-    @ObservedObject var labels: BoardLabels
+    let model: BoardHeaderModel
     static let info: CGFloat = 26   // the note's button, points at 100 %
 
     var body: some View {
-        let k = labels.k, light = labels.cards && labels.dark
-        let ink = light ? Color.white.opacity(0.95) : Color.black.opacity(0.86), soft = light ? Color.white.opacity(0.68) : Color.black.opacity(0.52)
-        HStack(spacing: 8 * k) {
-            HStack(spacing: 6 * k) {
-                Text(labels.title)
-                    .font(.system(size: 13 * k, weight: .semibold))
+        let light = model.cards && model.dark
+        let ink = light ? Color.white.opacity(0.95) : Color.black.opacity(0.86)
+        let soft = light ? Color.white.opacity(0.68) : Color.black.opacity(0.52)
+        HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(model.title)
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(ink)
                     .contentTransition(.interpolate)
-                    .boardChip(k, bare: labels.cards)
-                if labels.note {
-                    SolidBackdropNote(k: k, ink: soft, bare: labels.cards)
+                    .boardChip(bare: model.cards)
+                if model.note {
+                    SolidBackdropNote(ink: soft, bare: model.cards)
                 }
             }
-            Spacer(minLength: 0)
-            spec(k, ink: ink, soft: soft, scale: labels.showScale)   // (on a narrow board without the scale)
+            Spacer(minLength: 8)
+            BoardSpecChip(points: model.points, scale: model.scale, pixels: model.pixels,
+                          showScale: model.showScale, roll: model.rollDigits, bare: model.cards, ink: ink, soft: soft)
                 .layoutPriority(1)
         }
-        .padding(.horizontal, 2 * k)
+        .padding(.horizontal, 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .lineLimit(1)
     }
+}
 
-    private func spec(_ k: CGFloat, ink: Color, soft: Color, scale: Bool) -> some View {
-        HStack(spacing: 5 * k) {
-            Text(PreviewLayout.points(labels.points))
-                .font(.system(size: 13 * k, weight: .medium).monospacedDigit())
-                .foregroundStyle(ink)
-                .contentTransition(.numericText(value: labels.points))
-            if scale {
-                Text(verbatim: "@\(labels.scale)x")
-                    .font(.system(size: 13 * k).monospacedDigit())
-                    .foregroundStyle(soft)
-                    .contentTransition(.numericText(value: Double(labels.scale)))
+private struct BoardSpecChip: View {
+    let points: Double
+    let scale: Int
+    let pixels: Int
+    let showScale: Bool
+    let roll: Bool
+    let bare: Bool
+    let ink: Color
+    let soft: Color
+
+    var body: some View {
+        HStack(spacing: 5) {
+            // Keep the units in the layout spring, outside each number's transition.
+            HStack(spacing: 0) {
+                Text(verbatim: PreviewLayout.points(points, unit: false))
+                    .previewNumber(points, roll: roll)
+                Text(verbatim: " pt")
             }
-            Text(verbatim: "· \(labels.pixels) px")
-                .font(.system(size: 13 * k).monospacedDigit())
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(ink)
+            if showScale {
+                HStack(spacing: 0) {
+                    Text(verbatim: "@")
+                    Text(verbatim: "\(scale)")
+                        .previewNumber(Double(scale), roll: roll)
+                    Text(verbatim: "x")
+                }
+                .font(.system(size: 13))
                 .foregroundStyle(soft)
-                .contentTransition(.numericText(value: Double(labels.pixels)))
+            }
+            HStack(spacing: 0) {
+                Text(verbatim: "· ")
+                Text(verbatim: "\(pixels)")
+                    .previewNumber(Double(pixels), roll: roll)
+                Text(verbatim: " px")
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(soft)
         }
         .fixedSize()
-        .boardChip(k, bare: labels.cards)
+        .boardChip(bare: bare)
+        .accessibilityElement(children: .combine)
     }
 }
 
 /// A Clear or Tinted board's ⓘ: the note on solid backdrops, while the pointer rests on it, or clicked (until a
 /// click elsewhere). (The canvas's tooltip came up only until the first click in the canvas, which picks sizes.)
 private struct SolidBackdropNote: View {
-    let k: CGFloat
     let ink: Color
     let bare: Bool
     @State private var shown = false
@@ -2091,9 +2730,9 @@ private struct SolidBackdropNote: View {
             shown = pinned || hovering
         } label: {
             Image(systemName: "info")
-                .font(.system(size: 12 * k, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(ink)
-                .frame(width: BoardHeader.info * k, height: BoardHeader.info * k)
+                .frame(width: BoardHeader.info, height: BoardHeader.info)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -2119,23 +2758,16 @@ private struct SolidBackdropNote: View {
     }
 }
 
-/// A waterfall's labels, each where its size's cell is (moving there, and rolling to its number, when the boards
-/// change): white glass, the size in the large place on the accent colour; on a card bare.
+/// A waterfall's labels at 1×: white glass, the size in the large place on the accent colour; on a card bare.
 struct BoardPills: View {
-    @ObservedObject var labels: BoardLabels
+    let model: BoardPillsModel
 
     var body: some View {
-        let k = labels.k, bare = labels.cards, light = bare && labels.dark
+        let bare = model.cards, light = bare && model.dark, width = model.pillWidth
         ZStack(alignment: .topLeading) {
-            ForEach(labels.pills) { p in
-                Text(PreviewLayout.points(p.points, unit: false))
-                    .font(.system(size: 11 * k, weight: p.selected ? .semibold : .medium).monospacedDigit())
-                    .foregroundStyle(p.selected ? Color.white : light ? Color.white.opacity(0.72) : Color.black.opacity(0.62))
-                    .contentTransition(.numericText(value: p.points))
-                    .frame(width: labels.pillWidth, height: PreviewLayout.labelHeight * k)
-                    .background { if bare && p.selected { Capsule().fill(Color.accentColor) } }
-                    .glassEffect(bare ? .identity : .regular.tint(p.selected ? Color.accentColor : Color.white.opacity(0.62)), in: .capsule)
-                    .position(x: labels.inset + p.x, y: labels.insetY + p.y + PreviewLayout.labelHeight * k / 2)
+            ForEach(model.pills) { p in
+                BoardPillChip(points: p.points, selected: p.selected, width: width, roll: model.rollDigits, bare: bare, light: light)
+                    .position(x: 40 + p.x, y: 10 + p.y + PreviewLayout.labelHeight / 2)
                     .transition(.opacity)
             }
         }
@@ -2144,20 +2776,83 @@ struct BoardPills: View {
     }
 }
 
+private struct BoardPillChip: View {
+    let points: Double
+    let selected: Bool
+    let width: CGFloat
+    let roll: Bool
+    let bare: Bool
+    let light: Bool
+
+    var body: some View {
+        Text(verbatim: PreviewLayout.points(points, unit: false))
+            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? Color.white : light ? Color.white.opacity(0.72) : Color.black.opacity(0.62))
+            .previewNumber(points, roll: roll)
+            .fixedSize()
+            .frame(width: width, height: PreviewLayout.labelHeight)
+            .background { if bare && selected { Capsule().fill(Color.accentColor) } }
+            .glassEffect(bare ? .identity : .regular.tint(selected ? Color.accentColor : Color.white.opacity(0.62)), in: .capsule)
+    }
+}
+
 struct PreviewGridView: NSViewRepresentable {
     let store: Store
-    let settings: PreviewSettings
+    @ObservedObject var visibility: Snapshot<Bool>
+    @ObservedObject var toolbar: Snapshot<ToolbarState>
 
-    func makeNSView(context: Context) -> PreviewCanvasNSView {
-        let v = PreviewCanvasNSView(store: store, settings: settings)
-        store.previewCanvas = v
-        return v
+    final class Mount: NSView {
+        private var canvas: PreviewCanvasNSView?
+        private var active = false
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { active ? super.hitTest(point) : nil }
+
+        func update(store: Store, visible: Bool, prepare: Bool) {
+            if active && !visible { clear() }
+            guard visible || prepare else { clear(); return }
+            if canvas == nil {
+                let view = PreviewCanvasNSView(store: store, settings: store.previewSettings)
+                view.frame = bounds
+                view.autoresizingMask = [.width, .height]
+                canvas = view
+                addSubview(view)
+                if !visible { view.schedulePreparation() }
+            }
+            if visible && !active {
+                active = true
+                canvas?.activate()
+            }
+        }
+
+        func clear() {
+            if active { canvas?.detach() }
+            active = false
+            canvas?.removeFromSuperview()
+            canvas = nil
+        }
     }
 
-    func updateNSView(_ nsView: PreviewCanvasNSView, context: Context) {}
+    func makeNSView(context: Context) -> Mount { Mount() }
 
-    static func dismantleNSView(_ nsView: PreviewCanvasNSView, coordinator: ()) {
-        nsView.detach()
+    func updateNSView(_ mount: Mount, context: Context) {
+        let settings = store.previewSettings
+        let prepare = !toolbar.value.platforms.isEmpty && settings.compare && settings.appearances.count > 1
+        mount.update(store: store, visible: visibility.value, prepare: prepare)
+    }
+
+    static func dismantleNSView(_ mount: Mount, coordinator: ()) { mount.clear() }
+}
+
+/// The intrinsic size of a segmented control is independent of the proposal.
+/// Cache it for this layout pass so the blur/scale transition can query the bar's
+/// geometry without running AppKit's constraint solver for every proposal.
+private struct SegmentLayout: Layout {
+    func makeCache(subviews: Subviews) -> CGSize { subviews[0].sizeThatFits(.unspecified) }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout CGSize) -> CGSize { cache }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout CGSize) {
+        subviews[0].place(at: bounds.origin, proposal: .unspecified)
     }
 }
 
@@ -2173,12 +2868,13 @@ struct PreviewControls: View {
         let appearances = settings.compare ? Self.summary(settings.appearances) : "Current Appearance"
         HStack(spacing: 12) {
             if devices.count > 1 {
-                Picker("Device", selection: Binding(get: { device }, set: { settings.device = $0; settings.hero = nil })) {
-                    ForEach(devices) { Text($0.title).tag($0) }
+                SegmentLayout {
+                    Picker("Device", selection: Binding(get: { device }, set: { settings.device = $0; settings.hero = nil })) {
+                        ForEach(devices) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
                 // (Gone before the others slide over it; back once they have made room.)
                 .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.22)),
                                         removal: .opacity.animation(.easeOut(duration: 0.08))))
@@ -2195,7 +2891,7 @@ struct PreviewControls: View {
                 // changed length).
                 HStack(spacing: 0) {
                     ZStack(alignment: .trailing) {
-                        ForEach(Self.sizeLabels, id: \.self) { Text(verbatim: $0).hidden() }
+                        Text(verbatim: Self.widestSizeLabel).hidden()
                         Text(verbatim: PreviewLayout.points(hero, unit: false))
                             .contentTransition(.numericText(value: hero))
                             .animation(.smooth(duration: 0.3), value: hero)
@@ -2206,8 +2902,9 @@ struct PreviewControls: View {
             }
             .help("Size shown large")
             // (AppKit's: a segment of SwiftUI's segmented picker cannot be dimmed.)
-            ScaleSegments(scales: [1, 2, 3], enabled: Set(device.scales), selected: scale) { settings.scale = $0 }
-            .fixedSize()
+            SegmentLayout {
+                ScaleSegments(scales: [1, 2, 3], enabled: Set(device.scales), selected: scale) { settings.scale = $0 }
+            }
             // (A menu of our own too: its title morphs into the next, the bar's glass stretching or shrinking with it.)
             PopUpMenuButton(items: {
                 let settings = settings
@@ -2243,8 +2940,12 @@ struct PreviewControls: View {
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: appearances)
     }
 
-    /// Every device's sizes as the size menu shows them: its title as wide as the widest.
-    private static let sizeLabels = Array(Set([PreviewDevice.mac, .iPhone, .iPad, .watch].flatMap(\.sizes).map { PreviewLayout.points($0, unit: false) })).sorted()
+    /// The widest size string across every device: keeps the size menu's title at one width without 33 hidden Text views.
+    private static let widestSizeLabel: String = {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        let labels = Set([PreviewDevice.mac, .iPhone, .iPad, .watch].flatMap(\.sizes).map { PreviewLayout.points($0, unit: false) })
+        return labels.max { ($0 as NSString).size(withAttributes: [.font: font]).width < ($1 as NSString).size(withAttributes: [.font: font]).width } ?? "83.5"
+    }()
 
     /// The appearances chosen, for the menu's title: all, light or dark ones, one or two by name, or how many.
     private static func summary(_ chosen: Set<Appearance>) -> String {

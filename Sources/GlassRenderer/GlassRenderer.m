@@ -457,23 +457,46 @@ static inline void *GRField(id object, Ivar ivar) { return (char *)(__bridge voi
     return scene.backdrop && !scene.fullBleed && scene.icon && scene.mode != GRModeColor && ![self liveProblem];
 }
 
+static void GRAppendColor(NSMutableString *k, CGColorRef color) {
+    if (!color) { [k appendString:@"-"]; return; }
+    CFStringRef space = CGColorSpaceGetName(CGColorGetColorSpace(color));
+    [k appendFormat:@"%@:", space ? (__bridge NSString *)space : @"?"];
+    size_t n = CGColorGetNumberOfComponents(color);
+    const CGFloat *c = CGColorGetComponents(color);
+    for (size_t i = 0; i < n; i++) [k appendFormat:i ? @",%.5f" : @"%.5f", c ? c[i] : 0];
+}
+
+static void GRAppendColors(NSMutableString *k, NSArray *colors) {
+    if (!colors.count) { [k appendString:@"-"]; return; }
+    [k appendString:@"["];
+    for (NSUInteger i = 0; i < colors.count; i++) {
+        if (i) [k appendString:@";"];
+        GRAppendColor(k, (__bridge CGColorRef)colors[i]);
+    }
+    [k appendString:@"]"];
+}
+
 /// Everything the icon layer's picture depends on (not the backdrop). Images by identity: the cache keeps them alive,
 /// so an address is not reused while it is a key.
 static NSString *GRSceneKey(GRScene *scene, NSMutableArray *images) {
     NSMutableString *k = [NSMutableString stringWithFormat:@"%.0fx%.0f m%ld d%d s%ld g%ld c%ld a%.6f i%.6f",
         scene.pixelSize.width, scene.pixelSize.height, (long)scene.mode, scene.dark, (long)scene.steps,
         (long)scene.designGeneration, (long)scene.deviceClass, scene.lightAngle, scene.lightIntensity];
-    if (scene.tintColor) [k appendFormat:@" t%@", (__bridge id)scene.tintColor];
+    if (scene.tintColor) { [k appendString:@" t"]; GRAppendColor(k, scene.tintColor); }
+    if (scene.plateColors.count) { [k appendFormat:@" p%d", scene.plateSolid]; GRAppendColors(k, scene.plateColors); }
     if (scene.shadowInset > 0) [k appendFormat:@" sh%.4f", scene.shadowInset];
-    if (scene.compositingSpace) [k appendFormat:@" cs%@", CFBridgingRelease(CGColorSpaceCopyName(scene.compositingSpace)) ?: @"?"];
+    if (scene.compositingSpace) [k appendFormat:@" cs%@", (__bridge NSString *)CGColorSpaceGetName(scene.compositingSpace) ?: @"?"];
     for (GRGroup *g in scene.groups) {
         [k appendFormat:@" [%d %d %ld %.4f %.4f %.4f %.4f %.4f %.4f %d %d %ld",
             g.glass, g.specular, (long)g.shadowStyle, g.shadowOpacity, g.translucency, g.blur, g.refractionHeight,
             g.refractionStrength, g.opacity, g.blendMode, g.individualLighting, (long)g.specularPlacement];
         for (GRLayer *l in g.layers) {
-            [k appendFormat:@" (%p v%lu %@ %.4f %d %d %@ %@ %@ %@ %@)", l.image, (unsigned long)l.imageVersion, NSStringFromRect(l.frame), l.opacity, l.glass, l.blendMode,
-                l.svgURL.path, l.fillColor ? (__bridge id)l.fillColor : @"-", l.gradientColors ?: @"-",
-                NSStringFromPoint(l.gradientStart), NSStringFromPoint(l.gradientEnd)];
+            [k appendFormat:@" (%p v%lu %@ %.4f %d %d %@ ", l.image, (unsigned long)l.imageVersion, NSStringFromRect(l.frame), l.opacity, l.glass, l.blendMode,
+                l.svgURL.path ?: @"-"];
+            GRAppendColor(k, l.fillColor);
+            [k appendString:@" "];
+            GRAppendColors(k, l.gradientColors);
+            [k appendFormat:@" %@ %@)", NSStringFromPoint(l.gradientStart), NSStringFromPoint(l.gradientEnd)];
             if (l.image) [images addObject:(__bridge id)l.image];
         }
         [k appendString:@"]"];
@@ -499,8 +522,8 @@ static GRLiveIcon *GRLiveTake(NSString *key) {
     [gLiveLock unlock];
     return found;
 }
-/// Back into the cache, first; the oldest go beyond eight icons or 384 MB of textures (a supersampled 3072 px frame is
-/// 75 MB).
+/// Back into the cache, first; the oldest go beyond 32 icons or 384 MB of textures (a supersampled 3072 px frame is
+/// 75 MB; the preview's All Appearances holds small hero and waterfall tiles together).
 static void GRLivePut(GRLiveIcon *entry) {
     GRLiveCacheSetUp();
     [gLiveLock lock];
@@ -508,7 +531,7 @@ static void GRLivePut(GRLiveIcon *entry) {
     size_t bytes = 0;
     for (NSUInteger i = 0; i < gLiveCache.count; i++) {
         bytes += gLiveCache[i].buffer.length;
-        if (i > 0 && (i >= 8 || bytes > ((size_t)384 << 20))) { [gLiveCache removeObjectsInRange:NSMakeRange(i, gLiveCache.count - i)]; break; }
+        if (i > 0 && (i >= 32 || bytes > ((size_t)384 << 20))) { [gLiveCache removeObjectsInRange:NSMakeRange(i, gLiveCache.count - i)]; break; }
     }
     [gLiveLock unlock];
 }
@@ -518,13 +541,8 @@ static void GRStopAnimations(CALayer *layer) {
     for (CALayer *sub in layer.sublayers) GRStopAnimations(sub);
 }
 
-/// The plate over this scene's backdrop, then two frames into the texture, read the right way up.
-+ (CGImageRef)drawLive:(GRLiveIcon *)entry scene:(GRScene *)scene CF_RETURNS_RETAINED {
-    CFAbsoluteTime l0 = CFAbsoluteTimeGetCurrent(), l1, l2;
-    size_t w = entry.width, h = entry.height;
-    CGRect canvas = CGRectMake(0, 0, w, h);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
+static void GRConfigureLivePlate(GRLiveIcon *entry, GRScene *scene) {
+    CGRect canvas = CGRectMake(0, 0, entry.width, entry.height);
     CALayer *plate = entry.plate;
     CGRect reach = CGRectIsEmpty(scene.backdropRect) ? canvas : scene.backdropRect;
     plate.frame = reach;
@@ -541,12 +559,45 @@ static void GRStopAnimations(CALayer *layer) {
     // place with an implicit animation (measured: 1700 pixels of a pan step still in between after two frames).
     [plate layoutIfNeeded];
     GRStopAnimations(plate);
-    for (CALayer *sub in plate.sublayers) [sub setNeedsDisplay];
+    for (CALayer *sub in plate.sublayers) {
+        if ([sub respondsToSelector:@selector(setNeedsSynchronousUpdate:)]) [(id)sub setNeedsSynchronousUpdate:YES];
+        [sub setNeedsDisplay];
+    }
+}
+
+static CGImageRef GRReadLiveImage(GRLiveIcon *entry) CF_RETURNS_RETAINED {
+    size_t w = entry.width, h = entry.height, out = w * 8, row = entry.row;
+    CFMutableDataRef data = CFDataCreateMutable(NULL, out * h);
+    CFDataSetLength(data, out * h);
+    UInt8 *bytes = CFDataGetMutableBytePtr(data);
+    const UInt8 *texels = entry.buffer.contents;
+    // The texture's first row is the bottom of the layer tree.
+    if (h >= 64) {
+        dispatch_apply(h, DISPATCH_APPLY_AUTO, ^(size_t y) { memcpy(bytes + (h - 1 - y) * out, texels + y * row, out); });
+    } else {
+        for (size_t y = 0; y < h; y++) memcpy(bytes + (h - 1 - y) * out, texels + y * row, out);
+    }
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    CGImageRef result = CGImageCreate(w, h, 16, 64, out, entry.space,
+                                      kCGImageAlphaPremultipliedLast | kCGBitmapFloatComponents | kCGBitmapByteOrder16Little,
+                                      provider, NULL, false, kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    CFRelease(data);
+    return result;
+}
+
+/// The plate over this scene's backdrop, drawn into the texture, read the right way up. New layers take two frames so
+/// RenderBox fills every image queue; a kept icon whose plate updates synchronously needs only one.
++ (CGImageRef)drawLive:(GRLiveIcon *)entry scene:(GRScene *)scene passes:(int)passes CF_RETURNS_RETAINED {
+    CFAbsoluteTime l0 = CFAbsoluteTimeGetCurrent(), l1 = l0, l2;
+    size_t w = entry.width, h = entry.height;
+    CGRect canvas = CGRectMake(0, 0, w, h);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    GRConfigureLivePlate(entry, scene);
     [CATransaction commit];
     CFAbsoluteTime lc = CFAbsoluteTimeGetCurrent(), lf = 0, lr = 0;
-    // Two frames: in the first the layers draw their content (RenderBox fills its image queues); measured, a single
-    // frame of new layers comes out empty, the second has everything.
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; pass < passes; pass++) {
         // CARenderer draws over what the texture holds: cleared first, or the icon's soft edge built up frame by frame.
         id<MTLCommandBuffer> clear = [gQueue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [clear blitCommandEncoder];
@@ -566,33 +617,93 @@ static void GRStopAnimations(CALayer *layer) {
         if (pass == 0) l1 = CFAbsoluteTimeGetCurrent();
     }
     l2 = CFAbsoluteTimeGetCurrent();
-    size_t out = w * 8, row = entry.row;
-    CFMutableDataRef data = CFDataCreateMutable(NULL, out * h);
-    CFDataSetLength(data, out * h);
-    UInt8 *bytes = CFDataGetMutableBytePtr(data);
-    const UInt8 *texels = entry.buffer.contents;
-    // The texture's first row is the bottom of the layer tree.
-    dispatch_apply(h, DISPATCH_APPLY_AUTO, ^(size_t y) { memcpy(bytes + (h - 1 - y) * out, texels + y * row, out); });
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-    CGImageRef result = CGImageCreate(w, h, 16, 64, out, entry.space,
-                                      kCGImageAlphaPremultipliedLast | kCGBitmapFloatComponents | kCGBitmapByteOrder16Little,
-                                      provider, NULL, false, kCGRenderingIntentDefault);
-    CGDataProviderRelease(provider);
-    CFRelease(data);
-    if (getenv("VITRO_LIVELOG")) NSLog(@"live %zux%zu: frame 1 %.1f (layout %.1f, flush %.1f, render %.1f, gpu %.1f), frame 2 %.1f, read %.1f ms", w, h,
+    CGImageRef result = GRReadLiveImage(entry);
+    if (getenv("VITRO_LIVELOG")) NSLog(@"live %zux%zu (%dp): frame 1 %.1f (layout %.1f, flush %.1f, render %.1f, gpu %.1f), rest %.1f, read %.1f ms", w, h, passes,
                                        (l1 - l0) * 1000, (lc - l0) * 1000, (lf - lc) * 1000, (lr - lf) * 1000, (l1 - lr) * 1000,
                                        (l2 - l1) * 1000, (CFAbsoluteTimeGetCurrent() - l2) * 1000);
     return result;
 }
 
-/// The same icon as a recent render on this thread, over this scene's backdrop: no finalization, and only the plate
-/// draws again (panning and zooming over a picture).
+/// The same icon as a recent render, over this scene's backdrop: no finalization, and only the plate draws again.
 + (CGImageRef)renderLiveAgain:(GRScene *)scene CF_RETURNS_RETAINED {
     GRLiveIcon *entry = GRLiveTake(GRSceneKey(scene, [NSMutableArray array]));
     if (!entry) return NULL;
-    CGImageRef image = [self drawLive:entry scene:scene];
+    static BOOL twoPass;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ twoPass = getenv("VITRO_LIVE2PASS") != NULL; });
+    CGImageRef image = [self drawLive:entry scene:scene passes:twoPass ? 2 : 1];
     GRLivePut(entry);
     return image;
+}
+
++ (NSArray *)renderScenes:(NSArray<GRScene *> *)scenes {
+    NSUInteger count = scenes.count;
+    if (count == 0) return @[];
+    NSMutableArray *results = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; i++) [results addObject:[NSNull null]];
+    NSMutableArray<GRLiveIcon *> *entries = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<GRScene *> *liveScenes = [NSMutableArray arrayWithCapacity:count];
+    NSMutableIndexSet *liveIndices = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < count; i++) {
+        GRScene *scene = scenes[i];
+        if ([self drawsLive:scene]) {
+            GRLiveIcon *entry = GRLiveTake(GRSceneKey(scene, [NSMutableArray array]));
+            if (entry) {
+                [entries addObject:entry];
+                [liveScenes addObject:scene];
+                [liveIndices addIndex:i];
+                continue;
+            }
+        }
+        CGImageRef single = [self renderScene:scene finalizeMs:NULL renderMs:NULL];
+        if (single) { results[i] = (__bridge_transfer id)single; }
+    }
+    if (entries.count > 0) {
+        static BOOL twoPass;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ twoPass = getenv("VITRO_LIVE2PASS") != NULL; });
+        int passes = twoPass ? 2 : 1;
+        CFAbsoluteTime l0 = CFAbsoluteTimeGetCurrent();
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        for (NSUInteger j = 0; j < entries.count; j++) GRConfigureLivePlate(entries[j], liveScenes[j]);
+        [CATransaction commit];
+        CFAbsoluteTime lc = CFAbsoluteTimeGetCurrent(), lf = 0, lr = 0, l1 = 0;
+        for (int pass = 0; pass < passes; pass++) {
+            id<MTLCommandBuffer> clear = [gQueue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [clear blitCommandEncoder];
+            for (GRLiveIcon *entry in entries) [blit fillBuffer:entry.buffer range:NSMakeRange(0, entry.buffer.length) value:0];
+            [blit endEncoding];
+            [clear commit];
+            [CATransaction flush];
+            if (pass == 0) lf = CFAbsoluteTimeGetCurrent();
+            CFTimeInterval now = CACurrentMediaTime();
+            for (GRLiveIcon *entry in entries) {
+                [entry.renderer beginFrameAtTime:now timeStamp:NULL];
+                [entry.renderer addUpdateRect:CGRectMake(0, 0, entry.width, entry.height)];
+                [entry.renderer render];
+                [entry.renderer endFrame];
+            }
+            if (pass == 0) lr = CFAbsoluteTimeGetCurrent();
+            id<MTLCommandBuffer> fence = [gQueue commandBuffer];
+            [fence commit];
+            [fence waitUntilCompleted];
+            if (pass == 0) l1 = CFAbsoluteTimeGetCurrent();
+        }
+        __block NSUInteger j = 0;
+        [liveIndices enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            GRLiveIcon *entry = entries[j++];
+            CGImageRef image = GRReadLiveImage(entry);
+            if (image) results[idx] = (__bridge_transfer id)image;
+            GRLivePut(entry);
+        }];
+        if (getenv("VITRO_LIVELOG")) {
+            NSLog(@"live batch %lu (%dp): %.1f ms (layout %.1f, flush %.1f, render %.1f, gpu %.1f, read %.1f)",
+                  (unsigned long)entries.count, passes, (CFAbsoluteTimeGetCurrent() - l0) * 1000,
+                  (lc - l0) * 1000, (lf - lc) * 1000, (lr - lf) * 1000, (l1 - lr) * 1000, (CFAbsoluteTimeGetCurrent() - l1) * 1000);
+        }
+    }
+    return results;
 }
 
 static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configuration) CF_RETURNS_RETAINED;
@@ -657,7 +768,7 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
     entry.renderer.layer = root;
     entry.renderer.bounds = canvas;
 
-    CGImageRef image = [self drawLive:entry scene:scene];
+    CGImageRef image = [self drawLive:entry scene:scene passes:2];
     GRLivePut(entry);   // the scene, a fade's second render, a crossing variant, the still frame, the exploded view's plate…
     return image;
 }
@@ -679,7 +790,7 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
     if (!mask) return NULL;
     CGImageRetain(mask);
     [lock lock];
-    if (masks.count > 8) [masks removeAllObjects];
+    if (masks.count > 64) [masks removeAllObjects];
     masks[key] = (__bridge id)mask;
     [lock unlock];
     return mask;
@@ -766,6 +877,7 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
 @interface GRLiveTile ()
 @property (nonatomic, strong) CALayer *root, *plate;
 @property (nonatomic) CGFloat points;
+@property (nonatomic) BOOL movingThumbnail;
 @end
 
 @implementation GRLiveTile
@@ -823,13 +935,19 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
 - (CALayer *)layer { return self.root; }
 
 - (void)setBackdrop:(CGImageRef)picture rect:(CGRect)rect {
+    [self setBackdrop:picture rect:rect movingThumbnail:NO];
+}
+
+- (void)setBackdrop:(CGImageRef)picture rect:(CGRect)rect movingThumbnail:(BOOL)movingThumbnail {
+    CALayer *plate = self.plate;
+    CGImageRef *held = GRField(plate, gChicletImageIvar);
+    if (*held == picture && CGRectEqualToRect(plate.frame, rect) && self.movingThumbnail == movingThumbnail) return;
+    self.movingThumbnail = movingThumbnail;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    CALayer *plate = self.plate;
     plate.frame = rect;
     CGRect chiclet = CGRectMake(-rect.origin.x, -rect.origin.y, self.points, self.points);
     memcpy(GRField(plate, gChicletRectIvar), &chiclet, sizeof chiclet);
-    CGImageRef *held = GRField(plate, gChicletImageIvar);
     if (*held != picture) {
         CGImageRef old = *held;
         *held = CGImageRetain(picture);
@@ -842,7 +960,7 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
     static dispatch_once_t once;
     dispatch_once(&once, ^{ async = getenv("VITRO_ASYNCPLATE") != NULL; });
     for (CALayer *sub in plate.sublayers) {
-        sub.contentsScale = plate.contentsScale;
+        sub.contentsScale = movingThumbnail ? 1 : plate.contentsScale;
         // The plate is a RenderBox layer drawing into an image queue, which the window server shows when the image is
         // ready: without this, the new picture came a frame after the layers moved in some frames (the glass a
         // frame behind the backdrop). Synchronous: drawn with this transaction.

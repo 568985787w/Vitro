@@ -1288,6 +1288,7 @@ enum SelfTest {
         if arguments.contains("--dispersioncheck") { runDispersionCheck(); return true }
         if arguments.contains("--reusecheck") { runReuseCheck(); return true }
         if arguments.contains("--glassbench") { runGlassBench(); return true }
+        if arguments.contains("--previewcheck") { runPreviewCheck(); return true }
         if arguments.contains("--shadowcheck") { runShadowCheck(); return true }
         if arguments.contains("--residualcheck") { runResidualCheck(); return true }
         if arguments.contains("--iconedit") { runIconEdit(); return true }

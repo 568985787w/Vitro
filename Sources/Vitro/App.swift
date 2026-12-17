@@ -322,9 +322,7 @@ struct ContentView: View {
                     ExplodedView(store: store)
                         .transition(.opacity.animation(.easeOut(duration: 0.15)))
                 }
-                if store.previewGrid {
-                    PreviewGridView(store: store, settings: store.previewSettings)   // fades its own background in
-                }
+                PreviewGridView(store: store, visibility: store.previewVisibility, toolbar: store.toolbarState)
             }
                 .ignoresSafeArea()
                 .overlay(alignment: .bottom) {
@@ -337,16 +335,20 @@ struct ContentView: View {
                     // Comes out of a blur, growing a little, and goes back into it. (Not a GlassEffectContainer's
                     // materialize: with the bar's segmented controls in it, AppKit's constraint passes came round again
                     // and again until the window gave up: about one entry in two crashed, or the bar never showed.)
-                    if store.previewBar {
-                        PreviewControls(store: store, settings: store.previewSettings, state: store.toolbarState)
-                            .transition(.blurReplace.combined(with: .scale(0.94, anchor: .top)))
-                            .padding(.top, 10)
+                    PreviewVisibility(state: store.previewBar) { visible in
+                        if visible {
+                            PreviewControls(store: store, settings: store.previewSettings, state: store.toolbarState)
+                                .transition(.blurReplace.combined(with: .scale(0.94, anchor: .top)))
+                                .padding(.top, 10)
+                        }
                     }
                 }
                 .overlay(alignment: .bottom) {   // the canvas's movie (between the platform and appearance switchers)
-                    if !store.exploded && !store.previewGrid {
-                        CanvasVideoBar(video: store.video, backdrop: store.backdropVideo)
-                            .padding(.bottom, 16)
+                    PreviewVisibility(state: store.previewVisibility) { visible in
+                        if !visible && !store.exploded {
+                            CanvasVideoBar(video: store.video, backdrop: store.backdropVideo)
+                                .padding(.bottom, 16)
+                        }
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
@@ -361,6 +363,14 @@ struct ContentView: View {
                 }
         }
     }
+}
+
+/// Subscribe only the affected control or overlay to its presentation state.
+private struct PreviewVisibility<Content: View>: View {
+    @ObservedObject var state: Snapshot<Bool>
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View { content(state.value) }
 }
 
 /// Middle-area toolbar in Icon Composer's order: Effects, (this tool's light wheel), background, preview
@@ -405,12 +415,14 @@ struct CanvasToolbar: ToolbarContent {
             .help("Show layers in 3D")
         }
         ToolbarItem {
-            Toggle(isOn: Binding(get: { store.previewGrid }, set: { _ in store.togglePreviewGrid() })) {
-                Label("Preview", systemImage: "square.grid.3x3.square")
+            PreviewVisibility(state: store.previewVisibility) { visible in
+                Toggle(isOn: Binding(get: { visible }, set: { _ in store.togglePreviewGrid() })) {
+                    Label("Preview", systemImage: "square.grid.3x3.square")
+                }
+                .toggleStyle(.button)
+                .disabled(!store.isIcon)
+                .help("Show all appearances at actual size")
             }
-            .toggleStyle(.button)
-            .disabled(!store.isIcon)
-            .help("Show all appearances at actual size")
         }
         ToolbarSpacer(.fixed)
         ToolbarItem {
@@ -420,7 +432,9 @@ struct CanvasToolbar: ToolbarContent {
                 } label: {
                     // The preview's zoom while it is up (the preview had a zoom menu of its own, the canvas's hidden under it
                     // still zoomed by this one).
-                    if store.previewGrid { PreviewZoomLabel(readout: store.previewSettings.zoomReadout) } else { ZoomLabel(state: store.zoomState) }
+                    PreviewVisibility(state: store.previewVisibility) { visible in
+                        if visible { PreviewZoomLabel(readout: store.previewSettings.zoomReadout) } else { ZoomLabel(state: store.zoomState) }
+                    }
                 }
                 .menuIndicator(.hidden)
                 .help("Change zoom level")

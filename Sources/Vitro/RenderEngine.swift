@@ -612,13 +612,19 @@ final class RenderEngine {
     /// nil when the scene is not exactly what one render of it draws (crossings, a fade Vitro blends): the system's
     /// layers would leave that out.
     func liveTile(_ document: SceneDocument, points: Double, scale: Double) -> (tile: GRLiveTile, inset: Double)? {
+        capturedScene(document, scale: points * scale / document.previewCanvas.width)
+            .flatMap { GRLiveTile(scene: $0, points: points) }.map { ($0, 0) }
+    }
+
+    /// The `GRScene` for `document` at `scale` when one render draws it as is (nil when crossings or a blended fade need
+    /// several passes, or `renderLending` / `renderDispersed` combines renders).
+    func capturedScene(_ document: SceneDocument, scale: Double) -> GRScene? {
+        guard !document.lends27Refraction, Self.dispersing(document).isEmpty else { return nil }
         var scene: GRScene?
         sceneCapture = { captured, exact in if exact { scene = captured } }
         defer { sceneCapture = nil }
-        // The whole canvas in `points`: a watch icon's is its 1088 pt canvas, the whole circle (ictool's 1024 px watch
-        // export is that canvas scaled down, not the 1024 pt artwork cut out).
-        _ = render(document, scale: points * scale / document.previewCanvas.width, cached: true)
-        return scene.flatMap { GRLiveTile(scene: $0, points: points) }.map { ($0, 0) }
+        _ = render(document, scale: scale, cached: true)
+        return scene
     }
 
     /// What an exploded-view plane has behind it, drawn again in place each frame by whoever uses this engine.
@@ -1262,10 +1268,19 @@ final class RenderEngine {
         return iconBackdrop
     }
 
+    /// Reuse the icon's captured layers on the serial preview queue. Only the
+    /// plate and its sampling rectangle change during a pan or pinch.
+    func updateBackdrop(_ b: IconBackdrop, on scene: GRScene, canvasWidth: Double, reuseWallpaper: Bool = false) {
+        // Each pan supplies a different short-lived crop. The canvas's
+        // asynchronous wallpaper scale cache would never reuse it.
+        (scene.backdrop, scene.backdropRect) = backdropImage(b, canvasWidth: canvasWidth, pixelSize: scene.pixelSize, allowCrop: reuseWallpaper)
+        scene.compositingSpace = b.space
+    }
+
     /// The backdrop behind the canvas and a margin around it (the plate's edges refract what lies just outside), in
     /// render pixels; kept while neither it nor the size changes.
-    private func backdropImage(_ b: IconBackdrop, document: SceneDocument, pixelSize: CGSize, allowCrop: Bool = true) -> (CGImage, CGRect) {
-        let k = pixelSize.width / max(document.canvasWidth, 1)   // render pixels per canvas unit
+    private func backdropImage(_ b: IconBackdrop, canvasWidth: Double, pixelSize: CGSize, allowCrop: Bool = true) -> (CGImage, CGRect) {
+        let k = pixelSize.width / max(canvasWidth, 1)   // render pixels per canvas unit
         let margin = (0.08 * min(pixelSize.width, pixelSize.height)).rounded()
         let reach = CGRect(origin: .zero, size: pixelSize).insetBy(dx: -margin, dy: -margin)
         if let d = drawnBackdrop, d.backdrop == b, d.reach == reach, d.size == pixelSize { return (d.image, reach) }
@@ -1276,7 +1291,7 @@ final class RenderEngine {
         }
         if allowCrop, let picture = b.picture, b.checker == nil, let cut = croppedPicture(picture, b, k: k, margin: margin, reach: reach) {
             if LaunchEnvironment.values["VITRO_CROPCHECK"] != nil {   // the crop against the reach drawn as before
-                let drawn = backdropImage(b, document: document, pixelSize: pixelSize, allowCrop: false).0
+                let drawn = backdropImage(b, canvasWidth: canvasWidth, pixelSize: pixelSize, allowCrop: false).0
                 print(String(format: "crop check %d×%d: mean |Δ| %.2f levels, max %d", cut.width, cut.height, Self.meanDiff(cut, drawn).mean, Self.meanDiff(cut, drawn).max))
             }
             drawnBackdrop = (b, reach, pixelSize, cut)
@@ -1408,9 +1423,8 @@ final class RenderEngine {
         scene.shadowInset = document.icon != nil ? shadowInset : 0
         if let b = liveBackdrop(document) {
             let t0 = CFAbsoluteTimeGetCurrent()
-            (scene.backdrop, scene.backdropRect) = backdropImage(b, document: document, pixelSize: pixelSize)
+            updateBackdrop(b, on: scene, canvasWidth: document.canvasWidth, reuseWallpaper: true)
             if Self.backdropLog { print(String(format: "backdrop image %.1f ms (%.0f×%.0f)", (CFAbsoluteTimeGetCurrent() - t0) * 1000, scene.backdropRect.width, scene.backdropRect.height)) }
-            scene.compositingSpace = b.space
         }
         scene.fullBleed = fullBleed && document.appearance.isMono
         scene.steps = GRSteps(rawValue: document.steps & SceneDocument.Steps.renderer)

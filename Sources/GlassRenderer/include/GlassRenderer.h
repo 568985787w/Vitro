@@ -119,6 +119,8 @@ typedef NS_OPTIONS(NSInteger, GRSteps) {
 + (nullable CGImageRef)renderScene:(GRScene *)scene
                         finalizeMs:(nullable double *)finalizeMs
                           renderMs:(nullable double *)renderMs CF_RETURNS_RETAINED NS_SWIFT_NAME(render(_:finalizeMs:renderMs:));
+/// Renders several live-backdrop scenes together with one Core Animation flush and one GPU fence (NSNull where one fails).
++ (NSArray *)renderScenes:(NSArray<GRScene *> *)scenes NS_SWIFT_NAME(render(_:));
 /// Checks only: the 3D view's Clear/Tinted planes laid flat as its view lays them, drawn off screen with Core Animation:
 /// `background` filling the frame, `plate` over it, then a layer of black with the planes over it (in order),
 /// blended onto those with `filter`, the system's for the appearance (`clearIconBlendMode`, `screenBlendMode` in Tinted
@@ -140,6 +142,8 @@ typedef NS_OPTIONS(NSInteger, GRSteps) {
 @property (nonatomic, readonly) CALayer *layer;
 /// The picture behind the tile and where it lies, in the tile's points (reaching past the tile, for the plate's edges).
 - (void)setBackdrop:(CGImageRef)picture rect:(CGRect)rect;
+/// For strongly minified preview thumbnails only. The icon and mask keep their original resolution.
+- (void)setBackdrop:(CGImageRef)picture rect:(CGRect)rect movingThumbnail:(BOOL)movingThumbnail;
 @end
 
 /// Calls into SwiftUI's private, resilient API (arm64; SwiftCall.S). `fn` a setter of a value passed by address on a
