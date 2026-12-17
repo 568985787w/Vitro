@@ -1369,6 +1369,7 @@ final class PreviewCanvasNSView: NSView {
             p.pad = pad
             p.fallback = key.appearance.isMono
         case .live(let tile, let pad):
+            Self.uncut(tile.layer)   // (kept from a morph it left mid-way)
             put(tile.layer)
             p.image = nil
             p.surface = nil
@@ -1473,7 +1474,8 @@ final class PreviewCanvasNSView: NSView {
         plan = PreviewLayout(platform: store.document.platform, current: store.document.appearance, settings: settings, area: clearArea.size)
         let animate = animated && phase == .resting
         // (Rounded squares into circles or back: the large icons' outlines morph as their own come in.)
-        if (old.device == .watch) != (plan.device == .watch) { shapeMorphFrom = animate ? old.device == .watch : nil }
+        // Only for this change: kept, every later size swapped into the large place morphed a square into a square.
+        shapeMorphFrom = animate && (old.device == .watch) != (plan.device == .watch) ? old.device == .watch : nil
         // Changed again while gliding: from where everything is now.
         let time = CACurrentMediaTime()
         let before = Dictionary(old.tiles.map { ($0.key, worldNow($0, at: time)) }, uniquingKeysWith: { a, _ in a })
@@ -2058,20 +2060,39 @@ final class PreviewCanvasNSView: NSView {
 
     /// A watch icon's circle over its artwork (its canvas, 1088, over the others', 1024; the canvas's morph the same).
     private static let circleOverArt = 1088.0 / 1024
+    static let outlineName = "vitro.morphOutline"
+
+    /// Where the morph's outline goes: a live tile's layer is already cut to its icon's shape by its own mask (its
+    /// glass plate draws the backdrop it was handed, 8 % past the tile on each side), so the outline cuts that mask.
+    /// Put in its place, and taken away after, it left the plate's backdrop square showing around the icon, over the
+    /// tiles under it.
+    private static func outlineHost(_ layer: CALayer) -> CALayer {
+        if let own = layer.mask, own.name != outlineName { return own }
+        return layer
+    }
+
+    /// The morph's outline taken away, the tile's own mask (a live tile's) kept.
+    static func uncut(_ layer: CALayer) {
+        let host = outlineHost(layer)
+        if host.mask?.name == outlineName { host.mask = nil }
+    }
+
     /// A tile's layer in the morph: drawn so its artwork fills `art` (a circle's tile is its circle, 6 % past its
     /// artwork), and cut to the outline about the same centre, its corners a fraction of its side (four lines and
     /// four curves, a circle at a half).
-    private static func cut(_ layer: CALayer, points: Double, pad: Double, circle: Bool, outline o: (art: CGRect, side: CGFloat, radius: Double)) {
+    static func cut(_ layer: CALayer, points: Double, pad: Double, circle: Bool, outline o: (art: CGRect, side: CGFloat, radius: Double)) {
         let shape = o.art.width * (circle ? circleOverArt : 1), k = shape / points
         layer.position = CGPoint(x: o.art.midX - (points / 2 + pad) * k, y: o.art.midY - (points / 2 + pad) * k)
         layer.transform = CATransform3DMakeScale(k, k, 1)
-        let mask = layer.mask as? CAShapeLayer ?? {
+        let host = outlineHost(layer)
+        let mask = host.mask as? CAShapeLayer ?? {
             let m = CAShapeLayer()
+            m.name = outlineName
             m.fillColor = CGColor(gray: 0, alpha: 1)
-            layer.mask = m
+            host.mask = m
             return m
         }()
-        mask.frame = layer.bounds
+        mask.frame = host.bounds
         let side = o.side / k, mid = pad + points / 2
         let r = CGRect(x: mid - side / 2, y: mid - side / 2, width: side, height: side), radius = side * o.radius, c = radius * 0.5523
         let p = CGMutablePath()
@@ -2157,7 +2178,7 @@ final class PreviewCanvasNSView: NSView {
                 let u = Self.morphEase((time - m.start) / Self.shapeMorph)
                 if u >= 1 || !shows {
                     shapeMorphs[t.key] = nil
-                    p.layer.mask = nil
+                    Self.uncut(p.layer)
                 } else {
                     let toCircle = !m.fromCircle
                     func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * u }
@@ -2170,6 +2191,7 @@ final class PreviewCanvasNSView: NSView {
             if let l = leaving[t.key] {
                 let gone = morph == nil ? ease((time - l.start) / Self.crossfade) : outline == nil ? 1 : 0
                 if gone >= 1 || !shows {
+                    Self.uncut(l.layer)   // (a live tile's layer is kept, and may be shown again)
                     l.layer.removeFromSuperlayer()
                     leaving[t.key] = nil
                 } else {
