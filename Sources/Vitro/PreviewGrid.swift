@@ -2653,11 +2653,26 @@ private extension View {
             .contentTransition(roll ? .numericText(value: value) : .opacity)
     }
 
-    /// A label's capsule at 1×: white glass, or bare on a card.
+    /// A label’s capsule at 1×: light material, or bare on a card.
     func boardChip(bare: Bool) -> some View {
         padding(.horizontal, 11)
             .frame(height: 26)
-            .glassEffect(bare ? .identity : .regular.tint(.white.opacity(0.62)), in: .capsule)
+            .pillSurface(bare: bare, tint: .white.opacity(0.35), in: Capsule())
+    }
+}
+
+extension View {
+    /// What a label sits on over the backdrop: a light material, always light (white with black text, whatever the
+    /// system's appearance), under `tint`; bare on a card. (Liquid Glass here, one capsule per size label, made panning
+    /// the preview stutter: the watch's All Appearances had the most. A material pans smoothly.)
+    @ViewBuilder
+    func pillSurface<S: Shape>(bare: Bool, tint: Color, in shape: S) -> some View {
+        if bare {
+            self
+        } else {
+            background { shape.fill(tint) }
+                .background { shape.fill(.regularMaterial).environment(\.colorScheme, .light) }
+        }
     }
 }
 
@@ -2758,7 +2773,7 @@ private struct SolidBackdropNote: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(bare ? .identity : .regular.tint(.white.opacity(0.62)).interactive(), in: .circle)
+        .pillSurface(bare: bare, tint: .white.opacity(0.35), in: Circle())
         .onHover { inside in
             hovering = inside
             if inside {
@@ -2780,7 +2795,7 @@ private struct SolidBackdropNote: View {
     }
 }
 
-/// A waterfall's labels at 1×: white glass, the size in the large place on the accent colour; on a card bare.
+/// A waterfall’s labels at 1×: light material, the size in the large place on the accent colour; on a card bare.
 struct BoardPills: View {
     let model: BoardPillsModel
 
@@ -2814,7 +2829,7 @@ private struct BoardPillChip: View {
             .fixedSize()
             .frame(width: width, height: PreviewLayout.labelHeight)
             .background { if bare && selected { Capsule().fill(Color.accentColor) } }
-            .glassEffect(bare ? .identity : .regular.tint(selected ? Color.accentColor : Color.white.opacity(0.62)), in: .capsule)
+            .pillSurface(bare: bare, tint: selected ? Color.accentColor : Color.white.opacity(0.35), in: Capsule())
     }
 }
 
