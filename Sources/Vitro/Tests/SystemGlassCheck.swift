@@ -51,9 +51,9 @@ import SwiftUI
             try? "\(w.windowNumber)".write(toFile: dir + "/wid", atomically: true, encoding: .utf8)
             try? "".write(toFile: dir + "/stage-" + name, atomically: true, encoding: .utf8)
             let png = dir + "/" + name + ".png"
-            func poll() {
+            @MainActor func poll() {
                 if FileManager.default.fileExists(atPath: png + ".done") { next(load(png)); return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: poll)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { poll() }
             }
             poll()
         }
@@ -201,7 +201,7 @@ import SwiftUI
             let t = CFAbsoluteTimeGetCurrent()
             guard let image = OffscreenLayers.render(root, size: px, space: CGColorSpaceCreateExtended(space) ?? space) else { print("glassoffscreen: render failed"); exit(1) }
             print(String(format: "glassoffscreen: %d × %d in %.0f ms", image.width, image.height, (CFAbsoluteTimeGetCurrent() - t) * 1000))
-            Rasterizer.writePNG(image, to: URL(fileURLWithPath: dir + "/offscreen.png"))
+            _ = Rasterizer.writePNG(image, to: URL(fileURLWithPath: dir + "/offscreen.png"))
             if let a = load(dir + "/a.png") {
                 // Ours where the real capture has the window's content (under its title bar).
                 let ctx = CGContext(data: nil, width: a.width, height: a.height, bitsPerComponent: 8, bytesPerRow: 0,

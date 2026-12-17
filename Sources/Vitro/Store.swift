@@ -781,13 +781,14 @@ final class Store: ObservableObject {
         for g in systems where SimGlassID.isIOS(g.glassSettings.preset) {
             _ = SimGlass.client(for: g.glassSettings)
             if simObserver == nil {
-                simObserver = NotificationCenter.default.addObserver(forName: SimGlassClient.changed, object: nil, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.engine.forgetStack()
-                        self.lastSystemGlassRender = nil
-                        self.render()
-                    }
+                let refresh: @MainActor @Sendable () -> Void = { [weak self] in
+                    guard let self else { return }
+                    self.engine.forgetStack()
+                    self.lastSystemGlassRender = nil
+                    self.render()
+                }
+                simObserver = NotificationCenter.default.addObserver(forName: SimGlassClient.changed, object: nil, queue: .main) { _ in
+                    MainActor.assumeIsolated { refresh() }
                 }
             }
         }

@@ -30,7 +30,7 @@ import AppKit
         observers.append(NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { n in
             MainActor.assumeIsolated {
                 guard let menu = n.object as? NSMenu, installed[ObjectIdentifier(menu)] != nil else { return }
-                store.blendPreview = nil
+                Self.store?.blendPreview = nil
             }
         })
     }

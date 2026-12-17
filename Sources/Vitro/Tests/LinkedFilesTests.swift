@@ -103,7 +103,7 @@ extension SelfTest {
         // Saved with its parts, then the file gone.
         let partsFile = out.appendingPathComponent("Parts.icon")
         try? FileManager.default.removeItem(at: partsFile)
-        try? IconFile.write(store.document, to: partsFile)
+        _ = try? IconFile.write(store.document, to: partsFile)
         let reread = try? IconFile.read(partsFile)
         check(reread?.groups.flatMap(\.layers).filter { $0.link?.part != nil }.count == 3, "saved and read back: three parts still follow")
         try? FileManager.default.removeItem(at: file)

@@ -358,7 +358,7 @@ struct SidebarOutline: NSViewRepresentable {
         // MARK: Clicks, keys and the menu
 
         @objc func doubleClicked(_ sender: Any?) {
-            guard let outline, outline.clickedRow >= 0, (outline as? MemberOutlineView)?.renamesOnDoubleClick != false,
+            guard let outline, outline.clickedRow >= 0, outline.renamesOnDoubleClick,
                   let it = outline.item(atRow: outline.clickedRow) as? Item else { return }
             switch it.kind {
             case .group(let id), .layer(let id, _): store.renaming = id
@@ -492,7 +492,7 @@ final class MemberOutlineView: NSOutlineView {
     /// a name being edited keeps its clicks.
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
-        if let hit, hit is NSText || hit is NSTextField || hit.enclosingScrollView is NSTextView { return hit }
+        if let hit, hit is NSText || hit is NSTextField { return hit }
         if let hit, hit !== self, hit.isDescendant(of: self), !(hit is NSButton) { return self }
         return hit
     }

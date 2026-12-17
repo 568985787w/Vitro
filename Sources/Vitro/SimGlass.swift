@@ -257,7 +257,7 @@ final class SimGlassClient: @unchecked Sendable {
     func start() {
         guard state == .idle else { return }
         set(.starting)
-        io.async { self.ensureRunning() }
+        io.async { _ = self.ensureRunning() }
     }
 
     /// On `io`: the helper running and greeted, or false.

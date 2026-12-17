@@ -1237,10 +1237,10 @@ enum SelfTest {
                     for (t, inside) in [(GridTarget.square768, false), (.square512, false), (.circle820, false), (.circle820, true), (.circle204, true)] {
                         guard let fitted = plain.fitted(.canvas, to: t, inside: inside), let e = fitted.fitExtent(.canvas) else { continue }
                         let tag = "\(name)-\(Int(t.size))\(t.isCircle ? "c" : "s")\(inside ? "i" : "")"
-                        try? IconFile.write(fitted, to: URL(fileURLWithPath: dir).appendingPathComponent(tag + ".icon"))
+                        _ = try? IconFile.write(fitted, to: URL(fileURLWithPath: dir).appendingPathComponent(tag + ".icon"))
                         var hidden = fitted
                         for gi in hidden.groups.indices { for li in hidden.groups[gi].layers.indices { hidden.groups[gi].layers[li].visible = false } }
-                        try? IconFile.write(hidden, to: URL(fileURLWithPath: dir).appendingPathComponent(tag + "-hidden.icon"))
+                        _ = try? IconFile.write(hidden, to: URL(fileURLWithPath: dir).appendingPathComponent(tag + "-hidden.icon"))
                         print(String(format: "  wrote %@: box %.2f %.2f %.2f %.2f, reach %.2f", tag, e.box.minX, e.box.minY, e.box.maxX, e.box.maxY, e.reach))
                     }
                 }
@@ -1457,8 +1457,10 @@ enum SelfTest {
                 for k in 1...n {
                     if warn {
                         let t = Timer(timeInterval: 0.6, repeats: false) { _ in
-                            let all = cycleButtons(in: NSApp.modalWindow?.contentView)
-                            all.first { $0.title == "Continue" }?.performClick(nil)
+                            MainActor.assumeIsolated {
+                                let all = cycleButtons(in: NSApp.modalWindow?.contentView)
+                                all.first { $0.title == "Continue" }?.performClick(nil)
+                            }
                         }
                         RunLoop.main.add(t, forMode: .common)
                         IconBrowser.open(store)

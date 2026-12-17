@@ -54,7 +54,7 @@ extension SelfTest {
         }
         let again = out.deletingLastPathComponent().appendingPathComponent(out.deletingPathExtension().lastPathComponent + " again.icon")
         try? FileManager.default.removeItem(at: again)
-        try? IconFile.write(back, to: again)
+        _ = try? IconFile.write(back, to: again)
         let a = try? Data(contentsOf: out.appendingPathComponent("icon.json")), b = try? Data(contentsOf: again.appendingPathComponent("icon.json"))
         check(a != nil && a == b, "saved again: the same icon.json")
         // The app: Arrange ▸ Rotate, undo, and the canvas outline around the turned artwork.
@@ -135,7 +135,7 @@ extension SelfTest {
         guard let back = try? IconFile.read(out) else { print("FAIL read back"); exit(1) }
         let flips = back.groups.flatMap(\.layers).filter { $0.flipped == true }.count
         check(flips == ids.count, "read back: \(flips) of \(ids.count) layers flipped")
-        try? IconFile.write(back, to: out)
+        _ = try? IconFile.write(back, to: out)
         check(first == (try? String(contentsOf: out.appendingPathComponent("icon.json"), encoding: .utf8)), "saved again: the same icon.json")
         // Composition: H twice and V twice undo themselves; H then V is a half turn.
         let bar = LayerModel(name: "Bar", kind: .shape, x: 512, y: 512, width: 600, height: 100, radius: 50)

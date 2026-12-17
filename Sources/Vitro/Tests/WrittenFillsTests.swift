@@ -152,10 +152,10 @@ extension SelfTest {
         let inPlace = out.appendingPathComponent("In place.icon")
         try? FileManager.default.removeItem(at: inPlace)
         var mem = doc
-        try? IconFile.write(mem, to: inPlace)
+        _ = try? IconFile.write(mem, to: inPlace)
         mem.groups[0].layers[1].fill = Fill(kind: .solid, color: RGBA(r: 0.3, g: 0.5, b: 0.9))
         mem.groups[0].layers[0].variants = nil
-        try? IconFile.write(mem, to: inPlace)
+        _ = try? IconFile.write(mem, to: inPlace)
         let left = (try? FileManager.default.contentsOfDirectory(atPath: inPlace.appendingPathComponent("Assets").path)) ?? []
         check(left.filter { $0.hasSuffix(" fill.png") } == ["Bar fill.png"],
               "saved in place again without the fills: their bitmaps removed (\(left.sorted().joined(separator: ", ")))")

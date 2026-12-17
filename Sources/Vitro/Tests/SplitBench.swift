@@ -255,12 +255,14 @@ extension SelfTest {
             var q = still
             q.backdropDetail = 0.5; q.parallel = true; q.baked = true
             var moving: CGImage?, done = false
-            DispatchQueue.global(qos: .userInteractive).async {
+            // Lend this renderer to a single job until the main loop receives the result.
+            let work = DispatchWorkItem { [q] in
                 for _ in 0..<3 { _ = renderer.render(q, surfaces: true) }
                 let f = renderer.render(q, surfaces: true)
-                moving = renderer.picture(f, q)
-                DispatchQueue.main.async { done = true }
+                let image = renderer.picture(f, q)
+                DispatchQueue.main.async { moving = image; done = true }
             }
+            DispatchQueue.global(qos: .userInteractive).async(execute: work)
             while !done { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
             let f = renderer.render(still, surfaces: true)
             if let moving, let s = renderer.picture(f, still) {

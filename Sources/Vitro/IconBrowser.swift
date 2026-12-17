@@ -263,7 +263,10 @@ enum IconFiles {
             q.predicate = NSPredicate(fromMetadataQueryString: "kMDItemContentType == '\(type)' && kMDItemLastUsedDate >= $time.today(-\(days))")
             q.searchScopes = [NSMetadataQueryLocalComputerScope]
             var token: NSObjectProtocol?
-            token = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: q, queue: .main) { _ in
+            let finish: @MainActor @Sendable () -> Void = {
+                guard let observer = token else { return }
+                token = nil
+                NotificationCenter.default.removeObserver(observer)
                 q.disableUpdates()
                 q.stop()
                 var out: [(String, Date)] = []
@@ -271,10 +274,16 @@ enum IconFiles {
                     guard let path = item.value(forAttribute: NSMetadataItemPathKey) as? String else { continue }
                     out.append((path, item.value(forAttribute: "kMDItemLastUsedDate") as? Date ?? .distantPast))
                 }
-                if let token { NotificationCenter.default.removeObserver(token) }
                 done.resume(returning: out)
             }
-            if !q.start() { if let token { NotificationCenter.default.removeObserver(token) }; done.resume(returning: []) }
+            token = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: q, queue: .main) { _ in
+                MainActor.assumeIsolated { finish() }
+            }
+            if !q.start(), let observer = token {
+                token = nil
+                NotificationCenter.default.removeObserver(observer)
+                done.resume(returning: [])
+            }
         }
         let f = RelativeDateTimeFormatter()
         return rows.filter { !hidden($0.0) && FileManager.default.fileExists(atPath: $0.0) }.sorted { $0.1 > $1.1 }
@@ -694,7 +703,7 @@ struct IconBrowserView: View {
             guard let w = IconBrowser.window, let view = w.contentView else { return }
             // The stage's middle, in the window: a third of the way down.
             let at = NSPoint(x: view.bounds.midX, y: view.bounds.height * 0.72)
-            func send(_ dx: Int32, phase: Int64, momentum: Int64) {
+            @MainActor func send(_ dx: Int32, phase: Int64, momentum: Int64) {
                 guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: dx, wheel3: 0) else { return }
                 cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                 cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
@@ -702,7 +711,7 @@ struct IconBrowserView: View {
                 cg.location = CGPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y)
                 if let e = NSEvent(cgEvent: cg) { w.sendEvent(e) }
             }
-            func report(_ step: String) {
+            @MainActor func report(_ step: String) {
                 guard let t = IconBrowserView.coverFlowTracker else { return }
                 print(String(format: "%@: title %d, covers at %.3f, selected %d", step, t.centre + 1, t.offset / 176 + 1,
                              (items.firstIndex { $0.id == selection } ?? -1) + 1)); fflush(stdout)
@@ -728,7 +737,7 @@ struct IconBrowserView: View {
             IconBrowserView.reloadStarted = true
             try? await Task.sleep(for: .seconds(3))
             guard items.count > 21 else { print("reload: too few items"); return }
-            func report(_ step: String) {
+            @MainActor func report(_ step: String) {
                 guard let tracker = IconBrowserView.coverFlowTracker else { return }
                 print(String(format: "%@: title %d, covers at %.3f", step, tracker.centre + 1, tracker.offset / 176 + 1)); fflush(stdout)
             }

@@ -200,7 +200,7 @@ extension SelfTest {
             edited(.current, .macOS, .dark) { $0.fill = Fill(kind: .solid, color: RGBA(r: 0, g: 0, b: 1)) }
             edited(.current, .iOS, .default) { $0.x = 400 }
             edited(.all, .watch, .default) { $0.opacity = 0.5 }
-            try? IconFile.write(store.document, to: b.file("Edited.icon"))
+            _ = try? IconFile.write(store.document, to: b.file("Edited.icon"))
             let l = b.layer("Edited.icon", 0, 0)
             let fills = l["fill-specializations"] as? [[String: Any]] ?? []
             b.check(same(positions("Edited.icon"), [at([:], place(0, 0)), at(ios, place(-112, -100)), at(ios.merging(dark) { $1 }, place(-150, -212)), at(mac, place(188, 50, 0.6))]),

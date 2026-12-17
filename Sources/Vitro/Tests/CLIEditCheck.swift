@@ -109,7 +109,7 @@ extension SelfTest {
 
         // Reading and writing without a change gives the same file.
         let start = b.data("A.icon")
-        if let doc = try? IconFile.read(b.file("A.icon")) { try? IconFile.write(doc, to: b.file("A.icon")) }
+        if let doc = try? IconFile.read(b.file("A.icon")) { _ = try? IconFile.write(doc, to: b.file("A.icon")) }
         b.check(start != nil && b.data("A.icon") == start, "read and written unchanged: the same bytes")
 
         /// Sets one value in place and compares the JSON of its key; everything else must stay.
@@ -353,7 +353,7 @@ extension SelfTest {
         var doc = IconFile.newDocument()
         doc.groups = [g]
         doc.settleFollowers()
-        try? IconFile.write(doc, to: b.file("H.icon"))
+        _ = try? IconFile.write(doc, to: b.file("H.icon"))
         let gone = b.vitro("remove", "H.icon", "--layer", "s1", "--in-place").json["notes"] as? [String] ?? []
         b.check(gone.contains { $0.contains("“h”") && $0.contains("edge highlight") } && gone.contains { $0.contains("“s2”") && $0.contains("fill") }, "removing a layer others follow: \(gone)")
 
@@ -594,7 +594,7 @@ extension SelfTest {
             store.document = read("S.icon")!
             store.selection = selection(store.document)
             store.addEdgeHighlight(each: each)
-            try? IconFile.write(store.document, to: b.file("App.icon"))
+            _ = try? IconFile.write(store.document, to: b.file("App.icon"))
             return read("App.icon")?.groups.last
         }
         func alike(_ x: GroupModel?, _ y: GroupModel?) -> Bool {

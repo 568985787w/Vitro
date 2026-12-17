@@ -81,9 +81,14 @@ import VideoToolbox
 
     private var reader: AVAssetReader?
     private var output: AVAssetReaderTrackOutput?
-    private var writer: AVAssetWriter?
-    private var input: AVAssetWriterInput?
-    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    /// Created and started on main, then used exclusively on encodeQueue.
+    /// Finish/cancel wait for both in-flight frames. Only the result crosses back to main.
+    private struct WriterSession: @unchecked Sendable {
+        let writer: AVAssetWriter
+        let input: AVAssetWriterInput
+        let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    }
+    private var session: WriterSession?
     private let encodeQueue = DispatchQueue(label: "vitro.videoexport.encode", qos: .userInitiated)
     private var duration = 0.0
     private var frameDuration = CMTime(value: 1, timescale: 30)
@@ -99,7 +104,7 @@ import VideoToolbox
 
     /// Reads the movie, opens the file and starts (the System Glass presets and helpers ready first).
     func start() {
-        Task { @MainActor in
+        Task { @MainActor [self] in
             do {
                 try await open()
             } catch {
@@ -181,7 +186,8 @@ import VideoToolbox
         writer.add(input)
         guard reader.startReading() else { throw reader.error ?? Failure(message: "The movie can’t be read.") }
         guard writer.startWriting() else { throw writer.error ?? Failure(message: "The movie can’t be written.") }
-        (self.reader, self.output, self.writer, self.input, self.adaptor) = (reader, output, writer, input, adaptor)
+        (self.reader, self.output) = (reader, output)
+        session = WriterSession(writer: writer, input: input, adaptor: adaptor)
     }
 
     /// The next frame: read, rendered (on the render queue), handed to the encoder; then the one after. Waits while
@@ -197,7 +203,7 @@ import VideoToolbox
         guard let buffer = CMSampleBufferGetImageBuffer(sample) else { return step() }   // (no picture in it)
         let time = CMSampleBufferGetPresentationTimeStamp(sample)
         if !started {
-            writer?.startSession(atSourceTime: time)
+            session?.writer.startSession(atSourceTime: time)
             started = true
         }
         lastTime = time
@@ -223,12 +229,13 @@ import VideoToolbox
     }
 
     private func encode(_ image: CGImage, at time: CMTime, seconds: Double) {
-        guard let input, let adaptor, let writer else { return }
+        guard let session else { return }
         encoding += 1
         let (w, h) = Self.pixelSize(document, scale: scale)
         let hdr = self.hdr
         encodeQueue.async { [weak self] in
-            let ok = Self.append(image, w: w, h: h, hdr: hdr, at: time, input: input, adaptor: adaptor, writer: writer)
+            let ok = Self.append(image, w: w, h: h, hdr: hdr, at: time, input: session.input, adaptor: session.adaptor, writer: session.writer)
+            let error = ok ? nil : session.writer.error
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -237,7 +244,7 @@ import VideoToolbox
                         self.written += 1
                         self.progress?(min(max(seconds / self.duration, 0), 1), self.written)
                     } else if self.failure == nil {
-                        self.failure = writer.error ?? Failure(message: String(format: "The frame at %.2f s couldn’t be encoded.", seconds))
+                        self.failure = error ?? Failure(message: String(format: "The frame at %.2f s couldn’t be encoded.", seconds))
                     }
                     if self.waitingForEncoder {
                         self.waitingForEncoder = false
@@ -289,7 +296,7 @@ import VideoToolbox
     }
 
     /// The HDR export's conversion (on the GPU, colour managed as ColorSync does it): no tone mapping, HLG's own range.
-    nonisolated(unsafe) private static let hlgContext = CIContext(options: [
+    nonisolated private static let hlgContext = CIContext(options: [
         .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false,
     ])
     nonisolated private static let hlg = CGColorSpace(name: CGColorSpace.itur_2100_HLG)!
@@ -308,9 +315,13 @@ import VideoToolbox
     nonisolated private static func fill(_ buffer: CVPixelBuffer, from image: CGImage, w: Int, h: Int) -> Bool {
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return false }
         let bpr = CVPixelBufferGetBytesPerRow(buffer)
-        let out = base.assumingMemoryBound(to: UInt8.self)
         if GlassPixels.isCanvasFormat(image), image.width >= w, image.height >= h,
-           let data = image.dataProvider?.data, CFDataGetLength(data) >= image.bytesPerRow * image.height, let src = CFDataGetBytePtr(data) {
+           let data = image.dataProvider?.data, CFDataGetLength(data) >= image.bytesPerRow * image.height, let bytes = CFDataGetBytePtr(data) {
+            // concurrentPerform joins before unlock. Source bytes are read-only
+            // and every worker owns a distinct destination row.
+            nonisolated(unsafe) let src = bytes
+            nonisolated(unsafe) let out = base.assumingMemoryBound(to: UInt8.self)
+            defer { withExtendedLifetime(data) {} }
             let sbpr = image.bytesPerRow
             DispatchQueue.concurrentPerform(iterations: h) { y in
                 let s = UnsafeRawPointer(src + y * sbpr).assumingMemoryBound(to: Float16.self)
@@ -334,21 +345,17 @@ import VideoToolbox
 
     /// The last frame read: once the encoder has the frames, the file is closed (the last frame lasting one frame).
     private func finish() {
-        guard let writer, let input else { return }
+        guard let session else { return }
         if encoding > 0 { waitingForEncoder = true; return }   // (step comes back here when they are done)
         guard failure == nil, !cancelled else { return stop() }
         guard started else { return end(Failure(message: "The movie has no frames.")) }
         let end = CMTimeAdd(lastTime, frameDuration)
         encodeQueue.async { [weak self] in
-            input.markAsFinished()
-            writer.endSession(atSourceTime: end)
-            writer.finishWriting {
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.end(writer.status == .completed ? nil : writer.error ?? Failure(message: "The movie couldn’t be finished."))
-                    }
-                }
+            session.input.markAsFinished()
+            session.writer.endSession(atSourceTime: end)
+            session.writer.finishWriting {
+                let error = session.writer.status == .completed ? nil : session.writer.error ?? Failure(message: "The movie couldn’t be finished.")
+                DispatchQueue.main.async { self?.end(error) }
             }
         }
     }
@@ -358,9 +365,9 @@ import VideoToolbox
         guard !ended else { return }
         if encoding > 0 { waitingForEncoder = true; return }
         reader?.cancelReading()
-        let writer = self.writer, url = self.url
+        let session = self.session, url = self.url
         encodeQueue.async {
-            if writer?.status == .writing { writer?.cancelWriting() }
+            if let session, session.writer.status == .writing { session.writer.cancelWriting() }
             try? FileManager.default.removeItem(at: url)
         }
         end(cancelled ? nil : failure, cancelled: cancelled)

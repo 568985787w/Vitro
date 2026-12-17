@@ -228,7 +228,7 @@ static NSData *svgPixels(void *document, CGSize canvas) {
     const size_t side = 160;
     NSMutableData *bytes = [NSMutableData dataWithLength:side * side * 4];
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(bytes.mutableBytes, side, side, 8, side * 4, space, kCGImageAlphaPremultipliedLast);
+    CGContextRef ctx = CGBitmapContextCreate(bytes.mutableBytes, side, side, 8, side * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(space);
     if (!ctx) return nil;
     if (canvas.width > 0 && canvas.height > 0) CGContextScaleCTM(ctx, side / canvas.width, side / canvas.height);
@@ -283,7 +283,7 @@ static void GRDumpSVG(void *document, NSData *written, CGSize canvas, double dif
         if (!doc) continue;
         const size_t side = 1024;
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGContextRef ctx = CGBitmapContextCreate(NULL, side, side, 8, 0, space, kCGImageAlphaPremultipliedLast);
+        CGContextRef ctx = CGBitmapContextCreate(NULL, side, side, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
         CGColorSpaceRelease(space);
         if (canvas.width > 0 && canvas.height > 0) CGContextScaleCTM(ctx, side / canvas.width, side / canvas.height);
         gSVGDraw(ctx, doc);
@@ -529,7 +529,7 @@ static NSDictionary *fillOf(id object) {
 }
 
 - (NSArray<NSString *> *)localizations {
-    id store = [_catalog respondsToSelector:@selector(_themeStore)] ? [_catalog _themeStore] : nil;
+    NSObject *store = [_catalog respondsToSelector:@selector(_themeStore)] ? [_catalog _themeStore] : nil;
     NSDictionary *names = [store respondsToSelector:@selector(localizations)] ? [store localizations] : nil;
     return [names isKindOfClass:NSDictionary.class] ? [names.allKeys sortedArrayUsingSelector:@selector(compare:)] : @[];
 }

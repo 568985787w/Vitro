@@ -14,7 +14,7 @@ enum VideoFrames {
     nonisolated(unsafe) private static var recent: [(path: String, time: Double, buffer: CVPixelBuffer)] = []   // newest last
     nonisolated(unsafe) private static var assets: [String: (asset: AVURLAsset, orientation: CGImagePropertyOrientation)] = [:]
     nonisolated(unsafe) private static var surfaces: [(image: CGImage, surface: IOSurface)] = []   // last 2 half-float frames
-    nonisolated(unsafe) static let context = CIContext(options: [.workingColorSpace: Rasterizer.extendedSRGB, .cacheIntermediates: false])
+    static let context = CIContext(options: [.workingColorSpace: Rasterizer.extendedSRGB, .cacheIntermediates: false])
 
     /// The IOSurface backing a `VideoFrames.image` half-float frame, if still recent (lets `RenderEngine.surface`
     /// hand it straight to Core Animation and `GlassPixels` read it with zero copy).
