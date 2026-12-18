@@ -671,7 +671,10 @@ struct IconBrowserView: View {
                 }
         }
         .inspector(isPresented: $inspector) {
-            BrowserInspector(item: selected, calendar: $calendarOptions, clock: $clockOptions, open: open)
+            // The column sizes its contents. Switching from No Selection to the form as icons arrive
+            // mustn't change the sizing constraints of the window's split view.
+            Color.clear
+                .overlay { BrowserInspector(item: selected, calendar: $calendarOptions, clock: $clockOptions, open: open) }
                 .inspectorColumnWidth(min: 260, ideal: 290, max: 380)
                 .toolbar {
                     ToolbarItem {
@@ -969,16 +972,22 @@ struct IconBrowserView: View {
     // MARK: Loading
 
     private func load() async {
-        guard let source else { items = []; return }
-        if source == .recent && !recentAllowed { items = []; return }
+        guard !Task.isCancelled else { return }
+        guard let s = source, s != .recent || recentAllowed else {
+            items = []
+            selection = nil
+            note = ""
+            loading = false
+            return
+        }
         loading = true
         selection = nil
-        let s = source
+        let summary: String
         var found: [BrowserItem] = []
         switch s {
         case .applications:
             found = await Task.detached { MacApps.items() }.value
-            note = "\(found.count) apps · \(found.filter { $0.kind == "Icon Composer" }.count) Icon Composer"
+            summary = "\(found.count) apps · \(found.filter { $0.kind == "Icon Composer" }.count) Icon Composer"
         case .graphic, .types, .systemStacks:
             let recipes = await Task.detached { GraphicIcons.recipes().recipes }.value
             let picked = recipes.filter { r in
@@ -992,11 +1001,11 @@ struct IconBrowserView: View {
                 BrowserItem(id: r.id, title: r.title, kind: r.stack == nil ? "Graphic icon" : kindName(r.role),
                             detail: r.stack == nil ? r.symbol : (r.stack ?? ""), what: .graphic(r))
             }
-            note = "\(found.count) icons"
+            summary = "\(found.count) icons"
         case .dynamic:
             found = [BrowserItem(id: "calendar", title: "Calendar", kind: "Any date", detail: "As the Dock draws it", what: .calendar),
                      BrowserItem(id: "clock", title: "Clock", kind: "Any time", detail: "As the Dock draws it", what: .clock)]
-            note = ""
+            summary = ""
         case .simulator(let r):
             let folder = SimulatorIcons.cacheFolder(r).path
             let apps = await Task.detached { SimulatorIcons.apps(in: r).apps }.value
@@ -1004,18 +1013,23 @@ struct IconBrowserView: View {
                 list.map { BrowserItem(id: $0.id, title: $0.name, kind: $0.kind, detail: $0.stack ?? URL(fileURLWithPath: $0.path).lastPathComponent,
                                        what: .sim($0, folder: folder, generation: r.generation)) }
             }
-            if self.source == s { items = rows(apps); loading = false; note = "\(apps.count) apps · finding other icons…" }
+            guard !Task.isCancelled, self.source == s else { return }
+            items = rows(apps)
+            loading = false
+            note = "\(apps.count) apps · finding other icons…"
             let others = await Task.detached { SimulatorIcons.others(in: r).apps }.value
             found = (rows(apps) + rows(others)).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-            note = "\(apps.count) apps · \(others.count) other icons"
+            summary = "\(apps.count) apps · \(others.count) other icons"
         case .recent:
             found = await IconFiles.recent()
-            note = "\(found.count) files"
+            summary = "\(found.count) files"
         case .folder(let path):
             found = await Task.detached { IconFiles.inFolder(path) }.value
-            note = "\(found.count) files"
+            summary = "\(found.count) files"
         }
-        guard self.source == s else { return }
+        // A detached scan may finish after a reload or a round trip to the same source.
+        guard !Task.isCancelled, self.source == s else { return }
+        note = summary
         items = found
         loading = false
         if Self.selectFirst, let first = shown.first { Self.selectFirst = false; selection = first.id }
@@ -1344,8 +1358,14 @@ private struct BrowserCoverFlow<Menu: View>: View {
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midX } action: { middle = $0 }
             .environment(\.colorScheme, .dark)
             .onAppear { IconBrowserView.coverFlowTracker = tracker }
-            BrowserList(items: items, selection: $selection, calendar: calendar, clock: clock, open: open, menu: menu)
+            // Populating the empty loading table in place reenters NSTableView's delegate. Give the
+            // results their own table, keeping the split pane (and its sizing constraints) in place.
+            Color.clear
                 .frame(minHeight: 120)
+                .overlay {
+                    BrowserList(items: items, selection: $selection, calendar: calendar, clock: clock, open: open, menu: menu)
+                        .id(status?.busy == true)
+                }
         }
     }
 }
@@ -1604,6 +1624,7 @@ private struct BrowserInspector: View {
                     }
                     .task(id: item.id) {
                         let rows = await Task.detached(priority: .userInitiated) { BrowserInfo.rows(item) }.value
+                        guard !Task.isCancelled else { return }
                         info = (item.id, rows)
                     }
                     switch item.what {
