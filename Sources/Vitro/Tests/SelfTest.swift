@@ -1290,6 +1290,7 @@ enum SelfTest {
         if arguments.contains("--glassbench") { runGlassBench(); return true }
         if arguments.contains("--previewcheck") { runPreviewCheck(); return true }
         if arguments.contains("--morphmaskcheck") { runMorphMaskCheck(); return true }
+        if arguments.contains("--livelightcheck") { runLiveLightCheck(); return true }
         if arguments.contains("--shadowcheck") { runShadowCheck(); return true }
         if arguments.contains("--residualcheck") { runResidualCheck(); return true }
         if arguments.contains("--iconedit") { runIconEdit(); return true }
@@ -1547,6 +1548,9 @@ enum SelfTest {
                         store.previewCanvas?.focus(focus, zoom: zoom, center: center.flatMap { $0.count == 2 ? CGPoint(x: $0[0], y: $0[1]) : nil })
                     }
                 }
+            }
+            if arguments.contains("--previewlightbench") {   // turns the light for 4 s: frame gaps and updates printed
+                DispatchQueue.main.asyncAfter(deadline: .now() + (value("--previewbenchat").flatMap(Double.init) ?? 5)) { store.previewCanvas?.startLightBench() }
             }
             if arguments.contains("--previewbench") {   // pans for 4 s: frame times printed
                 DispatchQueue.main.asyncAfter(deadline: .now() + (value("--previewbenchat").flatMap(Double.init) ?? 5)) { store.previewCanvas?.startBench() }

@@ -875,7 +875,7 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
 @end
 
 @interface GRLiveTile ()
-@property (nonatomic, strong) CALayer *root, *plate;
+@property (nonatomic, strong) CALayer *root, *plate, *icon;
 @property (nonatomic) CGFloat points;
 @property (nonatomic) BOOL movingThumbnail;
 @end
@@ -929,7 +929,16 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
     [CATransaction commit];
     tile.root = root;
     tile.plate = plate;
+    tile.icon = icon;
     return tile;
+}
+
+- (void)setLightAngle:(double)angle intensity:(double)intensity {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [(id)self.icon setLightAngle:angle];
+    [(id)self.icon setLightIntensity:intensity];
+    [CATransaction commit];
 }
 
 - (CALayer *)layer { return self.root; }

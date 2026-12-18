@@ -144,6 +144,8 @@ typedef NS_OPTIONS(NSInteger, GRSteps) {
 - (void)setBackdrop:(CGImageRef)picture rect:(CGRect)rect;
 /// For strongly minified preview thumbnails only. The icon and mask keep their original resolution.
 - (void)setBackdrop:(CGImageRef)picture rect:(CGRect)rect movingThumbnail:(BOOL)movingThumbnail;
+/// Another light (radians, as GRScene.lightAngle), drawn again in place: no new finalized icon.
+- (void)setLightAngle:(double)angle intensity:(double)intensity;
 @end
 
 /// Calls into SwiftUI's private, resilient API (arm64; SwiftCall.S). `fn` a setter of a value passed by address on a

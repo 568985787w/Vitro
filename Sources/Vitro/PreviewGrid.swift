@@ -345,6 +345,10 @@ final class PreviewTileRenderer {
     /// Live tiles made before, for the document they show (guarded by lock). The same tile comes back when the preview
     /// is shown again: each new one the system finalises stays in memory for good (about 45 MB a visit, measured).
     private var liveTiles: [PreviewTileKey: (doc: SceneDocument, tile: GRLiveTile, pad: Double)] = [:]
+    /// Lights asked of live tiles as the light is dragged, oldest first (guarded by lock), put on by the canvas two a
+    /// frame (`applyLight`): each tile turned is drawn again on the main thread when the frame is committed, and the
+    /// four large Clear and Tinted icons turned in one frame held a drag of the light to about 55 fps (p95 frame 32 ms).
+    private var wantedLights: [(tile: GRLiveTile, angle: Double, intensity: Double)] = []
     /// Renders made before, for the document they show (and, for Clear/Tinted on a solid backdrop, that backdrop's
     /// colour), guarded by lock: shown again at once with their IOSurface.
     private var images: [PreviewTileKey: (doc: SceneDocument, image: CGImage, surface: IOSurface?, pad: Double, solid: CGColor?)] = [:]
@@ -373,11 +377,17 @@ final class PreviewTileRenderer {
     /// is rendered over `backdrops[key]`, what is behind it now.
     func render(_ doc: SceneDocument, tiles: [PreviewTileKey], first: PreviewTileKey, backdrops: [PreviewTileKey: IconBackdrop],
                 entering: Bool, movingBackdrop: Bool, stills: Set<PreviewTileKey> = [], blocks: [PreviewTileKey: Int] = [:],
+                finished: ((Bool) -> Void)? = nil,
                 done: @escaping (PreviewTileKey, PreviewTileContent, PreviewSquares?) -> Void) {
         lock.lock(); generation += 1; let mine = generation; lock.unlock()
         let asked = CFAbsoluteTimeGetCurrent()
         queue.async { [self] in
             defer {
+                // (On the main thread after every tile's `done`: whether the pass ran to its end, not overtaken.)
+                if let finished {
+                    let whole = { lock.lock(); defer { lock.unlock() }; return generation == mine }()
+                    DispatchQueue.main.async { finished(whole) }
+                }
                 if LaunchEnvironment.values["VITRO_PREVIEWLOG"] != nil {
                     print(String(format: "preview tiles: %d in %.0f ms", tiles.count, (CFAbsoluteTimeGetCurrent() - asked) * 1000))
                     fflush(stdout)
@@ -385,7 +395,13 @@ final class PreviewTileRenderer {
             }
             func current() -> Bool { lock.lock(); defer { lock.unlock() }; return generation == mine }
             guard current() else { return }
-            func column(_ k: PreviewTileKey) -> String { "\(k.device.rawValue) \(Int(k.pixels))" }
+            // A job a column of sizes, its tiles one after another on one engine; the large icons (the first's size)
+            // each on their own, together: one job, they drew in turn (Default and Dark about 35 ms each at 1024 px), and
+            // while the light was dragged they followed it 13 times a second.
+            func column(_ k: PreviewTileKey) -> String {
+                k.device == first.device && k.pixels == first.pixels ? "\(k.device.rawValue) \(Int(k.pixels)) \(k.appearance.rawValue)"
+                    : "\(k.device.rawValue) \(Int(k.pixels))"
+            }
             var byColumn: [String: [PreviewTileKey]] = [:]
             for t in tiles { byColumn[column(t), default: []].append(t) }
             let jobs = byColumn.sorted { a, b in
@@ -565,6 +581,17 @@ final class PreviewTileRenderer {
         if key.appearance.isMono, !still, !key.ghost {
             lock.lock(); let known = liveTiles[key]; lock.unlock()
             if let known, known.doc == d { return .live(known.tile, pad: known.pad) }
+            // Only the light changed (the light dragged): the same tile turned in place, drawn as one made at that
+            // light (--livelightcheck), with no new finalized icon (each stays in memory) for every step of the drag.
+            if let known, Self.differsInLightOnly(known.doc, d) {
+                let tile = known.tile, angle = d.lightAngle, intensity = d.lightIntensity
+                lock.lock(); liveTiles[key] = (d, tile, known.pad); lock.unlock()
+                lock.lock()
+                wantedLights.removeAll { $0.tile === tile }   // (to the back: each turned in turn)
+                wantedLights.append((tile, angle, intensity))
+                lock.unlock()
+                return .live(tile, pad: known.pad)
+            }
             if let live = engine.liveTile(d, points: key.points, scale: Double(key.scale)) {
                 Self.nearest(live.tile.layer)
                 lock.lock(); liveTiles[key] = (d, live.tile, live.inset); lock.unlock()
@@ -603,6 +630,25 @@ final class PreviewTileRenderer {
             lock.lock(); images[key] = (d, shown, surface, pad, solidColor); lock.unlock()
         }
         return .image(shown, surface: surface, pad: pad)
+    }
+
+    /// Puts the `count` oldest lights asked of live tiles on (main thread); whether more are waiting.
+    func applyLight(_ count: Int) -> Bool {
+        lock.lock()
+        let next = wantedLights.prefix(count)
+        wantedLights.removeFirst(next.count)
+        let more = !wantedLights.isEmpty
+        lock.unlock()
+        for n in next { n.tile.setLightAngle(n.angle, intensity: n.intensity) }
+        return more
+    }
+
+    static func differsInLightOnly(_ a: SceneDocument, _ b: SceneDocument) -> Bool {
+        guard a.lightAngle != b.lightAngle || a.lightIntensity != b.lightIntensity else { return false }
+        var c = a
+        c.lightAngle = b.lightAngle
+        c.lightIntensity = b.lightIntensity
+        return c == b
     }
 
     /// Pixels shown as squares once magnified, as Icon Composer previews a size.
@@ -866,6 +912,7 @@ final class PreviewCanvasNSView: NSView {
     func detach() {
         stopAnchorSpring()
         settleWork?.cancel()
+        lightSettle?.cancel()
         renderer.cancel()
         followRevision = UUID()
         link?.invalidate()
@@ -896,6 +943,7 @@ final class PreviewCanvasNSView: NSView {
         settings.zoomReadout.update(fitted: true)
         labelsLater = true
         buildTiles()
+        lastDocument = store.document
         refresh(all: true)
         // Without an implicit animation: a standalone layer fades new contents in over 0.25 s, the backdrop over the
         // canvas in 0.15, and the canvas's icon showed through half faded for a few frames.
@@ -1149,8 +1197,10 @@ final class PreviewCanvasNSView: NSView {
 
     /// Asks for tiles: every one (the document changed), or those not drawn yet and the Clear and Tinted renders, whose
     /// backdrop moved.
-    private func refresh(all: Bool, afterMotion: Bool = false) {
-        guard let store else { return }
+    @discardableResult
+    private func refresh(all: Bool, afterMotion: Bool = false, only: Set<PreviewTileKey>? = nil,
+                         finished: ((Bool) -> Void)? = nil) -> Bool {
+        guard let store else { return false }
         if !afterMotion {
             followRevision = UUID()
             followedRects.removeAll(keepingCapacity: true)
@@ -1160,7 +1210,7 @@ final class PreviewCanvasNSView: NSView {
         let revision = followRevision
         let keys: [PreviewTileKey]
         if all {
-            keys = plan.tiles.map(\.key)
+            keys = plan.tiles.map(\.key).filter { only?.contains($0) ?? true }
         } else {
             // (and those to change between a live tile and a render: into or out of the large place)
             keys = plan.tiles.compactMap { tile in
@@ -1172,7 +1222,7 @@ final class PreviewCanvasNSView: NSView {
                 return p.fallback || (k.appearance.isMono && (p.live == nil) != wantsStill(k)) ? k : nil
             }
         }
-        guard !keys.isEmpty else { return }
+        guard !keys.isEmpty else { return false }
         pending.formUnion(keys)
         var backdrops: [PreviewTileKey: IconBackdrop] = [:]
         var blocks: [PreviewTileKey: Int] = [:]
@@ -1191,7 +1241,8 @@ final class PreviewCanvasNSView: NSView {
                 if n >= 2 { blocks[key] = n }
             }
         }
-        renderer.render(store.document, tiles: keys, first: plan.anchor, backdrops: backdrops, entering: phase == .entering, movingBackdrop: !backdropIsUniform, stills: stills, blocks: blocks) { [weak self] key, content, squares in
+        renderer.render(store.document, tiles: keys, first: plan.anchor, backdrops: backdrops, entering: phase == .entering, movingBackdrop: !backdropIsUniform, stills: stills, blocks: blocks,
+                        finished: finished) { [weak self] key, content, squares in
             guard let self else { return }
             if stills.contains(key), let rect = rects[key] {
                 guard self.followRevision == revision else { self.pending.remove(key); return }
@@ -1204,6 +1255,7 @@ final class PreviewCanvasNSView: NSView {
             }
             self.receive(key, content, squares: squares, paced: afterMotion)
         }
+        return true
     }
 
     /// A Clear or Tinted tile drawn as a render, over what is behind it: dimmed in its slot (the size in the large
@@ -1271,6 +1323,8 @@ final class PreviewCanvasNSView: NSView {
     /// preview, three a frame, live ones too, the first to fly out first (all at once, the first frame took 75 to 110 ms).
     private func receive(_ key: PreviewTileKey, _ content: PreviewTileContent, squares: PreviewSquares?, paced: Bool) {
         guard phase != .leaving else { return }
+        if lightBench != nil, lightBench?.after == nil { lightBench?.delivered[key, default: 0] += 1 }
+        if case .live = content { startLink() }   // (its light put on by `frame`)
         guard paced || gliding || phase == .entering || !arrivals.isEmpty else { install(key, content, squares: squares); return }
         arrivals.removeAll { $0.key == key }
         arrivals.append((key, content, squares))
@@ -1439,8 +1493,51 @@ final class PreviewCanvasNSView: NSView {
         } else if plan.anchor.appearance != store.document.appearance, plan.boards.contains(where: { $0.appearance == store.document.appearance }) {
             relayout(fit: false)   // the canvas's board is where its icon goes and comes back
         } else {
-            refresh(all: true)
+            // The light turned (dragged): only the large icons follow it; the waterfalls once it rests.
+            let lightOnly = lastDocument.map { PreviewTileRenderer.differsInLightOnly($0, store.document) } ?? false
+            lastDocument = store.document
+            lightSettle?.cancel()
+            lightSettle = nil
+            if lightOnly {
+                refreshDocument(heroes: true)
+                let work = DispatchWorkItem { [weak self] in self?.lightSettle = nil; self?.refreshDocument(heroes: false) }
+                lightSettle = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+            } else {
+                refreshDocument(heroes: false)
+            }
+            return
         }
+        lastDocument = store.document
+    }
+
+    /// The document as last asked for, and the waterfalls' pass once the light stops turning.
+    private var lastDocument: SceneDocument?
+    private var lightSettle: DispatchWorkItem?
+
+    /// A document pass in flight, and whether the document changed again since it began (and whether every tile
+    /// is wanted then, or the large ones).
+    private var documentPass = (busy: false, again: false, all: false)
+
+    /// Tiles drawn again for the document as it is: every one, or `heroes` the large icons. One pass at a time, the
+    /// latest change taken when it is done: each change used to start a new pass that dropped the one in flight, so
+    /// while the light was dragged no pass ever finished and the tiles changed only once it stopped.
+    private func refreshDocument(heroes: Bool) {
+        if documentPass.busy {
+            documentPass.again = true
+            if !heroes { documentPass.all = true }
+            return
+        }
+        documentPass = (true, false, false)
+        let only = heroes ? Set(plan.tiles.filter { $0.row == 0 && !$0.key.ghost }.map(\.key)) : nil
+        let started = refresh(all: true, only: only) { [weak self] whole in
+            guard let self else { return }
+            // (Overtaken by another refresh: it may have lost this change.)
+            let again = self.documentPass.again || !whole, all = self.documentPass.all || (!whole && !heroes)
+            self.documentPass = (false, false, false)
+            if again, self.store?.previewCanvas === self, self.phase != .leaving { self.refreshDocument(heroes: !all) }
+        }
+        if !started { documentPass = (false, false, false) }
     }
 
     private var relayoutPending: Bool?   // fit
@@ -2533,6 +2630,7 @@ final class PreviewCanvasNSView: NSView {
             if chipsFading(at: time) { busy = true }
         }
         if !arrivals.isEmpty { installArrivals(elapsed: elapsed); busy = true }
+        if renderer.applyLight(2) { busy = true }
         let movingCamera = cameraDirty
         if movingCamera {
             busy = true
@@ -2563,6 +2661,52 @@ final class PreviewCanvasNSView: NSView {
                      placed.count, live, images, b.times.count, Double(b.times.count) / 4, pct(b.times, 0.5), pct(b.times, 0.95), pct(b.gaps, 0.5), pct(b.gaps, 0.95)))
         fflush(stdout)
         cameraMoved()
+    }
+
+    /// Turns the light a step every display frame for 4 s (as a drag of the light does): the main thread's frame gaps,
+    /// and how often the large icons and the rest were delivered.
+    private var lightBench: (link: CADisplayLink, start: CFTimeInterval, last: CFTimeInterval, gaps: [Double], ms: [Double],
+                             delivered: [PreviewTileKey: Int], after: Int?)?
+
+    func startLightBench() {
+        let l = displayLink(target: self, selector: #selector(lightTick(_:)))
+        l.add(to: .main, forMode: .common)
+        lightBench = (l, CACurrentMediaTime(), CACurrentMediaTime(), [], [], [:], nil)
+    }
+
+    @objc private func lightTick(_ l: CADisplayLink) {
+        guard var b = lightBench, let store else { return }
+        let now = CACurrentMediaTime()
+        b.gaps.append((now - b.last) * 1000)
+        b.last = now
+        if now - b.start > 4 && now - b.start <= 6 {   // released: 2 s more for the settle pass
+            if b.after == nil { b.after = b.gaps.count }
+            lightBench = b
+            return
+        }
+        if now - b.start > 6 {
+            l.invalidate()
+            let after = Array(b.gaps[(b.after ?? b.gaps.count)...]); b.gaps = Array(b.gaps[..<(b.after ?? b.gaps.count)])
+            lightBench = nil
+            func pct(_ a: [Double], _ p: Double) -> Double { let s = a.sorted(); return s.isEmpty ? 0 : s[min(s.count - 1, Int(Double(s.count) * p))] }
+            let heroes = Set(plan.tiles.filter { $0.row == 0 && !$0.key.ghost }.map(\.key))
+            let heroCounts = b.delivered.filter { heroes.contains($0.key) }.map(\.value)
+            let rest = b.delivered.filter { !heroes.contains($0.key) }.values.reduce(0, +)
+            let line = String(format: "light bench: %d frames in 4 s (%.0f fps) · gap p50 %.1f / p95 %.1f / max %.1f ms · change %.1f / p95 %.1f ms · large icons %d, each %.1f updates/s (min %.1f) · others %d",
+                              b.gaps.count, Double(b.gaps.count) / 4, pct(b.gaps, 0.5), pct(b.gaps, 0.95), b.gaps.max() ?? 0,
+                              pct(b.ms, 0.5), pct(b.ms, 0.95), heroes.count, Double(heroCounts.reduce(0, +)) / Double(max(1, heroCounts.count)) / 4,
+                              Double(heroCounts.min() ?? 0) / 4, rest)
+            let line2 = line + String(format: " · after release p95 %.1f / max %.1f ms, over 25 ms: %d", pct(after, 0.95), after.max() ?? 0, after.filter { $0 > 25 }.count)
+            print(line2); fflush(stdout)
+            if let out = LaunchEnvironment.values["VITRO_BENCHOUT"] { try? (line2 + "\n").appendLine(to: out) }
+            return
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var d = store.document
+        d.lightAngle += 0.02
+        store.document = d
+        b.ms.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        lightBench = b
     }
 
     /// Shows a device's block, as the controls' menu does (self-test).
@@ -3095,5 +3239,12 @@ struct ScaleSegments: NSViewRepresentable {
             guard scales.indices.contains(c.selectedSegment) else { return }
             pick(scales[c.selectedSegment])
         }
+    }
+}
+
+private extension String {
+    func appendLine(to path: String) throws {
+        if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(Data(utf8)); h.closeFile() }
+        else { try write(toFile: path, atomically: true, encoding: .utf8) }
     }
 }

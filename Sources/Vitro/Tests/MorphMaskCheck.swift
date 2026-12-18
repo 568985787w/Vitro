@@ -34,7 +34,7 @@ extension SelfTest {
 
         // What shows past the tile: the mean alpha of a band 2 % to 6 % out from its edges (0 to 1).
         func outside() -> Double {
-            guard let image = draw(tile.layer, points: points, margin: m) else { return -1 }
+            guard let image = drawLayer(tile.layer, points: points, margin: m) else { return -1 }
             let w = image.width
             let c = CGContext(data: nil, width: w, height: w, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -73,7 +73,7 @@ extension SelfTest {
     }
 
     /// `layer` (points × points, at the origin) drawn with Core Animation into an image reaching `margin` past it.
-    private static func draw(_ layer: CALayer, points: Double, margin: Double) -> CGImage? {
+    static func drawLayer(_ layer: CALayer, points: Double, margin: Double) -> CGImage? {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
         let w = Int(points + 2 * margin)
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: w, mipmapped: false)
