@@ -1549,6 +1549,12 @@ enum SelfTest {
                     }
                 }
             }
+            if arguments.contains("--previewlightsizecheck") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3) {
+                    guard let canvas = store.previewCanvas else { print("FAIL no preview"); exit(1) }
+                    canvas.checkLightSizeChanges()
+                }
+            }
             if arguments.contains("--previewlightbench") {   // turns the light for 4 s: frame gaps and updates printed
                 DispatchQueue.main.asyncAfter(deadline: .now() + (value("--previewbenchat").flatMap(Double.init) ?? 5)) { store.previewCanvas?.startLightBench() }
             }

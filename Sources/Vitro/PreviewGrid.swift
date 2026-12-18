@@ -345,10 +345,11 @@ final class PreviewTileRenderer {
     /// Live tiles made before, for the document they show (guarded by lock). The same tile comes back when the preview
     /// is shown again: each new one the system finalises stays in memory for good (about 45 MB a visit, measured).
     private var liveTiles: [PreviewTileKey: (doc: SceneDocument, tile: GRLiveTile, pad: Double)] = [:]
-    /// Lights asked of live tiles as the light is dragged, oldest first (guarded by lock), put on by the canvas two a
-    /// frame (`applyLight`): each tile turned is drawn again on the main thread when the frame is committed, and the
-    /// four large Clear and Tinted icons turned in one frame held a drag of the light to about 55 fps (p95 frame 32 ms).
+    /// Latest light per live tile, oldest request first (guarded by lock).
     private var wantedLights: [(tile: GRLiveTile, angle: Double, intensity: Double)] = []
+    /// One finalized large icon each for Default and Dark, guarded by lock. A nil icon means
+    /// this document needs multiple passes. Only one job per appearance uses it in a pass.
+    private var lightIcons: [Appearance: (key: PreviewTileKey, doc: SceneDocument, icon: GRLightIcon?)] = [:]
     /// Renders made before, for the document they show (and, for Clear/Tinted on a solid backdrop, that backdrop's
     /// colour), guarded by lock: shown again at once with their IOSurface.
     private var images: [PreviewTileKey: (doc: SceneDocument, image: CGImage, surface: IOSurface?, pad: Double, solid: CGColor?)] = [:]
@@ -398,8 +399,9 @@ final class PreviewTileRenderer {
             // A job a column of sizes, its tiles one after another on one engine; the large icons (the first's size)
             // each on their own, together: one job, they drew in turn (Default and Dark about 35 ms each at 1024 px), and
             // while the light was dragged they followed it 13 times a second.
+            func large(_ k: PreviewTileKey) -> Bool { k.device == first.device && k.pixels == first.pixels }
             func column(_ k: PreviewTileKey) -> String {
-                k.device == first.device && k.pixels == first.pixels ? "\(k.device.rawValue) \(Int(k.pixels)) \(k.appearance.rawValue)"
+                large(k) ? "\(k.device.rawValue) \(Int(k.pixels)) \(k.appearance.rawValue)"
                     : "\(k.device.rawValue) \(Int(k.pixels))"
             }
             var byColumn: [String: [PreviewTileKey]] = [:]
@@ -437,7 +439,8 @@ final class PreviewTileRenderer {
                                     return tile(doc, key: key, engine: followEngine(for: key), backdrop: backdrops[key], still: true)
                                 }
                             } else {
-                                c = tile(doc, key: key, engine: engine, backdrop: backdrops[key], still: still)
+                                c = tile(doc, key: key, engine: engine, backdrop: backdrops[key], still: still,
+                                         hero: large(key) && !key.ghost)
                             }
                             guard let c else { return nil }
                             return (c, squares(for: key, content: c, n: blocks[key]))
@@ -573,7 +576,8 @@ final class PreviewTileRenderer {
     /// `still`: a Clear or Tinted tile rendered over its backdrop even where it could be the system's live layers (a
     /// small size in the large place: the system draws its live layers again at the size they show, smooth, where a
     /// render magnified shows its pixels as the other appearances' do).
-    private func tile(_ doc: SceneDocument, key: PreviewTileKey, engine: RenderEngine, backdrop: IconBackdrop?, still: Bool = false) -> PreviewTileContent? {
+    private func tile(_ doc: SceneDocument, key: PreviewTileKey, engine: RenderEngine, backdrop: IconBackdrop?,
+                      still: Bool = false, hero: Bool = false) -> PreviewTileContent? {
         var d = doc
         d.appearance = key.appearance
         d.showCurrent()
@@ -585,10 +589,14 @@ final class PreviewTileRenderer {
             // light (--livelightcheck), with no new finalized icon (each stays in memory) for every step of the drag.
             if let known, Self.differsInLightOnly(known.doc, d) {
                 let tile = known.tile, angle = d.lightAngle, intensity = d.lightIntensity
-                lock.lock(); liveTiles[key] = (d, tile, known.pad); lock.unlock()
                 lock.lock()
-                wantedLights.removeAll { $0.tile === tile }   // (to the back: each turned in turn)
-                wantedLights.append((tile, angle, intensity))
+                liveTiles[key] = (d, tile, known.pad)
+                // A newer angle shouldn't send a waiting tile to the back of the queue.
+                if let i = wantedLights.firstIndex(where: { $0.tile === tile }) {
+                    wantedLights[i] = (tile, angle, intensity)
+                } else {
+                    wantedLights.append((tile, angle, intensity))
+                }
                 lock.unlock()
                 return .live(tile, pad: known.pad)
             }
@@ -621,7 +629,21 @@ final class PreviewTileRenderer {
         // The whole canvas at `px`: a watch icon's is 1088 pt, the whole circle (as ictool exports a watch size: its
         // 1024 px is that canvas scaled down; cut to the 1024 pt artwork, the circle lost its sides).
         let scale = px * grow / d.previewCanvas.width
-        guard let shown = engine.render(d, scale: scale, cached: true).image else { return nil }
+        var turned: CGImage?
+        if hero, !key.appearance.isMono {
+            // Changing the light only changes the render configuration. Reuse the finalized
+            // artwork until the tile size or anything else in the document changes.
+            lock.lock(); let known = lightIcons[key.appearance]; lock.unlock()
+            let icon: GRLightIcon?
+            if let known, known.key == key, known.doc == d || Self.differsInLightOnly(known.doc, d) {
+                icon = known.icon
+            } else {
+                icon = engine.capturedScene(d, scale: scale).flatMap { GRLightIcon(scene: $0) }
+                lock.lock(); lightIcons[key.appearance] = (key, d, icon); lock.unlock()
+            }
+            turned = icon?.render(angle: d.lightAngle, intensity: d.lightIntensity)
+        }
+        guard let shown = turned ?? engine.render(d, scale: scale, cached: true).image else { return nil }
         let surface = RenderEngine.surface(shown)
         let pad = key.shadow ? key.points * (grow - 1) / 2 : 0
         if !key.appearance.isMono {
@@ -639,7 +661,16 @@ final class PreviewTileRenderer {
         wantedLights.removeFirst(next.count)
         let more = !wantedLights.isEmpty
         lock.unlock()
-        for n in next { n.tile.setLightAngle(n.angle, intensity: n.intensity) }
+        guard !next.isEmpty else { return false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for n in next {
+            n.tile.setLightAngle(n.angle, intensity: n.intensity)
+            if LaunchEnvironment.values["VITRO_PREVIEWLOG"] != nil {
+                print("preview light applied: \(ObjectIdentifier(n.tile)) \(n.angle)")
+            }
+        }
+        CATransaction.commit()
         return more
     }
 
@@ -1210,7 +1241,13 @@ final class PreviewCanvasNSView: NSView {
         let revision = followRevision
         let keys: [PreviewTileKey]
         if all {
-            keys = plan.tiles.map(\.key).filter { only?.contains($0) ?? true }
+            // A light pass supersedes the layout pass too. Carry over tiles that still
+            // need a result, but leave those already waiting for the glide in the queue.
+            var wanted = only
+            if wanted != nil, !pending.isEmpty {
+                wanted?.formUnion(pending.subtracting(arrivals.map(\.key)))
+            }
+            keys = plan.tiles.map(\.key).filter { wanted?.contains($0) ?? true }
         } else {
             // (and those to change between a live tile and a render: into or out of the large place)
             keys = plan.tiles.compactMap { tile in
@@ -1368,22 +1405,29 @@ final class PreviewCanvasNSView: NSView {
         defer { if perf != nil { perf?.installs += (CFAbsoluteTimeGetCurrent() - began) * 1000 } }
         guard var p = placed[key] else { return }
         pending.remove(key)
-        // The same as it shows (a live tile kept by the renderer, a render it had): nothing to put in.
-        if p.ready, !p.stale {
-            if case .live(let tile, _) = content, p.live === tile { return }
-            if case .image(let image, _, _) = content, p.live == nil, p.image === image, p.blocks == (squares?.n ?? 0) { return }
+        // Reversing a scale or device change mid-glide can bring back the cached
+        // live layer that is still standing in for this slot. Never crossfade a
+        // layer with itself: the outgoing layer is removed when the fade ends.
+        if case .live(let tile, _) = content, p.live === tile, p.layer.superlayer === tileHost {
+            if p.stale {
+                p.stale = false
+                placed[key] = p
+            }
+            return
         }
+        if case .image(let image, _, _) = content, p.ready, !p.stale, p.live == nil,
+           p.image === image, p.blocks == (squares?.n ?? 0) { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let old = p.layer
         // Taken over from another tile (another device or scale): its own comes in a layer of its own, over the old
         // one, which fades out as it does.
-        let fresh = p.stale
+        let fresh = p.stale && old.superlayer === tileHost
+        p.stale = false
         if fresh {
             leaving[key]?.layer.removeFromSuperlayer()
             leaving[key] = (old, p.points, p.pad, CACurrentMediaTime())
             p.fadeIn = CACurrentMediaTime()
-            p.stale = false
             if let was = shapeMorphFrom, was != (plan.device == .watch), !key.ghost, plan.tiles.contains(where: { $0.key == key && $0.row == 0 }),
                !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 shapeMorphs[key] = (CACurrentMediaTime(), was)
@@ -1397,7 +1441,8 @@ final class PreviewCanvasNSView: NSView {
                 let f = p.points / key.points
                 new.transform = CATransform3DScale(old.transform, f, f, 1)
             }
-            if fresh { tileHost.addSublayer(new) } else { tileHost.replaceSublayer(old, with: new) }
+            if fresh || old.superlayer !== tileHost { tileHost.addSublayer(new) }
+            else { tileHost.replaceSublayer(old, with: new) }
             p.layer = new
         }
         switch content {
@@ -1423,6 +1468,11 @@ final class PreviewCanvasNSView: NSView {
             p.pad = pad
             p.fallback = key.appearance.isMono
         case .live(let tile, let pad):
+            // A live layer reclaimed during a fade is no longer outgoing.
+            if let fading = leaving.first(where: { $0.value.layer === tile.layer }) {
+                leaving[fading.key] = nil
+            }
+            tile.layer.removeAnimation(forKey: "fade")
             Self.uncut(tile.layer)   // (kept from a morph it left mid-way)
             put(tile.layer)
             p.image = nil
@@ -2630,7 +2680,9 @@ final class PreviewCanvasNSView: NSView {
             if chipsFading(at: time) { busy = true }
         }
         if !arrivals.isEmpty { installArrivals(elapsed: elapsed); busy = true }
-        if renderer.applyLight(2) { busy = true }
+        // The four live appearances can now draw asynchronously in one transaction.
+        // Keep pacing the waterfalls after release.
+        if renderer.applyLight(lightSettle == nil ? 2 : 4) { busy = true }
         let movingCamera = cameraDirty
         if movingCamera {
             busy = true
@@ -2644,6 +2696,38 @@ final class PreviewCanvasNSView: NSView {
     }
 
     // MARK: Self-test
+
+    /// --shot canvas --previewgrid --previewlightsizecheck --stay. Reverse a scale
+    /// change while the old tiles are still gliding, then magnify a small size.
+    func checkLightSizeChanges() {
+        let scale = plan.scale
+        guard plan.device == .mac, let small = plan.device.sizes.last,
+              let other = plan.device.scales.first(where: { $0 != scale }) else {
+            print("FAIL requires --previewdevice mac"); exit(1)
+        }
+        func after(_ seconds: Double, _ work: @escaping () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+        }
+        func verify(_ step: String) {
+            let detached = placed.filter { $0.value.layer.superlayer !== tileHost }
+            let unique = Set(placed.values.map { ObjectIdentifier($0.layer) })
+            let outgoing = leaving.values.map { ObjectIdentifier($0.layer) }
+            let ok = detached.isEmpty && unique.count == placed.count && unique.isDisjoint(with: outgoing)
+                && placed.count == plan.tiles.count && placed.values.allSatisfy { $0.ready && !$0.stale }
+            print("\(ok ? "ok" : "FAIL") \(step): \(placed.count) tiles, detached \(detached.keys)")
+            fflush(stdout)
+            if !ok { exit(1) }
+        }
+        verify("before turning")
+        startLightBench()
+        after(0.2) { self.pick(small) }
+        after(0.6) { self.pick(nil) }
+        after(2.0) { verify("sizes reversed"); self.settings.scale = other }
+        after(2.2) { self.settings.scale = scale }
+        after(3.8) { verify("scale reversed"); self.pick(small) }
+        after(6.5) { verify("small size after release"); self.pick(32) }
+        after(8.5) { verify("next size"); exit(0) }
+    }
 
     /// Pans the canvas for 4 s, every frame: how long placing everything takes, and the frame gaps.
     func startBench() {
@@ -2690,6 +2774,11 @@ final class PreviewCanvasNSView: NSView {
             lightBench = nil
             func pct(_ a: [Double], _ p: Double) -> Double { let s = a.sorted(); return s.isEmpty ? 0 : s[min(s.count - 1, Int(Double(s.count) * p))] }
             let heroes = Set(plan.tiles.filter { $0.row == 0 && !$0.key.ghost }.map(\.key))
+            if Self.logging {
+                for (i, gap) in b.gaps.enumerated() where gap > 25 {
+                    print(String(format: "preview light gap %.1f ms at frame %d", gap, i))
+                }
+            }
             let heroCounts = b.delivered.filter { heroes.contains($0.key) }.map(\.value)
             let rest = b.delivered.filter { !heroes.contains($0.key) }.values.reduce(0, +)
             let line = String(format: "light bench: %d frames in 4 s (%.0f fps) · gap p50 %.1f / p95 %.1f / max %.1f ms · change %.1f / p95 %.1f ms · large icons %d, each %.1f updates/s (min %.1f) · others %d",

@@ -1,9 +1,8 @@
 import AppKit
 import GlassRenderer
 
-// --livelightcheck: a live Clear or Tinted tile given another light in place (GRLiveTile.setLightAngle) draws as a tile
-// made at that light does. The preview turns its live tiles this way while the light is dragged, rather than
-// finalizing a new icon for each step (each stays in memory).
+// --livelightcheck: turning the light in the preview must match a fresh render at the new
+// angle, both for images (including multi-pass artwork) and for live Clear and Tinted layers.
 extension SelfTest {
     static func runLiveLightCheck() {
         if let problem = GRRenderer.liveProblem() { print("FAIL \(problem)"); exit(3) }
@@ -37,9 +36,55 @@ extension SelfTest {
             return (Double(sum) / Double(max(1, a.count)), most)
         }
 
-        for appearance in [Appearance.clear, .tinted] {
-            var from = doc, to = doc
-            from.appearance = appearance; to.appearance = appearance
+        // Exercise the preview cache across several angles, including a return to Auto.
+        // Compare every half-float channel at the tile's native size.
+        let renderer = PreviewTileRenderer()
+        func checkImages(_ document: SceneDocument, side: Int) {
+            let key = PreviewTileKey(appearance: document.appearance, device: .mac, points: Double(side) / 2, scale: 2)
+            let bg = IconBackdrop(color: CGColor(red: 0.2, green: 0.45, blue: 0.8, alpha: 1))
+            for (angle, intensity) in [(0.3, 1.0), (2.4, 0.6), (0.0, 1.0)] {
+                var d = document
+                d.lightAngle = angle
+                d.lightIntensity = intensity
+                let name = "\(d.appearance.rawValue) at \(angle) rad, intensity \(intensity)"
+                var image: CGImage?, finished = false
+                renderer.render(d, tiles: [key], first: key, backdrops: [key: bg], entering: false,
+                                movingBackdrop: false, finished: { _ in finished = true }) { _, content, _ in
+                    if case .image(let result, _, _) = content { image = result }
+                }
+                let deadline = Date().addingTimeInterval(10)
+                while !finished && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                let freshEngine = RenderEngine()
+                if key.appearance.isMono { freshEngine.iconBackdrop = bg }
+                let scale = Double(side) / d.previewCanvas.width
+                guard let turned = image.flatMap(HalfImage.init),
+                      let fresh = freshEngine.render(d, scale: scale, cached: false).image.flatMap(HalfImage.init),
+                      turned.width == side, turned.width == fresh.width, turned.height == fresh.height else {
+                    check(name, false)
+                    continue
+                }
+                let a = CFDataGetBytePtr(turned.data)!, b = CFDataGetBytePtr(fresh.data)!
+                let same = (0..<turned.height).allSatisfy { y in
+                    memcmp(a + y * turned.rowHalves * 2, b + y * fresh.rowHalves * 2, turned.width * 8) == 0
+                }
+                check(name + " matches a fresh render bit for bit", same)
+            }
+        }
+
+        for appearance in Appearance.allCases {
+            var from = doc
+            from.appearance = appearance
+            from.showCurrent()
+            if !appearance.isMono {
+                checkImages(from, side: 1024)
+                continue
+            }
+            // Crossings and blended fades require the image path even in Clear and Tinted.
+            if RenderEngine().capturedScene(from, scale: points / from.previewCanvas.width) == nil {
+                checkImages(from, side: Int(points))
+                continue
+            }
+            var to = from
             from.lightAngle = 0.3; to.lightAngle = 2.4
             to.lightIntensity = max(0.2, doc.lightIntensity * 0.6)
             let engine = RenderEngine()

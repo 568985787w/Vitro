@@ -131,6 +131,12 @@ typedef NS_OPTIONS(NSInteger, GRSteps) {
 
 @class CALayer;
 
+/// A single-pass colour icon with fixed artwork. Render on one thread at a time.
+@interface GRLightIcon : NSObject
++ (nullable instancetype)iconWithScene:(GRScene *)scene NS_SWIFT_NAME(init(scene:));
+- (nullable CGImageRef)renderAtAngle:(double)angle intensity:(double)intensity CF_RETURNS_RETAINED NS_SWIFT_NAME(render(angle:intensity:));
+@end
+
 /// A Clear or Tinted icon as the system's own layers, for the screen: the glass plate over a background picture with the
 /// icon layer over it, as the desktop draws an icon. The window server draws them; nothing is read back, so moving the
 /// picture under a tile costs a layout, not a render (GRRenderer's live render draws two frames off screen and reads

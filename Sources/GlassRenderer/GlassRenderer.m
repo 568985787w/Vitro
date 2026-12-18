@@ -35,6 +35,7 @@ typedef void (*StepsSetter)(const intptr_t *, void * __attribute__((swift_contex
 - (void)setRefractionHeight:(double)value;
 - (void)setRefractionStrength:(double)value;
 - (void)setNeedsSynchronousUpdate:(BOOL)value;
+- (void)setRendersAsynchronously:(BOOL)value;
 - (id)initWithSize:(CGSize)size scale:(NSInteger)scale deviceClass:(NSInteger)deviceClass appearance:(NSUInteger)appearance renderingMode:(id)mode;
 - (void)setDesignGeneration:(NSInteger)value;
 - (void)setUseLegacyInsetting:(id)value;
@@ -874,6 +875,28 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
 
 @end
 
+@implementation GRLightIcon {
+    NSObject *_finalized, *_configuration;
+}
+
++ (instancetype)iconWithScene:(GRScene *)scene {
+    if (!scene.icon || scene.mode != GRModeColor || !CGRectIsNull(scene.region) ||
+        !scene.groups.count || [GRRenderer loadProblem]) return nil;
+    GRLightIcon *icon = [GRLightIcon new];
+    NSObject *finalized = nil, *configuration = nil;
+    if (![GRRenderer finalize:scene finalized:&finalized configuration:&configuration]) return nil;
+    icon->_finalized = finalized;
+    icon->_configuration = configuration;
+    return icon;
+}
+
+- (CGImageRef)renderAtAngle:(double)angle intensity:(double)intensity {
+    [_configuration setLightAngle:angle];
+    [_configuration setLightIntensity:intensity];
+    return CGImageRetain([_finalized renderedIconWithConfiguration:_configuration]);
+}
+@end
+
 @interface GRLiveTile ()
 @property (nonatomic, strong) CALayer *root, *plate, *icon;
 @property (nonatomic) CGFloat points;
@@ -936,8 +959,18 @@ static CGImageRef GRMask(GRScene *scene, NSObject *finalized, NSObject *configur
 - (void)setLightAngle:(double)angle intensity:(double)intensity {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    CALayer *inner = (__bridge CALayer *)*(void **)GRField(self.icon, gIconLayerInner);
+    // Let RenderBox draw the artwork into its image queue off the main thread. The
+    // glass plate and its backdrop still move synchronously with the canvas.
+    BOOL async = [inner respondsToSelector:@selector(setRendersAsynchronously:)];
+    if (async) [(id)inner setRendersAsynchronously:YES];
     [(id)self.icon setLightAngle:angle];
     [(id)self.icon setLightIntensity:intensity];
+    if (async) {
+        // Submit this angle now, including when the tile is between layer trees.
+        [self.icon layoutIfNeeded];
+        [inner displayIfNeeded];
+    }
     [CATransaction commit];
 }
 
