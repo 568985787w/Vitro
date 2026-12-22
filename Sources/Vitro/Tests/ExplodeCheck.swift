@@ -179,51 +179,6 @@ extension SelfTest {
             return
         }
         if arguments.contains("--flatonly") { return }
-        if LaunchEnvironment.values["VITRO_SHAPECHECK"] != nil, doc.appearance.isMono {
-            // Clear/Tinted as the canvas shows them (planes blended over an icon backdrop): how much of each plane lies
-            // outside the icon's shape (the plate's plane), as a share of the plane's own coverage.
-            var r = request(yaw: 0, pitch: 0, spacing: 0, scale: 0.5)
-            r.iconBackdrop = IconBackdrop(color: CGColor(gray: 0.5, alpha: 1))
-            r.stage = CGColor(gray: 0.5, alpha: 1)   // the same grey all round (the plate shows the stage behind it)
-            let fr = renderer.render(r, surfaces: true)
-            let layout = ExplodedRenderer.layout(of: doc)
-            func alpha(_ s: IOSurface?) -> [Float]? {
-                guard let s, let im = renderer.image(of: s) else { return nil }
-                let p = FloatPixels(im)
-                return stride(from: 3, to: p.p.count, by: 4).map { p.p[$0] }
-            }
-            guard let bi = fr.slots.firstIndex(of: 0), let plate = alpha(fr.surfaces[bi]) else { print("shapecheck: no plate"); return }
-            for (n, slot) in fr.slots.enumerated() where slot != 0 {
-                let sl = layout[slot]
-                if let surface = fr.surfaces[n], let im = renderer.image(of: surface) {   // the plane as the view gets it
-                    _ = Rasterizer.writePNG(im, to: dir.appendingPathComponent("shape-plane-\(n).png"))
-                }
-                guard let a = alpha(fr.surfaces[n]), a.count == plate.count else { continue }
-                var outside: Float = 0, all: Float = 0
-                for i in a.indices { all += a[i]; if plate[i] < 0.01 { outside += a[i] } }
-                print(String(format: "shapecheck %@: %.2f %% of it outside the icon", doc.groups[sl.group].layers[sl.layer].name + (sl.shadow ? " shadow" : ""), all > 0 ? outside / all * 100 : 0))
-            }
-            // The planes laid flat and blended as the view blends them, against the canvas's Clear render over the same
-            // backdrop: the 3D view's Clear as it would look flat, without a window.
-            let grey = CGColor(gray: 0.5, alpha: 1)
-            let size = CGSize(width: doc.previewCanvas.width * 0.5, height: doc.previewCanvas.height * 0.5)
-            let rest = fr.slots.indices.filter { fr.slots[$0] != 0 }.compactMap { fr.surfaces[$0] }
-            if let flat = GRRenderer.compositeClearBackground(grey, plate: fr.surfaces[bi], planes: rest, filter: fr.blendFilter, size: size) {
-                let engine = RenderEngine()
-                engine.iconBackdrop = IconBackdrop(color: grey)
-                if let drawn = engine.render(doc, scale: 0.5, cached: false).image, let ctx = Rasterizer.context(size.width, size.height) {
-                    // Over the same grey as the planes' frame: outside the icon the render is transparent.
-                    ctx.setFillColor(grey)
-                    ctx.fill(CGRect(origin: .zero, size: size))
-                    ctx.draw(drawn, in: CGRect(origin: .zero, size: size))
-                    guard let canvas = ctx.makeImage() else { return }
-                    _ = Rasterizer.writePNG(flat, to: dir.appendingPathComponent("clear-3d-flat.png"))
-                    _ = Rasterizer.writePNG(canvas, to: dir.appendingPathComponent("clear-2d.png"))
-                    print(String(format: "shapecheck flat 3D vs 2D Clear: mean diff %.4f", meanDifference(flat, canvas)))
-                }
-            }
-            return
-        }
         if LaunchEnvironment.values["VITRO_APPMOVE"] != nil {   // a turn as the view makes it: still, then moving frames, then still
             var last: ExplodedRenderer.Request?
             let ms = Double(LaunchEnvironment.values["VITRO_APPMOVE"] ?? "") ?? 0.75   // plane pixels per canvas unit
