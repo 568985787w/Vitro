@@ -1286,14 +1286,19 @@ final class ExplodedRenderer {
     /// The layers' full-bleed images, all at once: an engine per layer (it keeps that layer's bitmaps), and one for the
     /// veil alone. (Three engines taking turns: Image Playground's light turned at 14 fps, against 23.)
     private var bleedEngines: [UUID: RenderEngine] = [:]
-    private func bleedEngine(_ id: UUID) -> RenderEngine {
-        if let e = bleedEngines[id] { return e }
-        let e = RenderEngine()
+    private func bleedEngine(_ id: UUID, _ appearance: Appearance) -> RenderEngine {
+        let e = bleedEngines[id] ?? RenderEngine()
         e.fullBleed = true
-        e.iconSteps = 0x800   // cut to the icon's shape; the plate's rim is the bottom plane's
+        e.iconSteps = Self.bleedSteps(appearance)
         bleedEngines[id] = e
         return e
     }
+    /// The icon steps of a full-bleed image: the plate step (0x1) on, without the plate's rim (the bottom plane's). The
+    /// step draws no plate here, but without it glass edges are encoded with white light over their dark edges, and the
+    /// planes lost every dark outline (even a single layer's; `--clearedgecheck`). Tinted Dark's image is no encoding
+    /// but the tinted colour (`iconBlend`): there the step lightens it a little, and the edges are right without.
+    static func bleedSteps(_ a: Appearance) -> Int { a == .tintedDark || leavesPlateStepOut ? 0x800 : 0x801 }
+    static var leavesPlateStepOut = false   // --clearedgecheck only: the planes as they were without it
     /// Clear/Tinted: each layer plane's opacity (1 − K), with the document as it was without its light angle and what the
     /// renderer made of the white veil alone. How much of what is below a layer lets through does not change with the
     /// light, so turning it renders each layer once (alone) instead of twice (alone and over the veil).
@@ -1338,7 +1343,7 @@ final class ExplodedRenderer {
                 // What the renderer makes of a white veil (a grey layer) alone, to read each layer's K against.
                 var veilAlone = kept?.veilAlone
                 if kept == nil {
-                    let e = bleedEngine(Self.backgroundID)
+                    let e = bleedEngine(Self.backgroundID, d.appearance)
                     e.backgroundOverride = veil
                     veilAlone = e.render(bare, scale: r.scale, cached: true).image
                     e.backgroundOverride = nil
@@ -1350,7 +1355,7 @@ final class ExplodedRenderer {
                 typealias Lens = (one: SceneDocument, coverage: CIImage, engine: RenderEngine, below: ReusedBitmap)
                 var made = [(plane: (CIImage, IOSurface?)?, opacity: CIImage?, lens: Lens?)](repeating: (nil, nil, nil), count: layers.count)
                 bleedEngines = bleedEngines.filter { id, _ in id == Self.backgroundID || layers.contains { $0.id == id } }
-                let engines = layers.map { bleedEngine($0.id) }
+                let engines = layers.map { bleedEngine($0.id, d.appearance) }
                 made.withUnsafeMutableBufferPointer { out in
                     // In a pool each: what the renders leave autoreleased on these threads otherwise piled up while the
                     // light turned (gigabytes of surfaces in seconds).
@@ -1359,11 +1364,7 @@ final class ExplodedRenderer {
                         let layer = d.groups[s.group].layers[s.layer]
                         // The group's shadow stays on its layers' planes: in Clear it is part of the encoded image (the
                         // darkening channel), and without it the layers came out paler than flat, without their dark edges.
-                        var one = Self.plane(d, group: s.group, layer: s.layer, blendsBehind: blended.contains(layer.id), keepsTranslucency: true, keepsShadow: true)
-                        // No blur: the glass here blends with what is behind it and does not blur it (as it does not
-                        // refract it), and a blurred group's full-bleed image alone, with nothing behind to blur, came out
-                        // nearly opaque and dark (Image Capture's cells: black bars over the plate, light ones flat).
-                        if LaunchEnvironment.values["VITRO_MONOBLUR"] == nil { one.groups[0].blurOn = false }
+                        let one = Self.plane(d, group: s.group, layer: s.layer, blendsBehind: blended.contains(layer.id), keepsTranslucency: true, keepsShadow: true)
                         guard let image = e.render(one, scale: r.scale, cached: true).image,
                               image.width == Int(size.width), image.height == Int(size.height) else { return }
                         // Over a white veil too: how much of what is below the layer lets through (K). The plane is its
@@ -1385,7 +1386,7 @@ final class ExplodedRenderer {
                             } else if let coverage = coverage(one, engine: e, scale: r.scale, size: size, shape: shape) {
                                 let engine = RenderEngine()   // its own: moving, the refracting planes render at once
                                 engine.fullBleed = true
-                                engine.iconSteps = 0x800
+                                engine.iconSteps = Self.bleedSteps(d.appearance)
                                 lens = (one, coverage, engine, ReusedBitmap())
                             }
                         }
