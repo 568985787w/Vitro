@@ -1280,25 +1280,32 @@ final class ExplodedRenderer {
     /// one at a time, a plane being what its layer changes (the least opaque colour that, over the render before, gives
     /// the render after).
     private var monoStack: (key: SceneDocument, scale: Double, backdrop: IconBackdrop?, plate: SceneDocument, background: (CIImage, IOSurface?)?, planes: [UUID: (CIImage, IOSurface?)])?
-    /// Refracting layers' planes (see `lensPlane`): the plane's document and where its layer is (coverage, 0–1).
+    /// Refracting and blurring layers' planes (see `lensPlane`): the plane's document and where its layer is (coverage, 0–1).
     private var monoLens: [UUID: (one: SceneDocument, coverage: CIImage, engine: RenderEngine, below: ReusedBitmap)] = [:]
     private let monoEngine = RenderEngine()    // the plate (and the headless way)
     /// The layers' full-bleed images, all at once: an engine per layer (it keeps that layer's bitmaps), and one for the
     /// veil alone. (Three engines taking turns: Image Playground's light turned at 14 fps, against 23.)
     private var bleedEngines: [UUID: RenderEngine] = [:]
-    private func bleedEngine(_ id: UUID, _ appearance: Appearance) -> RenderEngine {
+    private func bleedEngine(_ id: UUID) -> RenderEngine {
         let e = bleedEngines[id] ?? RenderEngine()
         e.fullBleed = true
-        e.iconSteps = Self.bleedSteps(appearance)
+        e.iconSteps = Self.bleedSteps
         bleedEngines[id] = e
         return e
     }
     /// The icon steps of a full-bleed image: the plate step (0x1) on, without the plate's rim (the bottom plane's). The
     /// step draws no plate here, but without it glass edges are encoded with white light over their dark edges, and the
-    /// planes lost every dark outline (even a single layer's; `--clearedgecheck`). Tinted Dark's image is no encoding
-    /// but the tinted colour (`iconBlend`): there the step lightens it a little, and the edges are right without.
-    static func bleedSteps(_ a: Appearance) -> Int { a == .tintedDark || leavesPlateStepOut ? 0x800 : 0x801 }
+    /// planes lost every dark outline (even a single layer's; `--clearedgecheck`), and in Tinted Dark a blur came out far
+    /// too bright. Only Tinted Dark's image gets the plate's light with it, where nothing opaque lies (`ground`).
+    static var bleedSteps: Int { leavesPlateStepOut ? 0x800 : 0x801 }
     static var leavesPlateStepOut = false   // --clearedgecheck only: the planes as they were without it
+    /// What a layer's full-bleed image is rendered over: nothing, but in Tinted Dark black, which keeps the plate's light
+    /// out of it (the bottom plane has it; every plane would add it again). Its outermost pixels, where the black cannot
+    /// reach (see `whiteVeil`), are cut off the planes (`inset`).
+    private func ground(_ a: Appearance, _ size: CGSize) -> CGImage? { a == .tintedDark ? veil(0, size) : nil }
+    private static func inset(_ image: CIImage, _ a: Appearance, _ size: CGSize) -> CIImage {
+        a == .tintedDark ? image.cropped(to: CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)) : image
+    }
     /// Clear/Tinted: each layer plane's opacity (1 − K), with the document as it was without its light angle and what the
     /// renderer made of the white veil alone. How much of what is below a layer lets through does not change with the
     /// light, so turning it renders each layer once (alone) instead of twice (alone and over the veil).
@@ -1339,23 +1346,42 @@ final class ExplodedRenderer {
                 // Only the light changed: the planes' opacities and the refracting layers' coverage stay.
                 let lightOnly = monoOpacity?.unlit == unlit && monoStack?.scale == r.scale && monoStack?.backdrop == r.iconBackdrop
                 let kept = lightOnly ? monoOpacity : nil
-                let veil = whiteVeil(size)
+                let veil = whiteVeil(size), ground = ground(d.appearance, size)
                 // What the renderer makes of a white veil (a grey layer) alone, to read each layer's K against.
                 var veilAlone = kept?.veilAlone
                 if kept == nil {
-                    let e = bleedEngine(Self.backgroundID, d.appearance)
+                    // Under a clear glass layer: in Tinted Dark a veil in a scene without glass comes out in another tint
+                    // (0.702 blue for 0.678), against which every plane read 3 % opaque where it was empty, and Maps'
+                    // 14 planes darkened its roads.
+                    let e = bleedEngine(Self.backgroundID)
+                    var empty = bare
+                    if let first = layers.first {
+                        var g = d.groups[first.group], clear = LayerModel(name: "clear", kind: .shape, x: 0, y: 0)
+                        clear.id = RenderEngine.invisibleLayerID
+                        clear.fill = Fill(kind: .solid, color: RGBA(r: 0, g: 0, b: 0, a: 0))
+                        clear.radius = 0
+                        clear.width = d.canvasWidth
+                        clear.height = d.canvasHeight
+                        g.layers = [clear]
+                        g.opacity = 1
+                        g.blendMode = .normal
+                        g.blurOn = false
+                        g.refractionOn = false
+                        g.translucencyOn = false
+                        empty.groups = [g]
+                    }
                     e.backgroundOverride = veil
-                    veilAlone = e.render(bare, scale: r.scale, cached: true).image
+                    veilAlone = e.render(empty, scale: r.scale, cached: true).image
                     e.backgroundOverride = nil
                 }
                 measureVeil(veilAlone)
                 let firstLayer = layers.first?.id
                 let lensBefore = monoLens
-                let shape = iconShape(d, scale: r.scale, size: size)
+                let shape = iconShape(d, scale: r.scale, size: size).map { Self.inset($0, d.appearance, size) }
                 typealias Lens = (one: SceneDocument, coverage: CIImage, engine: RenderEngine, below: ReusedBitmap)
                 var made = [(plane: (CIImage, IOSurface?)?, opacity: CIImage?, lens: Lens?)](repeating: (nil, nil, nil), count: layers.count)
                 bleedEngines = bleedEngines.filter { id, _ in id == Self.backgroundID || layers.contains { $0.id == id } }
-                let engines = layers.map { bleedEngine($0.id, d.appearance) }
+                let engines = layers.map { bleedEngine($0.id) }
                 made.withUnsafeMutableBufferPointer { out in
                     // In a pool each: what the renders leave autoreleased on these threads otherwise piled up while the
                     // light turned (gigabytes of surfaces in seconds).
@@ -1365,6 +1391,8 @@ final class ExplodedRenderer {
                         // The group's shadow stays on its layers' planes: in Clear it is part of the encoded image (the
                         // darkening channel), and without it the layers came out paler than flat, without their dark edges.
                         let one = Self.plane(d, group: s.group, layer: s.layer, blendsBehind: blended.contains(layer.id), keepsTranslucency: true, keepsShadow: true)
+                        e.backgroundOverride = ground
+                        defer { e.backgroundOverride = nil }
                         guard let image = e.render(one, scale: r.scale, cached: true).image,
                               image.width == Int(size.width), image.height == Int(size.height) else { return }
                         // Over a white veil too: how much of what is below the layer lets through (K). The plane is its
@@ -1375,18 +1403,20 @@ final class ExplodedRenderer {
                         if opacity == nil {
                             e.backgroundOverride = veil
                             let overVeil = e.render(one, scale: r.scale, cached: true).image
-                            e.backgroundOverride = nil
+                            e.backgroundOverride = ground
                             opacity = self.opacity(image, overVeil, veilAlone, size: size)
                         }
                         let plane = opacity.flatMap { withOpacity(image, $0, size: size, shape: shape) } ?? cut(image, to: shape, size: size) ?? surfaced(image)
                         var lens: Lens?
-                        if Self.refracts(d, group: s.group), layer.glass, s.id != firstLayer {
-                            if let before = kept != nil ? lensBefore[s.id] : nil {
-                                lens = (one, before.coverage, before.engine, before.below)
-                            } else if let coverage = coverage(one, engine: e, scale: r.scale, size: size, shape: shape) {
+                        let bends = Self.refracts(d, group: s.group)
+                        if bends || Self.blurs(d, group: s.group), layer.glass, s.id != firstLayer {
+                            if kept != nil {
+                                if let before = lensBefore[s.id] { lens = (one, before.coverage, before.engine, before.below) }
+                            } else if let coverage = coverage(one, engine: e, scale: r.scale, size: size, shape: shape),
+                                      bends || blurShows(coverage, opacity, blur: d.groups[s.group].blur) {
                                 let engine = RenderEngine()   // its own: moving, the refracting planes render at once
                                 engine.fullBleed = true
-                                engine.iconSteps = Self.bleedSteps(d.appearance)
+                                engine.iconSteps = Self.bleedSteps
                                 lens = (one, coverage, engine, ReusedBitmap())
                             }
                         }
@@ -1521,19 +1551,20 @@ final class ExplodedRenderer {
 
     /// A white layer over the whole plane but its outermost pixels (opaque over the whole canvas, the renderer takes a
     /// layer for the background, which Clear leaves out): a grey veil of 0.851 under a layer.
-    private func whiteVeil(_ size: CGSize) -> CGImage {
+    private func whiteVeil(_ size: CGSize) -> CGImage { veil(1, size) }
+    private func veil(_ grey: CGFloat, _ size: CGSize) -> CGImage {
         // One per size: the system's finaliser keeps every layer image it is handed (see ReusedBitmap).
-        if let v = veilImage, v.width == Int(size.width), v.height == Int(size.height) { return v }
+        if let v = veilImages[grey], v.width == Int(size.width), v.height == Int(size.height) { return v }
         let w = Int(size.width), h = Int(size.height)
         let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: Rasterizer.sRGB,
                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.setFillColor(CGColor(gray: grey, alpha: 1))
         ctx.fill(CGRect(x: 1, y: 1, width: w - 2, height: h - 2))
         let v = ctx.makeImage()!
-        veilImage = v
+        veilImages[grey] = v
         return v
     }
-    private var veilImage: CGImage?
+    private var veilImages: [CGFloat: CGImage] = [:]
     private func shapeWhite(_ size: CGSize) -> CGImage {
         if let v = shapeWhiteImage, v.width == Int(size.width), v.height == Int(size.height) { return v }
         let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
@@ -1605,10 +1636,29 @@ final class ExplodedRenderer {
         return (CIImage(ioSurface: s, options: [.colorSpace: Rasterizer.extendedSRGB]), s)
     }
 
-    /// A refracting glass layer, in Clear and Tinted: its group refracts (and the Render pane's refraction step is on).
+    /// A refracting glass layer, in Clear and Tinted: its group refracts (and the Render pane's refraction step is on),
+    /// inwards or, below 0, outwards.
     private static func refracts(_ d: SceneDocument, group gi: Int) -> Bool {
         let g = d.groups[gi]
-        return d.refractionStep && g.refractionOn && g.refractionStrength > 0 && g.layers.contains { $0.visible && $0.glass }
+        return d.refractionStep && g.refractionOn && g.refractionStrength != 0 && g.layers.contains { $0.visible && $0.glass }
+    }
+    /// Glass that blurs what is behind it: drawn over the planes below as they lie from the view, like a refracting layer.
+    /// Laid over them as it is, a layer blurred away in the flat icon showed through it sharp.
+    private static func blurs(_ d: SceneDocument, group gi: Int) -> Bool {
+        let g = d.groups[gi]
+        return d.blurStep && g.blurOn && g.blur > 0
+    }
+    /// Whether a blur makes a visible difference: how much of what is below shows through the layer, beyond its soft
+    /// edges, times the blur. Glass that only blurs and hides nearly all behind it, or blurs it a little, needs no render
+    /// for each view, which nearly halves the frame rate (Knot Reference 0.014, Image Capture's arrow 0.10: no visible
+    /// difference in the flat icon; AwesomePost's folder 0.60).
+    private func blurShows(_ coverage: CIImage, _ opacity: CIImage?, blur: Double) -> Bool {
+        guard let opacity, let kernel = Self.lensKernels["vitroPasses"],
+              let out = kernel.apply(extent: coverage.extent, roiCallback: { _, r in r }, arguments: [coverage, opacity]) else { return true }
+        var px = [Float](repeating: 0, count: 4)
+        rawCI.render(out.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: coverage.extent)]),
+                     toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        return Double(px[0]) * min(blur, 1) > 0.15 * Double(px[1])
     }
 
     /// Where a plane's layer is (0–1), from its full-bleed image as a plain white layer: the renderer encodes a flat
@@ -1656,8 +1706,8 @@ final class ExplodedRenderer {
         let veil = rectified.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)
             .concatenating(CGAffineTransform(scaleX: size.width / e.width, y: size.height / e.height)))
             .cropped(to: CGRect(origin: .zero, size: size))
-        guard let greyImage = grey.apply(extent: veil.extent, roiCallback: { _, r in r }, arguments: [veil, veilColour]),
-              let layerBelow = canvas.draw(greyImage, size: size, context: ci) else { return nil }
+        guard let greyImage = grey.apply(extent: veil.extent, roiCallback: { _, r in r }, arguments: [veil, veilColour, one.appearance == .tintedDark ? 1 : 0]),
+              let layerBelow = canvas.draw(Self.inset(greyImage, one.appearance, size), size: size, context: ci) else { return nil }
         mark("veil")
         engine.backgroundOverride = layerBelow
         defer { engine.backgroundOverride = nil }
@@ -1670,7 +1720,7 @@ final class ExplodedRenderer {
         guard let lensKernel = Self.lensKernels["vitroLensPlane"],
               let bent = lensKernel.apply(extent: CGRect(origin: .zero, size: size), roiCallback: { _, r in r },
                                           arguments: [CIImage(cgImage: image, options: [.colorSpace: NSNull()]), veil, coverage, veilColour]) else { return nil }
-        guard let s = rawSurface(bent, size: size) else { return nil }
+        guard let s = rawSurface(Self.inset(bent, one.appearance, size), size: size) else { return nil }
         mark("cut")
         return (CIImage(ioSurface: s, options: [.colorSpace: Rasterizer.extendedSRGB]), s)
     }
@@ -1685,10 +1735,10 @@ final class ExplodedRenderer {
         // renderer's full-bleed image is the tinted colour itself (for screenBlendMode). How much veil a pixel holds is
         // its colour along that one (0–1).
         float veilAmount(float3 s, float3 veil) { return dot(s, veil) / max(dot(veil, veil), 0.0001); }
-        // A veil (full-bleed red) as the grey that encodes to it; transparent where there is none.
-        [[stitchable]] float4 vitroVeilToGrey(coreimage::sample_t s, float3 veil) {
+        // A veil (full-bleed red) as the grey that encodes to it; where there is none, transparent, or black (`ground` 1).
+        [[stitchable]] float4 vitroVeilToGrey(coreimage::sample_t s, float3 veil, float ground) {
             float v = clamp(veilAmount(s.rgb, veil), 0.0, 1.0);
-            return v > 0.002 ? float4(v, v, v, 1.0) : float4(0.0);
+            return v > 0.002 || ground > 0.5 ? float4(v, v, v, 1.0) : float4(0.0);
         }
         // A refracting layer's plane: the render over the veil, less the veil where the layer is not (coverage a); the
         // grey under the layer encoded the veil only (its red in Clear), up to a full veil.
@@ -1706,6 +1756,10 @@ final class ExplodedRenderer {
             float gg = dot(g.rgb, g.rgb);
             float o = gg < 0.01 ? 0.0 : 1.0 - clamp(dot(w.rgb - c.rgb, g.rgb) / gg, 0.0, 1.0);
             return float4(o, o, o, 1.0);
+        }
+        // What shows through a layer beyond its soft edges (coverage a, opacity o), and its coverage: see letsThrough.
+        [[stitchable]] float4 vitroPasses(coreimage::sample_t a, coreimage::sample_t o) {
+            return float4(max(a.a - o.r, 0.0), a.a, 0.0, 1.0);
         }
         [[stitchable]] float4 vitroWithOpacity(coreimage::sample_t c, coreimage::sample_t o) {
             return float4(c.rgb, o.r);

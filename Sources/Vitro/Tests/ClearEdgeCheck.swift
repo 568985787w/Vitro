@@ -3,6 +3,7 @@ import GlassRenderer
 
 /// --clearedgecheck <file.icon> …: Clear and Tinted in the exploded view, laid flat and blended as its view blends them,
 /// against the canvas's render over the same grey: hardly any pixel much lighter (glass edges keep their dark outlines).
+/// Nor much difference on average (a layer the glass above it blurs away in the icon showed through it sharp).
 /// Not at the icon's own outline: its rim is the plate's, under the layers that reach it. The planes made without the
 /// plate step (`ExplodedRenderer.bleedSteps`) must fail in Clear Light for one of the icons at least, or the check no
 /// longer sees what it is for (an icon without dark glass edges shows no difference).
@@ -48,26 +49,31 @@ extension SelfTest {
                     }
                     return true
                 }
-                /// Pixels more than 0.3 lighter than the canvas's, per 10,000.
-                func lighter() -> Double {
+                /// Pixels more than 0.3 lighter than the canvas's, per 10,000, and the mean difference.
+                func compare() -> (lighter: Double, mean: Double) {
                     let frame = ExplodedRenderer().render(r, surfaces: true)
                     let plate = frame.slots.firstIndex(of: 0).flatMap { frame.surfaces[$0] }
                     let planes = frame.slots.indices.filter { frame.slots[$0] != 0 }.compactMap { frame.surfaces[$0] }
-                    guard let plate, let image = GRRenderer.compositeClearBackground(grey, plate: plate, planes: planes, filter: frame.blendFilter, size: size) else { return .infinity }
+                    guard let plate, let image = GRRenderer.compositeClearBackground(grey, plate: plate, planes: planes, filter: frame.blendFilter, size: size) else { return (.infinity, .infinity) }
                     let px = FloatPixels(image)
-                    guard px.p.count == canvas.p.count, shape.p.count == canvas.p.count else { return .infinity }
-                    var n = 0
+                    guard px.p.count == canvas.p.count, shape.p.count == canvas.p.count else { return (.infinity, .infinity) }
+                    var n = 0, sum = 0.0, count = 0
                     for y in 0..<px.h { for x in 0..<px.w {
                         let j = (y * px.w + x) * 4 + 1
-                        if px.p[j] - canvas.p[j] > 0.3, inside(x, y) { n += 1 }
+                        guard inside(x, y) else { continue }
+                        let off = px.p[j] - canvas.p[j]
+                        if off > 0.3 { n += 1 }
+                        sum += Double(abs(off))
+                        count += 1
                     } }
-                    return Double(n) / Double(px.w * px.h) * 10_000
+                    return (Double(n) / Double(px.w * px.h) * 10_000, sum / Double(max(count, 1)))
                 }
-                let share = lighter()
-                check("\(name), \(appearance.title)", share < 2, String(format: "%.2f of 10,000 pixels much lighter than the canvas", share))
+                let found = compare()
+                check("\(name), \(appearance.title)", found.lighter < 2 && found.mean < 0.008,
+                      String(format: "%.2f of 10,000 pixels much lighter than the canvas, %.4f off on average", found.lighter, found.mean))
                 if appearance == .clear {
                     ExplodedRenderer.leavesPlateStepOut = true
-                    let without = lighter()
+                    let without = compare().lighter
                     ExplodedRenderer.leavesPlateStepOut = false
                     if without.isFinite { most = max(most, without) }
                 }
