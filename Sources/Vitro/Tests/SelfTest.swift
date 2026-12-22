@@ -1725,9 +1725,14 @@ enum SelfTest {
         // (Entered at once, before the window was up, the view never prepared its planes: no frame in 13 s.)
         if exploding { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { store.exploded = true } }
         var explodedAt = 0
-        // With --light in the exploded view, the light turns once the view is up (its first frame, and a second more):
-        // turned from the start, it changed while the planes were prepared and the view never came up.
+        // In the exploded view frames count once it is up (its first frame, and a second more), and with --light the light
+        // turns from then: turned from the start, it changed while the planes were prepared and the view never came up.
         var lightFrom: Double? = exploding ? nil : 0
+        // --explodeswap <folder of icons>: another of its icons every second while the stack turns. A frame of the icon
+        // before may come after the next one is open; with more layers than that frame has planes, it crashed (0.2–0.2.3).
+        let swaps = value("--explodeswap").map { f in ((try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: f), includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "icon" }.sorted { $0.path < $1.path }.compactMap { try? IconFile.read($0) } } ?? []
+        var swapped = 0
         let start = CFAbsoluteTimeGetCurrent()
         let shownAtStart = store.shownFrames
         var lastTick = start
@@ -1759,10 +1764,15 @@ enum SelfTest {
             lastCPU = cpuNow
             let t = tickNow - start
             if exploding {
-                if arguments.contains("--light") {
-                    if lightFrom == nil, store.explodedFrames > 0 { lightFrom = t + 1 }
-                    if let from = lightFrom, t >= from, explodedAt == 0 { explodedAt = max(store.explodedFrames, 1) }
-                } else if t > 0.9, explodedAt == 0 { explodedAt = store.explodedFrames }
+                if lightFrom == nil, store.explodedFrames > 0 { lightFrom = t + 1 }
+                if let from = lightFrom, t >= from, explodedAt == 0 { explodedAt = max(store.explodedFrames, 1) }
+                if !swaps.isEmpty, let from = lightFrom, t >= from + Double(swapped) {
+                    var next = swaps[swapped % swaps.count]
+                    next.appearance = store.document.appearance
+                    next.showCurrent()
+                    store.document = next
+                    swapped += 1
+                }
                 if t > 0.9 {
                     if arguments.contains("--explodezoom") {   // pinch: zoom between 1 and 2.2 instead of turning
                         // --explodezoomrange a,b: between those zooms instead, slowly (every resolution step on the way)

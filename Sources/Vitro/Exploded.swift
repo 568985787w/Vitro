@@ -2846,7 +2846,8 @@ final class ExplodedNSView: NSView {
         lastFrame = frame
         waitingSince = nil
         if stalled { stalled = false }   // (this frame may be older than where the planes are now: not moved back)
-        else if syncing, let v = frame.view { layoutPlanes(v) }
+        // (Not to the view of a frame made for another document: it may have fewer planes than this one.)
+        else if syncing, let v = frame.view, v.depths.count == order.count { layoutPlanes(v) }
         frames += 1
         store?.explodedFrames += 1
         if SelfTest.arguments.contains("--exploded") {
