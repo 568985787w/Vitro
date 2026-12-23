@@ -1156,6 +1156,13 @@ final class RenderEngine {
         }
     }
 
+    /// What Automatic is for the highlights in an icon: Inside where its plate has a colour as light as white, Outside on any
+    /// other, whatever colours the layers have. For a layer drawn without the plate, which the renderer reads it from.
+    /// Measured 2026-12-23: HSL lightness 0.99 in Display P3, of one of the plate's colours (`--specularcheck`).
+    static func automaticSpecular(_ d: SceneDocument) -> SpecularKind {
+        plate(d)?.colors.contains { (Rasterizer.lightness($0) ?? 0) >= 0.99 } == true ? .inside : .outside
+    }
+
     static let transparentPixel: CGImage = Rasterizer.context(1, 1)!.makeImage()!
     static let opaquePixel: CGImage = {
         let ctx = Rasterizer.context(1, 1)!

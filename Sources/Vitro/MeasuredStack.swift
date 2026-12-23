@@ -347,6 +347,7 @@ final class MeasuredStack {
         var one = ExplodedRenderer.plane(d, group: s.group, layer: s.layer)
         one.groups[0].blendMode = .normal
         if reading.colour {
+            if one.groups[0].specular == .automatic { one.groups[0].specular = RenderEngine.automaticSpecular(d) }
             one.background = Fill(kind: .none)   // (not in these pictures: another one measures nothing again)
             one.generation = d.generation(of: g)
             one.groups[0].generation = nil
