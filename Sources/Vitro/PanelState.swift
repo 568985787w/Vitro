@@ -61,7 +61,6 @@ struct CommandState: Equatable {
     var isIcon = false, bakeEffects = false
     var rightToLeft = false
     var canPreviewRightToLeft = false
-    var backdropFollows = true
     var sidebarVisible = true
     var generation = 27
     var canSelectParent = false

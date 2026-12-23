@@ -129,10 +129,11 @@ final class Store: ObservableObject {
     @Published var backdropKind = BackdropKind(rawValue: UserDefaults.standard.string(forKey: "backdropKind") ?? "") ?? .solid {
         didSet { UserDefaults.standard.set(backdropKind.rawValue, forKey: "backdropKind"); refreshBackdrop(); canvasSink?(); explodedSink?() }
     }
-    /// A picture or checkerboard backdrop moves and zooms with the canvas, as Icon Composer's (on), or stays where it
-    /// is, as a desktop behind icons (off). Moving with the canvas, what lies behind the icon never changes.
+    /// Settings ▸ General: a picture or checkerboard backdrop moves and zooms with the canvas, as Icon Composer's (on),
+    /// or stays where it is, as a desktop behind icons (off). Moving with the canvas, what lies behind the icon never
+    /// changes.
     @Published var backdropFollowsCanvas = UserDefaults.standard.object(forKey: "backdropFollowsCanvas") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(backdropFollowsCanvas, forKey: "backdropFollowsCanvas"); canvasSink?(); syncPanels() }
+        didSet { UserDefaults.standard.set(backdropFollowsCanvas, forKey: "backdropFollowsCanvas"); canvasSink?() }
     }
     /// The picture backdrop's file (an image, or a macOS wallpaper), kept between launches.
     @Published var backdropURL: URL? = UserDefaults.standard.string(forKey: "backdropPath").map { URL(fileURLWithPath: $0) } {
@@ -586,7 +587,7 @@ final class Store: ObservableObject {
                                          canCopyStyle: canCopyStyle, canPasteStyle: canPasteStyle, canAlign: canAlign,
                                          canDistribute: canDistribute, canFitToGrid: canFitToGrid, canRotate: canRotate, canSplit: canSplit, canMerge: canMerge, canCombine: canCombine, canConvertText: canConvertTextToShape, canTransform: canFreeTransform, transforming: freeTransforming, canFitToFourGroups: fitGroups, showGrid: showGrid, snapToGuides: snapToGuides, exploded: exploded,
                                          previewGrid: previewGrid, isIcon: isIcon, bakeEffects: d.bakeEffects == true,
-                                         rightToLeft: d.rightToLeft == true, canPreviewRightToLeft: d.anythingMirrors, backdropFollows: backdropFollowsCanvas,
+                                         rightToLeft: d.rightToLeft == true, canPreviewRightToLeft: d.anythingMirrors,
                                          sidebarVisible: columnVisibility != .detailOnly, generation: d.generation, canSelectParent: canSelectParent,
                                          hasVideo: playback.path != nil, videoPlaying: playback.playing, sceneVideo: video.path != nil,
                                          glassMaps: glassMaps))

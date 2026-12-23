@@ -163,7 +163,6 @@ struct AppCommands: Commands {
                 }
             }
             .disabled(!s.isIcon)
-            Toggle("Background Moves with Canvas", isOn: Binding(get: { s.backdropFollows }, set: { store.backdropFollowsCanvas = $0 }))
             Button(s.exploded ? "Hide Exploded View" : "Show Exploded View") { store.toggleExploded() }
                 .keyboardShortcut("e", modifiers: [.command, .control])   // (⌥⌘E is Effects Disabled)
             Button(s.previewGrid ? "Hide Preview" : "Show Preview") { store.togglePreviewGrid() }

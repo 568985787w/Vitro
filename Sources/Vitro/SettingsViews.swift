@@ -64,6 +64,7 @@ struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section {
+                Toggle("Background moves with canvas", isOn: $store.backdropFollowsCanvas)
                 Picker("Preview resolution", selection: Binding(get: { store.previewResolution }, set: { store.setPreviewResolution($0) })) {
                     ForEach(PreviewResolution.choices, id: \.1) { Text($0.0).tag($0.1) }
                 }
