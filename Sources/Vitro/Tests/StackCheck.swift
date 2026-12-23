@@ -13,7 +13,8 @@ import GlassRenderer
 /// - turned with no space between the layers: still the flat picture, seen at an angle;
 /// - with the Render pane's Refraction and Blur steps off (not in Tinted), against the canvas again;
 /// - apart, nothing on a plane away from its layer (a highlight along the icon's outline went into every layer's picture);
-/// - under another light: measured quickly (while it turns) nearly, and once it rests the same as measured afresh.
+/// - under another light: measured quickly (while it turns) nearly, at half the resolution and in full, and once it rests
+///   the same as measured afresh.
 /// Measured without the plate step (`MeasuredStack.bleedSteps`), Clear Light must fail for one of the icons at least, or
 /// the check no longer sees what it is for (an icon without dark glass edges shows no difference).
 /// `--out`: the canvas's picture and the stack's side by side, and five times their difference.
@@ -179,16 +180,24 @@ extension SelfTest {
             var lit = d
             lit.lightAngle += 1.2
             var turning = request(lit)
-            turning.moving = true
+            (turning.moving, turning.halvesLight) = (true, true)
             func off(_ a: FloatPixels, _ b: FloatPixels) -> Double { zip(a.p, b.p).reduce(0) { $0 + Double(abs($1.0 - $1.1)) } / Double(a.w * a.h) }
             // (Turned there: the frame before was made under nearly the same light.)
             turning.document.lightAngle -= 0.03
             _ = renderer.render(turning)
             turning.document.lightAngle = lit.lightAngle
-            if let quick = shown(renderer.render(turning)), let rests = shown(renderer.render(request(lit))), let afresh = shown(ExplodedRenderer().render(request(lit))) {
-                write("\(title), another light", [afresh, rests, quick])
-                check("\(title), another light", off(quick, afresh) < (d.icon == nil ? 0.015 : mono ? 0.008 : 0.005) && off(rests, afresh) < (mono ? 0.0015 : 0.002),
-                      String(format: "%.5f off while it turns, %.5f at rest (the light changes %.5f)", off(quick, afresh), off(rests, afresh), off(flatShown, afresh)))
+            let halved = shown(renderer.render(turning))
+            // (In full, each of its two renders made once under this light and once before.)
+            turning.halvesLight = false
+            turning.document.lightAngle -= 0.03
+            _ = renderer.render(turning)
+            turning.document.lightAngle = lit.lightAngle
+            let full = shown(renderer.render(turning))
+            if let quick = halved, let full, let rests = shown(renderer.render(request(lit))), let afresh = shown(ExplodedRenderer().render(request(lit))) {
+                write("\(title), another light", [afresh, rests, quick, full])
+                let limit = d.icon == nil ? 0.015 : mono ? 0.008 : 0.005
+                check("\(title), another light", off(quick, afresh) < limit && off(full, afresh) < limit && off(rests, afresh) < (mono ? 0.0015 : 0.002),
+                      String(format: "%.5f off while it turns, %.5f in full, %.5f at rest (the light changes %.5f)", off(quick, afresh), off(full, afresh), off(rests, afresh), off(flatShown, afresh)))
             } else { check("\(title), another light", false, "nothing drawn") }
 
             if d.appearance == .clear, d.icon != nil {

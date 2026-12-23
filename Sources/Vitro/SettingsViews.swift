@@ -76,12 +76,16 @@ struct GeneralSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                Toggle("Show layers with opacity 0", isOn: Binding(get: { store.explodesEveryLayer }, set: { store.setExplodesEveryLayer($0) }))
+                Toggle(isOn: Binding(get: { store.explodesEveryLayer }, set: { store.setExplodesEveryLayer($0) })) {
+                    Text("Show layers with opacity 0")
+                    Text("Layers that only some appearances show then stay in place instead of sliding in and out.")
+                }
+                Toggle(isOn: Binding(get: { store.explodesHalfLight }, set: { store.setExplodesHalfLight($0) })) {
+                    Text("Reduce resolution while turning the light")
+                    Text("Highlights move more smoothly in icons with many layers, but look rough until the light stops.")
+                }
             } header: {
                 Text("Exploded View")
-            } footer: {
-                Text("Layers that only some appearances show then stay in place instead of sliding in and out.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

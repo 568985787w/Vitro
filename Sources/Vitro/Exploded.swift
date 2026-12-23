@@ -136,6 +136,7 @@ final class ExplodedRenderer {
         var fade = 1.0
         var requestedAt = CFAbsoluteTimeGetCurrent()
         var every = ExplodedRenderer.showsEveryLayer   // the layers it has planes of (`planes`)
+        var halvesLight = ExplodedRenderer.halvesTurningLight   // `moving`, under another light
     }
 
     /// One plane: the background or a layer.
@@ -202,6 +203,9 @@ final class ExplodedRenderer {
     /// Settings ▸ General: layers that show nothing at opacity 0 have planes too. The main thread's
     /// (`Store.explodesEveryLayer`); a request brings what it was made with.
     nonisolated(unsafe) static var showsEveryLayer = UserDefaults.standard.bool(forKey: "explodeEveryLayer")
+
+    /// Settings ▸ General: highlights at half the resolution while the light turns (`Store.explodesHalfLight`).
+    nonisolated(unsafe) static var halvesTurningLight = UserDefaults.standard.bool(forKey: "explodeHalfLight")
 
     /// A scene's System Glass group (SystemGlass.swift): one glass of all its shapes, the system's, drawn off screen over
     /// what is behind it from the camera for every view (`systemGlass(_:over:scale:)`). Its plane is the whole group (its
@@ -450,6 +454,7 @@ final class ExplodedRenderer {
             if shape?.key != outline || shape?.scale != r.scale {
                 shape = (outline, r.scale, d.icon == nil ? nil : iconShape(d, scale: r.scale, size: size).flatMap { rawSurface($0, size: size) })
             }
+            stack.halvesLight = r.halvesLight
             let made = stack.prepare(d, slots: slots, scale: r.scale, white: veil(1, size), black: veil(0, size), shape: shape?.surface,
                                      known: measured.map(\.stack), quick: r.moving)
             // It takes the place of the one with the same planes (an edit, another light), and of those at another scale. The

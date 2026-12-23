@@ -321,6 +321,14 @@ final class Store: ObservableObject {
         explodesEveryLayer = on
         UserDefaults.standard.set(on, forKey: "explodeEveryLayer")
     }
+    /// Settings ▸ General: in the exploded view, highlights at half the resolution while the light turns.
+    @Published var explodesHalfLight = ExplodedRenderer.halvesTurningLight {
+        didSet { ExplodedRenderer.halvesTurningLight = explodesHalfLight }
+    }
+    func setExplodesHalfLight(_ on: Bool) {
+        explodesHalfLight = on
+        UserDefaults.standard.set(on, forKey: "explodeHalfLight")
+    }
     @Published var problem: String?
     /// The exploded 3D view in place of the canvas (Exploded.swift). The canvas does not render meanwhile.
     @Published var exploded = false {

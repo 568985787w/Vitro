@@ -183,7 +183,7 @@ final class MeasuredStack {
         var exact: Bool
         var layer: Layer
         var spare: [MTLTexture] = []           // while the light turns: the parts before its last change,
-        var halves = Halves()                  // …and the renders they were made from
+        var pair = Pair()                      // …and the renders they were made from
     }
     private var maps: [UUID: (key: SceneDocument, maps: [MTLTexture])] = [:]    // a glass bends the same whatever its colour, light and scale
     private var engines: [UUID: (parts: RenderEngine, map: RenderEngine)] = [:]
@@ -228,7 +228,8 @@ final class MeasuredStack {
 
     /// Every layer's parts. `white`, `black`: pictures of the planes' size (`ExplodedRenderer.veil`); `shape`: the icon's.
     /// A layer as it was in one of `known` (the newest first) is taken over, one under another light only has its highlight
-    /// and edges measured again. `quick`: while the light turns, that takes one small render instead of three (`Halves`).
+    /// and edges measured again. `quick`: while the light turns, that takes one render instead of three (`Pair`), a small
+    /// one with `halvesLight`.
     func prepare(_ d: SceneDocument, slots: [ExplodedRenderer.Slot], scale: Double, white: CGImage, black: CGImage,
                  shape: IOSurface?, known: [Prepared] = [], quick: Bool = false) -> Prepared {
         let start = CFAbsoluteTimeGetCurrent()
@@ -365,12 +366,12 @@ final class MeasuredStack {
             (layer.parts, layer.box, layer.maps) = (before.layer.parts, before.layer.box, before.layer.maps)
             var now = Kept(one: one, still: still, scale: scale, veil: reading.veil, exact: true, layer: layer)
             if !l.glass { return (now, 0) }
-            if before.one == one, before.exact || quick { (now.exact, now.spare, now.halves) = (before.exact, before.spare, before.halves); return (now, 0) }
-            var halves = before.halves
+            if before.one == one, before.exact || quick { (now.exact, now.spare, now.pair) = (before.exact, before.spare, before.pair); return (now, 0) }
+            var pair = before.pair
             guard let (parts, renders) = relight(layer, Variants(one), engines[s.id]!, scale: scale, reading: reading, white: white, black: black, onBlack: onBlack,
-                                                 spare: before.spare, halves: &halves, quick: quick) else { return nil }
+                                                 spare: before.spare, pair: &pair, quick: quick) else { return nil }
             // (Nothing draws with a quick one's parts any more: the next light's go there. Another stack may hold those in full.)
-            if quick { (now.spare, now.halves) = (before.exact ? [] : before.layer.parts, halves) }
+            if quick { (now.spare, now.pair) = (before.exact ? [] : before.layer.parts, pair) }
             now.layer.parts = parts
             now.exact = !quick
             return (now, renders)
@@ -429,32 +430,35 @@ final class MeasuredStack {
         return true
     }
 
-    /// A quick relight's two renders, at half the size (but no smaller than the test pictures): over nothing (or black) and
-    /// over white. A frame renders one of them again, in turn: from one frame to the next the light turns little.
-    fileprivate struct Halves {
+    /// A quick relight at half the size, but no smaller than the test pictures.
+    var halvesLight = false
+
+    /// A quick relight's two renders: over nothing (or black) and over white. A frame renders one of them again, in turn:
+    /// from one frame to the next the light turns little.
+    fileprivate struct Pair {
         var pictures: [MTLTexture] = [], lights: [SIMD2<Double>] = [], older = 0
         func near(_ light: SIMD2<Double>) -> Bool { !lights.isEmpty && lights.allSatisfy { abs($0.x - light.x) < 0.2 && abs($0.y - light.y) < 0.2 } }
     }
 
-    /// The parts under another light: the highlight and dark edges again, the rest as it was. `quick`: from `halves`.
+    /// The parts under another light: the highlight and dark edges again, the rest as it was. `quick`: from `pair`.
     private func relight(_ layer: Layer, _ v: Variants, _ engines: (parts: RenderEngine, map: RenderEngine), scale: Double, reading: Reading,
-                         white: CGImage, black: CGImage, onBlack: Bool, spare: [MTLTexture], halves: inout Halves, quick: Bool) -> (parts: [MTLTexture], renders: Int)? {
-        let half = min(scale, max(scale / 2, Tests.of(v.one).scale)), ground = onBlack ? black : nil
-        let shot = quick && half < scale ? Shots(self, engines.map, scale: half) : Shots(self, engines.parts, scale: scale)
+                         white: CGImage, black: CGImage, onBlack: Bool, spare: [MTLTexture], pair: inout Pair, quick: Bool) -> (parts: [MTLTexture], renders: Int)? {
+        let small = halvesLight ? min(scale, max(scale / 2, Tests.of(v.one).scale)) : scale, ground = onBlack ? black : nil
+        let shot = quick && small < scale ? Shots(self, engines.map, scale: small) : Shots(self, engines.parts, scale: scale)
         let own, bright0, bright1: MTLTexture
         if quick {
             // (In Default and Dark as it is: the highlight is another without the lens. In Clear and Tinted the dark edges are
             // read from the one without.)
             let d = reading.colour ? v.one : v.bright, light = SIMD2(d.lightAngle, d.lightIntensity)
-            if halves.near(light), halves.pictures[0].width == Int((v.one.previewCanvas.width * shot.scale).rounded()) {
-                guard let again = shot(d, over: halves.older == 0 ? ground : white) else { return nil }
-                (halves.pictures[halves.older], halves.lights[halves.older]) = (again, light)
-                halves.older = 1 - halves.older
+            if pair.near(light), pair.pictures[0].width == Int((v.one.previewCanvas.width * shot.scale).rounded()) {
+                guard let again = shot(d, over: pair.older == 0 ? ground : white) else { return nil }
+                (pair.pictures[pair.older], pair.lights[pair.older]) = (again, light)
+                pair.older = 1 - pair.older
             } else {
                 guard let low = shot(d, over: ground), let high = shot(d, over: white) else { return nil }
-                halves = Halves(pictures: [low, high], lights: [light, light])
+                pair = Pair(pictures: [low, high], lights: [light, light])
             }
-            (own, bright0, bright1) = (halves.pictures[0], halves.pictures[0], halves.pictures[1])
+            (own, bright0, bright1) = (pair.pictures[0], pair.pictures[0], pair.pictures[1])
         } else {
             guard let a = shot(v.one, over: ground), let b = shot(v.bright, over: ground), let c = shot(v.bright, over: white) else { return nil }
             (own, bright0, bright1) = (a, b, c)
