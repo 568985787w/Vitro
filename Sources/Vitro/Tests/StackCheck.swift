@@ -3,7 +3,8 @@ import GlassRenderer
 
 /// --stackcheck <file.icon> … [--appearances default,dark,…] [--out folder]: the exploded view's picture (`MeasuredStack`),
 /// for each icon and appearance, and in Default and Dark for a scene with a wide canvas and chromatic dispersion and for
-/// one of glows that add their light over grey (where they end, the glow under them must not lose a line):
+/// two of glows that add their light, over grey (where they end, the glow under them must not lose a line) and over white
+/// (lighter than white, as a group above shows):
 /// - laid flat, as its view shows it over grey, against the canvas's render over the same grey: little difference on
 ///   average, nothing drawn outside the icon; in Clear and Tinted hardly any pixel much lighter (glass edges keep their
 ///   dark outlines). Not at an icon's own outline: its rim is the bottom plane's, under the layers that reach it. In
@@ -244,6 +245,30 @@ extension SelfTest {
             d.groups = [glows]
             d.background = Fill(kind: .solid, color: RGBA(r: 0.4, g: 0.4, b: 0.4))
             run(d, "glows, \(appearance.title)", within: 0.0015)
+
+            // A glow over white is lighter than white, which shows where a group above it darkens (left) or is cut to white
+            // (right); a group that adds its light and lets some of what is below through, with a layer half over another.
+            func part(_ name: String, _ x: Double, _ y: Double, _ mode: BlendMode, _ layers: [LayerModel]) -> GroupModel {
+                var g = GroupModel(name: name, layers: layers.map { l in
+                    var l = l
+                    (l.x, l.y, l.width, l.height) = (x, y, 500, 300)
+                    return l
+                })
+                (g.blendMode, g.specular, g.shadow) = (mode, .off, .off)
+                return g
+            }
+            let blue = RGBA(r: 0, g: 0.41, b: 0.794), white = RGBA(r: 1, g: 1, b: 1)
+            func plain(_ colour: RGBA, _ opacity: Double = 1) -> LayerModel {
+                var l = glow("Plain", 0, colour, to: 1)
+                (l.blendMode, l.opacity) = (.normal, opacity)
+                return l
+            }
+            var half = part("Added", 1550, 540, .plusLighter, [plain(white), plain(blue, 0.5)]), lit = part("Lit", 500, 540, .normal, [plain(white), glow("Glow", 0, blue, to: 1)])
+            (half.translucencyOn, half.translucency) = (true, 0.5)
+            for i in lit.layers.indices { (lit.layers[i].width, lit.layers[i].height) = (900, 800) }
+            lit.layers[1].opacity = 0.48
+            d.groups = [lit, half, part("Soft", 700, 700, .softLight, [plain(RGBA(r: 0.1, g: 0.6, b: 0.9))]), part("Darker", 300, 400, .plusDarker, [plain(RGBA(r: 0.1, g: 0.6, b: 1))])]
+            run(d, "light over white, \(appearance.title)", within: 0.0003)
         }
         exit(failed ? 1 : 0)
     }

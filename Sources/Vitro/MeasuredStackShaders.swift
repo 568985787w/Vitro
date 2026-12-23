@@ -14,7 +14,7 @@ extension MeasuredStack {
     typedef texture2d<float, access::read> In;
     typedef texture2d<float, access::write> Out;
     typedef texture2d<float> Tex;
-    struct Plane { float4 x, y, origin, view; float veil; int mode, glass, look; float4 box; float adds; };
+    struct Plane { float4 x, y, origin, view; float veil; int mode, glass, look; float4 box; };
     constant int BENDS = 1, BLURS = 2, SPLITS = 4;   // Plane.look
 
     // ---- Measuring
@@ -199,7 +199,7 @@ extension MeasuredStack {
     // What a pixel holds while a group is drawn. picture: the finished groups; w: the group's shadow. fills: the group's
     // fill and its cover. lights: its highlight and that one's cover. seen: the picture below as the group's glass shows
     // it; w: how much of the pixel is glass that has. (A grey's y and z: in picture and seen its dark edges and shade, in
-    // fills those of the group.)
+    // fills those of the group.) From a group's first layer to its end picture.x is how much its artwork covers.
     struct S { float4 picture [[color(0)]]; float4 fills [[color(1)]]; float4 lights [[color(2)]]; float4 seen [[color(3)]]; };
 
     // How much of a pixel lies on the canvas, inside the icon's shape.
@@ -222,8 +222,8 @@ extension MeasuredStack {
         S o; o.picture = float4(now, 0); o.fills = 0; o.lights = 0; o.seen = float4(now, 0); return o;
     }
 
-    // (Colours beyond sRGB, above 1 or below 0, go in as they are: the renderer doesn't cut them either, but for a whole
-    // group that adds its light, which takes none away: `endGroup`.)
+    // (Colours above 1 or below 0 go in as they are and come out so: the renderer cuts them in the finished picture,
+    // `drawn`. It cuts a group that adds its light and soft light before: `endGroup`, `addLayer`.)
     static float3 mixed(int mode, float3 b, float3 s) {
         switch (mode) {
         case 1: return min(b, s);
@@ -231,7 +231,7 @@ extension MeasuredStack {
         case 3: return b + s - 1;
         case 4: return max(b, s);
         case 5: return b + s - b * s;
-        case 6: return min(b + s, 1.0);
+        case 6: return b + s;
         case 7: return select(1 - 2 * (1 - b) * (1 - s), 2 * b * s, b <= 0.5);
         case 8: return select(1 - 2 * (1 - b) * (1 - s), 2 * b * s, s <= 0.5);
         case 9: return (1 - 2 * s) * b * b + 2 * s * b;
@@ -279,37 +279,36 @@ extension MeasuredStack {
         }
 
         // Its fill over the group's fills so far.
-        // (Added light is cut at white: `most`, which its group's opacity lowers. Never below what was there: where a glow
-        // ends, too little of it is left to tell that opacity, and the light under it lost a line.)
-        float art = m.y, cover = s.fills.w; float3 under = s.fills.rgb, fill = a.rgb + (1 - art) * under;
-        float most = saturate(a.w / max(art, 0.001));
+        float art = m.y, cover = s.fills.w, covers = a.w + (1 - art) * cover; float3 under = s.fills.rgb, fill = a.rgb + (1 - art) * under;
         if (u.mode != 0 && cover > 0.001 && art > 0.001) {
             float3 own = artFill / art;
-            fill = u.mode == 6 ? min(under + a.rgb, max(most * cut, under)) : fill + art * cover * (mixed(u.mode, under / cover, own) - own);
+            fill += art * cover * (mixed(u.mode, under / cover, own) - (u.mode == 9 ? saturate(own) : own));
+            if (u.mode == 9) fill = clamp(fill, 0.0, covers);
+            // (A grey's added light is cut at white, which its group's opacity lowers. Never below what was there: where a
+            // glow ends, too little of it is left to tell that opacity, and the light under it lost a line.)
+            if (!colour && u.mode == 6) fill = min(fill, max(saturate(a.w / art) * cut, under));
         }
         // Highlights and dark edges: over the fills; an upper glass hides those under it wherever it is.
         float k = u.glass ? max(1 - m.w * 50, 0.0) : 1;
         if (!colour) fill = float3(max(fill.r, 0.0), max(a.y, k * under.y), 1 - (1 - a.z) * (1 - under.z));
-        o.fills = float4(fill, a.w + (1 - art) * cover);
+        o.fills = float4(fill, covers);
+        o.picture.x = art + (1 - art) * (cover > 0 ? s.picture.x : 0);
         if (u.glass) o.lights = b + k * s.lights;
         o.picture.w = 1 - (1 - m.x) * (1 - s.picture.w);
-        // A group that adds its light (Plus Lighter) is cut at white before its translucency lets what is below through,
-        // but after its opacity and its layers' (u.adds: 1 / the group's).
-        if (u.adds > 0 && art > 0.001) {
-            float3 white = most * u.adds * max(1 - o.seen.rgb * (1 - o.picture.w), 0.0) / u.veil;
-            if (!colour) white.yz = INFINITY;
-            o.fills.rgb = min(o.fills.rgb, max(white, under));
-        }
         return o;
     }
 
-    // The group onto the picture. group: what white reads as, the blend mode.
+    // The group onto the picture. group: what white reads as, the blend mode, its opacity.
+    // One that adds its light (Plus Lighter) is cut at white, after its opacity but before its translucency (`leaves`: how
+    // much of it that leaves) lets what is below through.
     fragment S endGroup(V v [[stage_in]], S s, constant float4& group [[buffer(0)]]) {
         float veil = group.x, cover = s.fills.w, light = min(s.lights.w, 1.0), shadow = s.picture.w; int mode = int(group.y);
         float3 fill = veil * s.fills.rgb, below = s.seen.rgb * (1 - shadow);
+        float leaves = min(cover / max(s.picture.x * group.z, 0.001), 1.0);
         float3 white = mode == 0 || cover < 0.001 ? fill + (1 - cover) * below
-                     : mode == 6 ? min(below + max(fill, 0.0), 1.0)
+                     : mode == 6 ? below + clamp(fill, 0.0, leaves * max(1 - below, 0.0))
                      : (1 - cover) * below + cover * mixed(mode, below, fill / cover);
+        if (mode == 9 && cover >= 0.001) white = saturate(white);
         white = white * (1 - light) + veil * s.lights.rgb;
         if (!colour) {
             float through = (1 - cover) * (1 - light) * (1 - shadow);
@@ -323,8 +322,17 @@ extension MeasuredStack {
         S o = s; o.picture.rgb = mix(s.picture.rgb, picture.sample(deep, v.uv).rgb, where.sample(flat, v.uv).r * onCanvas(v.uv)); return o;
     }
 
+    // A colour as the renderer's finished picture has it: cut in Display P3, at 0 and at a little more than white.
+    static float3 linear(float3 c) { float3 a = abs(c); return sign(c) * select(powr((a + 0.055) / 1.055, 2.4), a / 12.92, a <= 0.04045); }
+    static float3 encoded(float3 c) { float3 a = abs(c); return sign(c) * select(1.055 * powr(a, 1 / 2.4) - 0.055, a * 12.92, a <= 0.0031308); }
+    static float3 drawn(float3 c) {
+        const float3x3 toP3 = float3x3(float3(0.8224621, 0.0331942, 0.0170826), float3(0.1775380, 0.9668058, 0.0723974), float3(0, 0, 0.9105199));
+        const float3x3 toRGB = float3x3(float3(1.2249402, -0.0420569, -0.0196376), float3(-0.2249402, 1.0420571, -0.0786361), float3(0, 0, 1.0982735));
+        return encoded(toRGB * linear(clamp(encoded(toP3 * linear(c)), 0.0, 1.083)));
+    }
+
     fragment S addRest(V v [[stage_in]], S s, constant float& strength [[buffer(0)]], Tex rest [[texture(0)]]) {
-        S o = s; o.picture.rgb += rest.sample(flat, v.uv).rgb * strength * onCanvas(v.uv); return o;
+        S o = s; o.picture.rgb = drawn(s.picture.rgb) + rest.sample(flat, v.uv).rgb * strength * onCanvas(v.uv); return o;
     }
 
     // Clear and Tinted: the bottom plane, the glass plate, drawn over what the camera sees behind it. In Tinted Dark less
@@ -356,6 +364,7 @@ extension MeasuredStack {
     fragment S finishView(V v [[stage_in]], S s, constant float4& stage [[buffer(0)]], constant float4& tint [[buffer(1)]], In in [[texture(0)]], In behind [[texture(1)]]) {
         uint2 p = uint2(v.p.xy); float3 c = in.read(p).rgb, b = is_null_texture(behind) ? stage.rgb : behind.read(p).rgb;
         if (!colour) c = blended(s.fills.rgb + (1 - s.fills.a) * b, c, tint);
+        else if (any(abs(c - b) > 0.0005)) c = drawn(c);
         float3 darker = 1 - c / max(b, 0.0001), lighter = (c - b) / max(1 - b, 0.0001);
         float3 a = select(select(float3(0), lighter, c > b + 0.0005), darker, c < b - 0.0005);
         float cover = saturate(4 * max3(a.r, a.g, a.b));

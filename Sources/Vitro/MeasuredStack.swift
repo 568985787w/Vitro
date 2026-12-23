@@ -32,7 +32,7 @@ final class MeasuredStack {
         var glass: Bool
         var bends = false                      // shows what is below bent…
         var blur = 0.0                         // …or blurred: sigma, as a share of the canvas's shorter side
-        var adds = 0.0                         // in a translucent group with Plus Lighter: 1 / the group's opacity
+        var groupOpacity = 1.0
         /// Its fill and cover (a grey's: fill, dark edge, shade, cover) | its highlight and that one's cover | its shadow,
         /// the artwork's cover, its opacity, its glass | the artwork's fill (only for a blend mode).
         var parts: [MTLTexture] = []
@@ -334,7 +334,7 @@ final class MeasuredStack {
             layer.bends = ExplodedRenderer.refracts(d, group: s.group)
             layer.blur = ExplodedRenderer.blurs(d, group: s.group) ? g.blur / 16 : 0
         }
-        if g.blendMode == .plusLighter, g.translucencyOn, g.translucency > 0 { layer.adds = 1 / max(g.opacity, 0.001) }
+        layer.groupOpacity = g.opacity
         if let before, before.scale == scale, before.veil == reading.veil, before.still == still, !layer.bends || !before.layer.maps.isEmpty {
             (layer.parts, layer.box, layer.maps) = (before.layer.parts, before.layer.box, before.layer.maps)
             var now = Kept(one: one, still: still, scale: scale, veil: reading.veil, exact: true, layer: layer)
@@ -690,7 +690,6 @@ final class MeasuredStack {
         var mode: Int32, glass: Int32
         var look: Int32                  // 1 bends, 2 blurs, 4 splits colours
         var box: SIMD4<Float>
-        var adds: Float
     }
 
     /// The glass plate for the views from now on (Clear and Tinted). On any thread, before `plateDone` returns. Always in
@@ -837,7 +836,7 @@ final class MeasuredStack {
                 for (i, t) in [(5, l.maps.first), (6, soft[j]), (7, l.parts.count > 3 ? l.parts[3] : nil), (8, l.maps.count > 1 ? l.maps[1] : nil), (9, l.maps.last)] { e.setFragmentTexture(t ?? none, index: i) }
                 sheet(e, u)
             }
-            var group = SIMD4<Float>(s.reading.veil, Float(s.layers[n].groupMode.number), 0, 0)
+            var group = SIMD4<Float>(s.reading.veil, Float(s.layers[n].groupMode.number), Float(s.layers[n].groupOpacity), 0)
             e.setRenderPipelineState(pipelines.end)
             e.setFragmentBytes(&group, length: 16, index: 0)
             cover(e)
@@ -914,7 +913,7 @@ final class MeasuredStack {
         let w = Float(view.width), h = Float(view.height)
         return Plane(x: SIMD4(Float(x.x - o.x), Float(x.y - o.y), Float(x.w - o.w), 0), y: SIMD4(Float(y.x - o.x), Float(y.y - o.y), Float(y.w - o.w), 0),
                      origin: SIMD4(Float(o.x), Float(o.y), Float(o.w), 0), view: SIMD4(w, h, 1 / w, 1 / h), veil: veil,
-                     mode: Int32(l.mode.number), glass: l.glass ? 1 : 0, look: (l.bends ? 1 : 0) + (l.blur > 0 ? 2 : 0) + (l.maps.count > 1 ? 4 : 0), box: l.box, adds: Float(l.adds))
+                     mode: Int32(l.mode.number), glass: l.glass ? 1 : 0, look: (l.bends ? 1 : 0) + (l.blur > 0 ? 2 : 0) + (l.maps.count > 1 ? 4 : 0), box: l.box)
     }
 
     /// Where a layer lies in the view, in whole pixels.
