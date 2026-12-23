@@ -50,7 +50,7 @@ struct RenderState: Equatable {
 
 struct CommandState: Equatable {
     var canUndo = false, canRedo = false, canDelete = false
-    var showStats = false, inspectorVisible = true
+    var inspectorVisible = true
     var canCopyStyle = false, canPasteStyle = false, canAlign = false, canDistribute = false, canFitToGrid = false
     var canRotate = false, canSplit = false, canMerge = false, canCombine = false, canConvertText = false
     var canTransform = false, transforming = false

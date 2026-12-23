@@ -292,8 +292,8 @@ final class Store: ObservableObject {
     /// The canvas's performance overlay: off until turned on (`setPerformanceOverlay`), then kept.
     @Published var showStats = UserDefaults.standard.bool(forKey: "showPerformanceOverlay") { didSet { canvasSink?(); syncPanels() } }
 
-    /// View ▸ Show Performance Overlay and Settings ▸ Advanced: remembered for the next launch (tests that hide
-    /// the overlay set `showStats` and leave the setting alone).
+    /// Settings ▸ Advanced: remembered for the next launch (tests that hide the overlay set `showStats` and leave the
+    /// setting alone).
     func setPerformanceOverlay(_ on: Bool) {
         showStats = on
         UserDefaults.standard.set(on, forKey: "showPerformanceOverlay")
@@ -582,7 +582,7 @@ final class Store: ObservableObject {
                                        glassMaps: glassMaps))
         let fitGroups = canFitToFourGroups
         commandState.update(CommandState(canUndo: canUndo, canRedo: canRedo, canDelete: canDelete,
-                                         showStats: showStats, inspectorVisible: inspectorVisible,
+                                         inspectorVisible: inspectorVisible,
                                          canCopyStyle: canCopyStyle, canPasteStyle: canPasteStyle, canAlign: canAlign,
                                          canDistribute: canDistribute, canFitToGrid: canFitToGrid, canRotate: canRotate, canSplit: canSplit, canMerge: canMerge, canCombine: canCombine, canConvertText: canConvertTextToShape, canTransform: canFreeTransform, transforming: freeTransforming, canFitToFourGroups: fitGroups, showGrid: showGrid, snapToGuides: snapToGuides, exploded: exploded,
                                          previewGrid: previewGrid, isIcon: isIcon, bakeEffects: d.bakeEffects == true,

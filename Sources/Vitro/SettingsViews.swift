@@ -1,6 +1,62 @@
 import AppKit
 import SwiftUI
 
+/// The Settings window's tabs. The window takes each tab's height, its bottom edge moving there from the last one's.
+struct SettingsTabs: View {
+    let store: Store
+    @State private var height: CGFloat?
+
+    var body: some View {
+        TabView {
+            GeneralSettingsView(store: store).modifier(SettingsPage(height: $height))
+                .tabItem { Label("General", systemImage: "gearshape") }
+            ImportsSettingsView().modifier(SettingsPage(height: $height))
+                .tabItem { Label("Imports", systemImage: "tray.and.arrow.down") }
+            AdvancedSettingsView(store: store).modifier(SettingsPage(height: $height))
+                .tabItem { Label("Advanced", systemImage: "gearshape.2") }
+        }
+        .windowResizeAnchor(.top)
+    }
+}
+
+/// A tab at its own height, in the window's (`height`), which follows it. SwiftUI alone changes the window's height at
+/// once, and with the tab's selection animated the new tab slides in from the middle and the window first jumps the
+/// wrong way.
+private struct SettingsPage: ViewModifier {
+    @Binding var height: CGFloat?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            // A grouped form is a scroll view: this one has nothing to scroll, but showed its scroller on the way.
+            .scrollDisabled(true)
+            .scrollIndicators(.never)
+            .scrollEdgeEffectHidden(true, for: .all)
+            .frame(width: 520)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self, of: \.size.height) { new in
+                guard height != new else { return }
+                withAnimation(height == nil || reduceMotion ? nil : .easeInOut(duration: 0.25)) { height = new }
+            }
+            .modifier(SettingsHeight(height: height))
+    }
+}
+
+/// The window's height on its way: laid out anew at each step, so the tab stays at the top (an animated `frame` alone
+/// moves the toolbar's background along), and in whole points: between two, the form's scroll view goes in and out from
+/// under the toolbar, which flickers.
+private struct SettingsHeight: ViewModifier, Animatable {
+    var height: CGFloat?
+    var animatableData: CGFloat {
+        get { height ?? 0 }
+        set { if height != nil { height = newValue } }
+    }
+
+    func body(content: Content) -> some View {
+        content.transaction { $0.animation = nil }.frame(height: height?.rounded(.up), alignment: .top)
+    }
+}
+
 /// Settings ▸ General: how the canvas and the exploded view show things (it never changes what is exported).
 struct GeneralSettingsView: View {
     @ObservedObject var store: Store
@@ -28,8 +84,6 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520)
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -47,8 +101,6 @@ struct AdvancedSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520)
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

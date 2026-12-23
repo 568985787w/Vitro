@@ -48,13 +48,7 @@ struct VitroApp: App {
         .restorationBehavior(.disabled)
         .commandsRemoved()
         // App-wide preferences (the inspector holds the document's): as in Apple's apps, a tab per topic.
-        Settings {
-            TabView {
-                GeneralSettingsView(store: store).tabItem { Label("General", systemImage: "gearshape") }
-                ImportsSettingsView().tabItem { Label("Imports", systemImage: "tray.and.arrow.down") }
-                AdvancedSettingsView(store: store).tabItem { Label("Advanced", systemImage: "gearshape.2") }
-            }
-        }
+        Settings { SettingsTabs(store: store) }
     }
 }
 
@@ -170,7 +164,6 @@ struct AppCommands: Commands {
             }
             .disabled(!s.isIcon)
             Toggle("Background Moves with Canvas", isOn: Binding(get: { s.backdropFollows }, set: { store.backdropFollowsCanvas = $0 }))
-            Button(s.showStats ? "Hide Performance Overlay" : "Show Performance Overlay") { store.setPerformanceOverlay(!store.showStats) }
             Button(s.exploded ? "Hide Exploded View" : "Show Exploded View") { store.toggleExploded() }
                 .keyboardShortcut("e", modifiers: [.command, .control])   // (⌥⌘E is Effects Disabled)
             Button(s.previewGrid ? "Hide Preview" : "Show Preview") { store.togglePreviewGrid() }

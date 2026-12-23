@@ -87,8 +87,6 @@ struct ImportsSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520)
-        .fixedSize(horizontal: false, vertical: true)   // the Settings window takes each tab's height
         .task(id: path) {
             let s = await Task.detached { ImportsFolder.size() }.value
             size = s
