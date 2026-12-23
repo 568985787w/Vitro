@@ -489,10 +489,13 @@ final class MeasuredStack {
         init(_ canvas: CGSize) {
             scale = Double(MeasuredStack.side) / max(canvas.width, canvas.height, 1)
             let w = Int((canvas.width * scale).rounded()), h = Int((canvas.height * scale).rounded())
-            /// A grey picture, but its outermost pixels (see `ExplodedRenderer.veil`).
+            /// A grey picture, but the pixels in its corners (see `ExplodedRenderer.veil`).
             func test(_ grey: (Float, Float) -> Float) -> CGImage {
                 var px = FloatPixels(w: w, h: h)
-                for y in 1..<(h - 1) { for x in 1..<(w - 1) { let v = grey(Float(x) + 0.5, Float(y) + 0.5); px.set(x, y, v, v, v, 1) } }
+                for y in 0..<h { for x in 0..<w where !((x == 0 || x == w - 1) && (y == 0 || y == h - 1)) {
+                    let v = grey(Float(x) + 0.5, Float(y) + 0.5)
+                    px.set(x, y, v, v, v, 1)
+                } }
                 return px.image()
             }
             white = test { _, _ in 1 }

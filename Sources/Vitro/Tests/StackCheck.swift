@@ -274,7 +274,7 @@ extension SelfTest {
     }
 }
 
-private extension FloatPixels {
+extension FloatPixels {
     /// A half-float surface's own values, no colour management.
     init?(raw s: IOSurface) {
         guard s.bytesPerElement == 8 else { return nil }

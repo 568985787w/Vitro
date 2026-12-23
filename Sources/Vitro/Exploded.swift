@@ -649,8 +649,9 @@ final class ExplodedRenderer {
         }
     }
 
-    /// One grey over the whole plane but its outermost pixels (opaque over the whole canvas, the renderer takes a layer
-    /// for the background, which Clear leaves out).
+    /// One grey over the whole plane but the pixels in its corners (opaque over the whole canvas, the renderer takes a layer
+    /// for the background, which Clear leaves out). Without its outermost pixels all around, the renderer drew it another
+    /// pixel smaller on a watch's canvas, and where the circle reaches the edge every layer had a short black line.
     private func veil(_ grey: CGFloat, _ size: CGSize) -> CGImage {
         // One per size: the system's finaliser keeps every layer image it is handed (`RenderEngine.reuse`).
         if let v = veilImages[grey], v.width == Int(size.width), v.height == Int(size.height) { return v }
@@ -658,7 +659,8 @@ final class ExplodedRenderer {
         let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: Rasterizer.sRGB,
                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         ctx.setFillColor(CGColor(gray: grey, alpha: 1))
-        ctx.fill(CGRect(x: 1, y: 1, width: w - 2, height: h - 2))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] { ctx.clear(CGRect(x: x, y: y, width: 1, height: 1)) }
         let v = ctx.makeImage()!
         veilImages[grey] = v
         return v

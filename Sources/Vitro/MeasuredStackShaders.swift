@@ -40,7 +40,7 @@ extension MeasuredStack {
         In bright0 [[texture(6)]], In bright1 [[texture(7)]], In shaded [[texture(8)]], In solid [[texture(9)]],
         Out fillOut [[texture(10)]], Out lightOut [[texture(11)]], Out marksOut [[texture(12)]], Out artOut [[texture(13)]]) {
         float veil = info.x; bool glass = info.y > 0;
-        uint2 p = clamp(at, uint2(1), uint2(own0.get_width() - 2, own0.get_height() - 2));   // the white picture leaves the outermost pixels out
+        uint2 p = clamp(at, uint2(1), uint2(own0.get_width() - 2, own0.get_height() - 2));   // the white picture leaves its corners out
         float3 own = value(own0, p, w), lit = value(bright0, p, w), art = value(art0, p, w), quiet = value(quiet0, p, w);
         // How much of the white each lets through.
         float k = saturate(meanOf(value(own1, p, w) - own) / veil), kArt = saturate(meanOf(value(art1, p, w) - art) / veil);

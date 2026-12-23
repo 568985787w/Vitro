@@ -1065,6 +1065,7 @@ enum SelfTest {
         if arguments.contains("--explode") { runExplodeCheck(); return true }
         if arguments.contains("--mipmapcheck") { runMipmapCheck(); return true }
         if arguments.contains("--stackcheck") { runStackCheck(); return true }
+        if arguments.contains("--planeedgecheck") { runPlaneEdgeCheck(); return true }
         if arguments.contains("--motioncheck") { runMotionCheck(); return true }
         if arguments.contains("--repeatcheck") { runRepeatCheck(); return true }
         if let i = arguments.firstIndex(of: "--simroundtrip"), i + 2 < arguments.count { MainActor.assumeIsolated { runSimRoundTrip(arguments[i + 1], arguments[i + 2]) }; return true }
