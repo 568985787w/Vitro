@@ -2213,7 +2213,7 @@ final class PreviewCanvasNSView: NSView {
     /// glass plate draws the backdrop it was handed, 8 % past the tile on each side), so the outline cuts that mask.
     /// Put in its place, and taken away after, it left the plate's backdrop square showing around the icon, over the
     /// tiles under it.
-    private static func outlineHost(_ layer: CALayer) -> CALayer {
+    static func outlineHost(_ layer: CALayer) -> CALayer {
         if let own = layer.mask, own.name != outlineName { return own }
         return layer
     }

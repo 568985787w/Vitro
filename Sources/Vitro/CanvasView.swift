@@ -249,6 +249,7 @@ final class CanvasNSView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             tileLayer.contents = image
+            tileLayer.showsLighterThanWhite(Self.isMono(store?.lastFrameDocument))
             tilePart = CGRect(x: r.minX / f.pixelSize.width, y: r.minY / f.pixelSize.height,
                               width: r.width / f.pixelSize.width, height: r.height / f.pixelSize.height)
             placeTile()
@@ -264,10 +265,18 @@ final class CanvasNSView: NSView {
             CATransaction.commit()
         }
         let drawn = frame?.base == true ? frame?.document : store?.lastFrameDocument
-        let watch = drawn.map { $0.icon != nil && $0.platform == .watch }
+        let watch = drawn.map(Self.isWatch)
         // The first frame of the other platform (iOS and macOS: a rounded square on a 1024 canvas; watchOS: a circle on
         // 1088): the shape morphs from the one to the other (`startMorph`, once the layer has its new size).
-        if image != nil, imageLayer.contents != nil, !imageLayer.isHidden, window != nil, let was = shownWatch, let now = watch, was != now {
+        let turned = image != nil && window != nil && shownWatch != nil && watch != nil && shownWatch != watch
+        if turned, let l = live, !l.tile.layer.isHidden, Self.isWatch(l.doc) == shownWatch {
+            // A Clear or Tinted icon over a picture: its live tile is the old one.
+            morph?.old.removeFromSuperlayer()
+            retiring?.tile.layer.removeFromSuperlayer(); retiring = nil
+            live = nil
+            liveStaleSince = nil
+            pendingMorph = (l.tile.layer, l.shown, Self.isWatch(l.doc), l.tile)
+        } else if turned, imageLayer.contents != nil, !imageLayer.isHidden, let was = shownWatch {
             morph?.old.removeFromSuperlayer()
             let old = CALayer()
             old.contents = imageLayer.contents
@@ -275,17 +284,19 @@ final class CanvasNSView: NSView {
             old.magnificationFilter = imageLayer.magnificationFilter
             old.minificationFilter = imageLayer.minificationFilter
             old.contentsScale = imageLayer.contentsScale
-            pendingMorph = (old, imageLayer.frame, was)
+            old.showsLighterThanWhite(imageLayer.preferredDynamicRange == .high)
+            pendingMorph = (old, imageLayer.frame, was, nil)
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // (System Glass under Icon Glass groups is in the picture: the render queue drew the scene's parts one over
         // another, `SceneDocument.stackParts`. The groups above them are system layers: `updateSystemGlass`.)
         imageLayer.contents = image
+        if image != nil { imageLayer.showsLighterThanWhite(Self.isMono(drawn)) }   // (the live glass may show next, or have shown)
         if drawn != nil { shownCanvas = drawn?.previewCanvas; shownWatch = watch }
         CATransaction.commit()
         // A tile showing an older scene waits for a newer render (`updateLive`); iOS glass sees the new one.
-        if live != nil, liveStaleSince != nil || liveWarmUntil != nil || live?.doc != store?.document { updateOverlays() }
+        if pendingMorph?.tile != nil || live != nil && (liveStaleSince != nil || liveWarmUntil != nil || live?.doc != store?.document) { updateOverlays() }
         else if !simShown.isEmpty { updateOverlays() }
     }
 
@@ -336,12 +347,19 @@ final class CanvasNSView: NSView {
     /// own size (stretched to the new canvas, a rounded square showed 6 % too large for a frame or two).
     private var shownCanvas: CGSize?
     private var shownWatch: Bool?
-    private var pendingMorph: (old: CALayer, rect: CGRect, watch: Bool)?
-    private var morph: (old: CALayer, until: CFTimeInterval)?
+    /// The old icon's layer, where it lies and its shape; the live tile it is, if it is one (kept while it shows).
+    private var pendingMorph: (old: CALayer, rect: CGRect, watch: Bool, tile: GRLiveTile?)?
+    private var morph: (old: CALayer, tile: GRLiveTile?)?
+
+    private static func isWatch(_ d: SceneDocument) -> Bool { d.icon != nil && d.platform == .watch }
+    private static func isMono(_ d: SceneDocument?) -> Bool { d?.icon != nil && d?.appearance.isMono == true }
 
     /// The render's layer where its own canvas lies (centred where the canvas is).
     private func renderRect(_ canvas: CGRect, doc: SceneDocument) -> CGRect {
-        guard let drawn = shownCanvas, drawn != doc.previewCanvas, drawn.width > 0 else { return canvas }
+        shownCanvas.map { Self.rect(of: $0, in: canvas, doc: doc) } ?? canvas
+    }
+    private static func rect(of drawn: CGSize, in canvas: CGRect, doc: SceneDocument) -> CGRect {
+        guard drawn != doc.previewCanvas, drawn.width > 0 else { return canvas }
         let k = canvas.width / doc.previewCanvas.width
         return CGRect(x: canvas.midX - drawn.width * k / 2, y: canvas.midY - drawn.height * k / 2, width: drawn.width * k, height: drawn.height * k)
     }
@@ -368,14 +386,13 @@ final class CanvasNSView: NSView {
     /// (0.42 s), the old fading out over the new. The artwork does not move: both are drawn at one scale about
     /// one centre; only the outline turns from a rounded square into a circle, 6 % larger (or back). With Reduce Motion,
     /// a crossfade alone.
-    private func startMorph(_ old: CALayer, from oldRect: CGRect, watch was: Bool) {
+    private func startMorph(_ old: CALayer, from oldRect: CGRect, watch was: Bool, tile: GRLiveTile?) {
         let newRect = imageLayer.frame
-        guard let host = imageLayer.superlayer, oldRect.width > 1, newRect.width > 1 else { return }
+        guard let host = imageLayer.superlayer, oldRect.width > 1, newRect.width > 1 else { old.removeFromSuperlayer(); return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        old.frame = oldRect
+        if tile == nil { old.frame = oldRect }   // (a live tile lies there, scaled)
         host.insertSublayer(old, above: imageLayer)
-        CATransaction.commit()
         let duration = 0.42
         let ease = CAMediaTimingFunction(controlPoints: 0.32, 0, 0.2, 1)
         let fadeOut = CABasicAnimation(keyPath: "opacity")
@@ -386,9 +403,13 @@ final class CanvasNSView: NSView {
             // The outline in each layer's own coordinates, from the old shape (the old canvas) to the new.
             let from = Self.outline(oldRect, circle: was), to = Self.outline(newRect, circle: !was)
             for l in [old, imageLayer] {
-                var shift = CGAffineTransform(translationX: -l.frame.minX, y: -l.frame.minY)
+                let r = l === old ? oldRect : newRect, k = l.bounds.width / r.width
+                var shift = CGAffineTransform(scaleX: k, y: k).translatedBy(x: -r.minX, y: -r.minY)
+                // (A live tile's own mask stays, and is what the outline cuts: `PreviewCanvasNSView.outlineHost`.)
+                let host = PreviewCanvasNSView.outlineHost(l)
                 let mask = CAShapeLayer()
-                mask.frame = l.bounds
+                mask.name = PreviewCanvasNSView.outlineName
+                mask.frame = host.bounds
                 mask.fillColor = CGColor(gray: 0, alpha: 1)
                 mask.path = to.copy(using: &shift)
                 let shape = CABasicAnimation(keyPath: "path")
@@ -397,15 +418,16 @@ final class CanvasNSView: NSView {
                 shape.duration = duration
                 shape.timingFunction = ease
                 mask.add(shape, forKey: "morph")
-                l.mask = mask
+                host.mask = mask
             }
         }
         old.add(fadeOut, forKey: "morph")   // (the new one under it opaque: both fading, the backdrop showed through)
-        let until = CACurrentMediaTime() + duration
-        morph = (old, until)
+        CATransaction.commit()   // (the outlines too without actions: with them, a Clear icon went dark for a moment as it turned)
+        morph = (old, tile)
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.02) { [weak self] in
             guard let self, let m = self.morph, m.old === old else { return }
             self.endMorph()
+            if self.live != nil { self.updateOverlays() }
         }
     }
 
@@ -424,6 +446,7 @@ final class CanvasNSView: NSView {
         morph = nil
         imageLayer.mask = nil
         CATransaction.commit()
+        if live != nil { warmLive() }   // (the new shape's tile, made meanwhile: `updateLive`)
     }
 
     func updateOverlays() {
@@ -450,7 +473,7 @@ final class CanvasNSView: NSView {
         if let m = pendingMorph {
             pendingMorph = nil
             CATransaction.commit()
-            startMorph(m.old, from: m.rect, watch: m.watch)
+            startMorph(m.old, from: m.rect, watch: m.watch, tile: m.tile)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
         }
@@ -615,8 +638,10 @@ final class CanvasNSView: NSView {
         guard was != b else { return }
         engine.iconBackdrop = b
         // The system's layers show the icon: they follow the backdrop themselves (a frame rendered later, after an edit,
-        // takes the backdrop set here).
-        guard store.document.icon != nil, store.document.appearance.isMono, !live else { return }
+        // takes the backdrop set here). But not while they are the platform's before: the render on its way was asked for
+        // with the backdrop where that one's canvas had it.
+        guard store.document.icon != nil, store.document.appearance.isMono,
+              !live || self.live.map({ Self.isWatch($0.doc) != Self.isWatch(store.document) }) == true else { return }
         // Only moved (a pan): the picture keeps its size.
         let moved = was.map { $0.picture === b.picture && $0.color == b.color && $0.pictureRect.size == b.pictureRect.size
                                 && $0.picture != nil } ?? false
@@ -877,7 +902,7 @@ final class CanvasNSView: NSView {
         var doc: SceneDocument
         var points: CGFloat        // the tile's width in points at scale 1 (the canvas's width when it was made)
         var scale: CGFloat         // its pixels per point
-        var shown = CGRect.null    // where it was last placed (fixed backdrop), with `shownKey`'s backdrop
+        var shown = CGRect.null    // where it was last placed, with `shownKey`'s backdrop
         var shownKey = ""
     }
     private var live: LiveCanvas?
@@ -929,6 +954,8 @@ final class CanvasNSView: NSView {
         place(&l, store, canvas: rect, picture: picture, anchored: anchored, scale: window.backingScaleFactor)
         live = l
         liveStaleSince = nil
+        // The render turns from the old platform's shape into this one: the tile, which has it already, waits.
+        if morph != nil { l.tile.layer.isHidden = true; return false }
         if var r = retiring {
             place(&r, store, canvas: rect, picture: picture, anchored: anchored, scale: window.backingScaleFactor)
             retiring = r
@@ -948,33 +975,43 @@ final class CanvasNSView: NSView {
         return store.lastFrameRequestedAt >= since
     }
 
-    /// One tile over the canvas, handed what is behind it.
-    private func place(_ l: inout LiveCanvas, _ store: Store, canvas rect: CGRect, picture: CGImage?, anchored: CGRect?, scale: CGFloat) {
+    /// The live tile draws its first frame (empty) under the render, and shows after it.
+    private func warmLive() {
+        liveWarmUntil = CFAbsoluteTimeGetCurrent() + 0.15
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in self?.updateOverlays() }
+    }
+
+    /// One tile over the canvas, handed what is behind it. Of the platform before, until the other's first render comes:
+    /// where its own canvas lies.
+    private func place(_ l: inout LiveCanvas, _ store: Store, canvas: CGRect, picture: CGImage?, anchored: CGRect?, scale: CGFloat) {
+        let own = l.doc.previewCanvas, now = store.document.previewCanvas
+        let rect = Self.rect(of: own, in: canvas, doc: store.document)
+        let anchored = anchored?.offsetBy(dx: (own.width - now.width) / 2, dy: (own.height - now.height) / 2)
         let k = rect.width / l.points
+        let moved = rect != l.shown
+        l.shown = rect
         l.tile.layer.isHidden = false
         l.tile.layer.position = rect.origin
         l.tile.layer.transform = CATransform3DMakeScale(k, k, 1)
-        let doc = store.document
         if let anchored {
             // Anchored to the canvas: the same piece however the canvas pans and zooms (again when the window's size
             // moves the backdrop).
             let key = "\(store.backdropKind) \(Self.pictureKey(store, picture)) \(anchored)"
             guard key != l.shownKey else { return }
-            let pw = doc.previewCanvas.width, t = l.points / pw   // tile points per canvas unit
+            let pw = own.width, t = l.points / pw   // tile points per canvas unit
             let m = pw * 0.08   // reaching 8 % past it: the plate's edges refract what lies just outside
-            let reach = CGRect(x: -m, y: -m, width: pw + 2 * m, height: doc.previewCanvas.height + 2 * m)
+            let reach = CGRect(x: -m, y: -m, width: pw + 2 * m, height: own.height + 2 * m)
             if let (crop, c) = anchoredPiece(store, picture: picture, anchored: anchored, reach: reach, pixelsPerUnit: t * l.scale) {
                 l.tile.setBackdrop(crop, rect: CGRect(x: c.minX * t, y: c.minY * t, width: c.width * t, height: c.height * t))
             }
             l.shownKey = key
-        } else if let backdrop = viewBackdrop(store, picture: picture, scale: scale), rect != l.shown || backdrop.key != l.shownKey {
+        } else if let backdrop = viewBackdrop(store, picture: picture, scale: scale), moved || backdrop.key != l.shownKey {
             let m = rect.width * 0.08
             if let (crop, c) = BackdropPicture.piece(of: backdrop.image, viewWidth: bounds.width, rect: rect.insetBy(dx: -m, dy: -m),
                                                      standIn: Self.stageColor(store)) {
                 l.tile.setBackdrop(crop, rect: CGRect(x: (c.minX - rect.minX) / k, y: (c.minY - rect.minY) / k,
                                                       width: c.width / k, height: c.height / k))
             }
-            l.shown = rect
             l.shownKey = backdrop.key
         }
     }
@@ -1010,6 +1047,7 @@ final class CanvasNSView: NSView {
             return
         }
         liveRetry?.work.cancel(); liveRetry = nil
+        liveEdit?.work.cancel(); liveEdit = nil
         buildLive(doc, points: points, scale: scale)
     }
 
@@ -1037,8 +1075,7 @@ final class CanvasNSView: NSView {
                         self.retiring?.tile.layer.removeFromSuperlayer()
                         self.retiring = nil
                         self.layer?.insertSublayer(tile.layer, above: self.backdropLayer)
-                        self.liveWarmUntil = CFAbsoluteTimeGetCurrent() + 0.15
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in self?.updateOverlays() }
+                        self.warmLive()
                     } else if let old = self.live, old.tile.layer.superlayer != nil {
                         self.retiring?.tile.layer.removeFromSuperlayer()
                         self.retiring = old

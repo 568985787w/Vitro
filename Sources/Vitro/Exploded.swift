@@ -1153,14 +1153,7 @@ final class ExplodedNSView: NSView {
 
     /// A frame's picture in its layer, and how light it may get.
     private static func show(_ picture: IOSurface?, mono: Bool, in layer: CALayer) {
-        // Clear's and Tinted's lightest parts are lighter than white, and the canvas's system layers show them so on a
-        // display that can: without a headroom Core Animation cut them at white, and leaving the view they lit up.
-        let range: CALayer.DynamicRange = mono ? .high : .standard
-        if layer.preferredDynamicRange != range {
-            layer.preferredDynamicRange = range
-            layer.contentsHeadroom = range == .high ? MeasuredStack.lightest : 0
-            layer.toneMapMode = range == .high ? .never : .automatic   // (cut at white where the display can't, as the canvas's)
-        }
+        layer.showsLighterThanWhite(mono)
         if (layer.contents as? IOSurface) !== picture { layer.contents = picture }
     }
 

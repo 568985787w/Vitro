@@ -1099,3 +1099,16 @@ private extension BlendMode {
         }
     }
 }
+
+extension CALayer {
+    /// Whether its picture may be lighter than white: Clear's and Tinted's lightest parts are, and the system's layers
+    /// (the canvas's live glass) show them so on a display that can. Without a headroom Core Animation cuts a picture at
+    /// white, and those parts lit up or went dark wherever one took over from the other.
+    func showsLighterThanWhite(_ on: Bool) {
+        let range: CALayer.DynamicRange = on ? .high : .standard
+        guard preferredDynamicRange != range else { return }
+        preferredDynamicRange = range
+        contentsHeadroom = on ? MeasuredStack.lightest : 0
+        toneMapMode = on ? .never : .automatic   // (cut at white where the display can't, as the system's layers)
+    }
+}

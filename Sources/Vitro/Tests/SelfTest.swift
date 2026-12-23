@@ -1740,6 +1740,9 @@ enum SelfTest {
         let changes = value("--explodechanges")?.split(separator: ",").map(String.init) ?? []
         let changeEvery = value("--explodechangeevery").flatMap(Double.init) ?? 1.5
         var changedAt: [Double] = [], hiddenLayer: UUID?
+        // --platformflip <seconds>: the canvas goes between the icon's square platform and watchOS, one change each time.
+        let platformEvery = value("--platformflip").flatMap(Double.init), platformAtStart = store.document.platform
+        var platformFlips = 0
         let start = CFAbsoluteTimeGetCurrent()
         let shownAtStart = store.shownFrames
         var lastTick = start
@@ -1803,6 +1806,12 @@ enum SelfTest {
                     } else if !arguments.contains("--light") {   // with --light, only the light turns
                         store.explodeCamera.yaw = -28 + 30 * sin((t - 0.9) * 1.5)
                     }
+                }
+            } else if let every = platformEvery {
+                if t >= 2 + Double(platformFlips) * every {
+                    platformFlips += 1
+                    store.document.platform = store.document.platform == .watch ? platformAtStart : .watch
+                    print(String(format: "platform %@ at %.3f", store.document.platform.title, Date().timeIntervalSince1970)); fflush(stdout)
                 }
             } else if panning, arguments.contains("--panflip") {
                 // --panflip: rests at A (to 5.5 s: the window comes up), then at B (to 7.5 s), then jumps between them every 50 ms: a screenshot
