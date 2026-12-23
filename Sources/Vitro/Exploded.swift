@@ -136,11 +136,8 @@ final class ExplodedRenderer {
     }
 
     struct Frame {
-        /// The view's picture (`MeasuredStack`). Default and Dark: laid over the stage. Clear and Tinted: blended with
-        /// `blend` onto the stage and the plate, the only plane then.
-        var picture: IOSurface?
-        var blend: String?
-        // The planes the view lays out itself: the plate, or every one of `renderChanges`.
+        var picture: IOSurface?           // the view's, to lay over the stage (`MeasuredStack`)
+        // Without it, the planes the view lays out itself (`renderChanges`).
         var ids: [UUID] = []              // the slots' ids, bottom to top
         var slots: [Int] = []             // each image's slot in the layout (its depth); slots that drew nothing are left out
         var images: [CIImage] = []        // as Core Image recipes (compositing, headless pictures)
@@ -149,7 +146,16 @@ final class ExplodedRenderer {
         var scale = 1.0
         var prepareMs = 0.0, composeMs = 0.0, gpuMs = 0.0, totalMs = 0.0
         var view: ExplodeProjection?      // the view the frame was made for, in view points
-        var requestedAt = 0.0
+        var requestedAt = 0.0, startedAt = CFAbsoluteTimeGetCurrent()
+        var drawing: MeasuredStack.Drawing?   // the picture's, which may still be on the GPU
+
+        func finished() -> Frame {
+            guard let drawing else { return self }
+            var f = self
+            f.gpuMs = drawing.gpuMs
+            f.totalMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
+            return f
+        }
     }
 
     /// The planes of a document, bottom to top: (group, layer) indices of every visible layer of a visible group, but
@@ -211,11 +217,6 @@ final class ExplodedRenderer {
         return out
     }
 
-    /// The compositing filter the system's icon layer blends an icon's content with (ICRIconRenderingLayer, read off the
-    /// live icon's layers): `clearIconBlendMode` for an encoded image, in Clear and Tinted light and dark, but Tinted Dark,
-    /// whose image is the tinted colour itself, which it screens onto what is behind.
-    static func iconBlend(_ a: Appearance) -> String { a == .tintedDark ? "screenBlendMode" : "clearIconBlendMode" }
-
     /// The document with only one layer, in its group (a System Glass group: whole).
     static func plane(_ d: SceneDocument, group gi: Int, layer li: Int) -> SceneDocument {
         var one = d
@@ -260,8 +261,8 @@ final class ExplodedRenderer {
     private let stack = MeasuredStack()
     private var ready: (key: SceneDocument, scale: Double, stack: MeasuredStack.Prepared, triedRest: Bool)?
     private var shape: (key: SceneDocument, scale: Double, surface: IOSurface?)?
-    private var plate: (key: SceneDocument, scale: Double, stage: CGColor, backdrop: IconBackdrop?, plate: (CIImage, IOSurface?))?
-    private var stagePicture: (image: CIImage, rect: CGRect, size: CGSize, stage: CGColor, surface: IOSurface)?
+    private var plate: (key: SceneDocument, scale: Double, stage: CGColor, backdrop: IconBackdrop?)?   // what the stack has the plate of
+    private var stagePicture: (image: CIImage, rect: CGRect, size: CGSize, stage: CGColor, space: CGColorSpace, surface: IOSurface)?
     private var changes: (key: SceneDocument, scale: Double, background: (CIImage, IOSurface?), planes: [UUID: (CIImage, IOSurface?)])?
     private let plateEngine = RenderEngine()   // the plate, and `renderChanges`
     private let shapeEngine = RenderEngine()
@@ -314,26 +315,32 @@ final class ExplodedRenderer {
                 guard let request = pending else { running = false; lock.unlock(); return false }
                 pending = nil
                 lock.unlock()
-                let frame = render(request)
-                DispatchQueue.main.async { self.onFrame?(frame) }
+                let frame = start(request)
+                (frame.drawing?.done ?? DispatchGroup()).notify(queue: .main) { self.onFrame?(frame.finished()) }
                 return true
             }
             if !more { return }
         }
     }
 
-    /// Renders one request on the calling thread (the render queue, or a headless check). Without a backdrop Clear and
-    /// Tinted (headless), and anything where the GPU's part or the system's live blend can't be had: `renderChanges`.
+    /// Renders one request on the calling thread (headless checks).
+    func render(_ r: Request) -> Frame {
+        let frame = start(r)
+        frame.drawing?.done.wait()
+        return frame.finished()
+    }
+
+    /// Renders one request on the render queue; the GPU may still be at the frame's picture (`Frame.drawing`). Without a
+    /// backdrop Clear and Tinted (headless), and anything where the GPU's part or the system's plate can't be had:
+    /// `renderChanges`.
     ///
     /// Clear and Tinted recolour everything in the scene, a background the renderer is given too (measured: a colour
     /// ramp comes back nearly flat grey in Clear, dark purple in Tinted Dark). The system draws such an icon's content as
-    /// the renderer's full-bleed image (channel-encoded, black where it leaves what is behind as it is) and blends it
-    /// onto whatever is behind with its `clearIconBlendMode` (the compositing filter ICRIconLayer gives its content
-    /// layer), in Tinted Dark, whose image is the tinted colour itself, with `screenBlendMode` (`iconBlend`; with the
-    /// encoded blend the layers came out grey). So their layers are put together into one such picture as the camera sees
-    /// them, and the view blends it onto the stage and the plate with that filter. The plate is the system's glass plate
-    /// over what the camera sees behind it (`livePlate`).
-    func render(_ r: Request) -> Frame {
+    /// the renderer's full-bleed image (channel-encoded, black where it leaves what is behind as it is; in Tinted Dark the
+    /// tinted colour itself) and blends it onto whatever is behind. So their layers are put together into one such picture
+    /// as the camera sees them, and that is blended the same way onto the stage and the plate, the system's glass plate
+    /// over what the camera sees behind it (`livePlate`), in the space the canvas's icon is blended in, the window's.
+    private func start(_ r: Request) -> Frame {
         let t0 = CFAbsoluteTimeGetCurrent()
         let d = r.document, mono = d.appearance.isMono
         let slots = Self.layout(of: d)
@@ -350,10 +357,11 @@ final class ExplodedRenderer {
         var bare = d
         bare.groups = []
         let plateDone = DispatchGroup()
-        nonisolated(unsafe) var newPlate: (image: CIImage, surface: IOSurface?)?
+        nonisolated(unsafe) var hasNewPlate = false
         if mono, r.stageImage != nil || plate?.key != bare || plate?.scale != r.scale || plate?.stage != r.stage || plate?.backdrop != r.iconBackdrop {
+            let before = stack.drawing
             DispatchQueue.global(qos: .userInteractive).async(group: plateDone) { autoreleasepool {
-                newPlate = self.livePlate(r, plate: bare, size: size)
+                hasNewPlate = self.livePlate(r, plate: bare, size: size, after: before)
             } }
         }
         // The layers' parts. While the light turns its highlights are measured quickly, and in full once it rests.
@@ -377,28 +385,12 @@ final class ExplodedRenderer {
         let start = CFAbsoluteTimeGetCurrent()
         let display = r.display ?? (r.projection, r.viewport)
         if let measured = ready?.stack {
-            frame.picture = stack.compose(measured, display.projection, size: display.size, over: mono ? .black : stage(r, size: display.size), rest: r.rest)
-        }
-        frame.composeMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
-        frame.gpuMs = stack.gpuMs
-        guard mono else {
-            frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-            return frame
+            frame.picture = stack.compose(measured, display.projection, size: display.size, over: stage(r, size: display.size), rest: r.rest, plateDone: mono ? { plateDone.wait() } : nil)
         }
         plateDone.wait()
-        if let made = newPlate {
-            if let measured = ready?.stack, let unlit = made.surface.flatMap({ stack.withoutLight($0, measured) }) {
-                newPlate = (CIImage(ioSurface: unlit, options: [.colorSpace: Rasterizer.extendedSRGB]), unlit)
-            }
-            plate = (bare, r.scale, r.stage, r.iconBackdrop, newPlate ?? made)
-        }
-        if let plate = plate?.plate {
-            frame.ids = [Self.backgroundID]
-            frame.slots = [0]
-            frame.images = [plate.0]
-            frame.surfaces = [plate.1]
-        }
-        frame.blend = Self.iconBlend(d.appearance)
+        if hasNewPlate { plate = (bare, r.scale, r.stage, r.iconBackdrop) }
+        frame.composeMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        frame.drawing = frame.picture == nil ? nil : stack.drawing
         frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         return frame
     }
@@ -602,8 +594,8 @@ final class ExplodedRenderer {
     /// The Clear or Tinted plate (the icon with no layer on) over what plane 0 has behind it from the camera, rectified
     /// into the plane with a margin around it for the plate's edges. Only the plate draws again: the system layers of the
     /// same icon are kept (GlassRenderer), so a frame is the composite, its readback, and the plate's redraw.
-    private func livePlate(_ r: Request, plate: SceneDocument, size: CGSize) -> (CIImage, IOSurface?)? {
-        guard GRRenderer.liveProblem() == nil else { return nil }
+    private func livePlate(_ r: Request, plate: SceneDocument, size: CGSize, after before: MeasuredStack.Drawing?) -> Bool {
+        guard let stack, GRRenderer.liveProblem() == nil else { return false }
         let t0 = CFAbsoluteTimeGetCurrent()
         defer { if LaunchEnvironment.values["VITRO_PLATELOG"] != nil { print(String(format: "plate %.1f ms", (CFAbsoluteTimeGetCurrent() - t0) * 1000)) } }
         let c = r.document.previewCanvas
@@ -612,22 +604,18 @@ final class ExplodedRenderer {
         let m = Double((0.08 * min(size.width, size.height)).rounded()) / r.scale
         guard let back = behindImage(r, size: size, detail: r.moving ? 0.5 : 1, margin: m),
               let picture = ci.createCGImage(back, from: CGRect(origin: .zero, size: back.extent.size), format: .RGBA8, colorSpace: Rasterizer.sRGB)
-        else { return nil }
+        else { return false }
         if LaunchEnvironment.values["VITRO_PLATELOG"] != nil { print(String(format: "  behind %.1f ms %dx%d", (CFAbsoluteTimeGetCurrent() - t0) * 1000, picture.width, picture.height)) }
         plateEngine.iconSteps = 0x807
         plateEngine.iconBackdrop = IconBackdrop(color: r.stage, picture: picture,
                                                pictureRect: CGRect(x: -m, y: -m, width: c.width + 2 * m, height: c.height + 2 * m),
                                                space: r.iconBackdrop?.space)
         let rendered = plateEngine.render(plate, scale: r.scale, cached: true)
-        guard let image = rendered.image else { return nil }
+        guard let image = rendered.image else { return false }
         if LaunchEnvironment.values["VITRO_PLATELOG"] != nil {
             print(String(format: "  render %.1f ms (renderer %.1f)", (CFAbsoluteTimeGetCurrent() - t0) * 1000, rendered.renderMs))
         }
-        // One memcpy into an IOSurface (through Core Image it took several milliseconds more).
-        if let surface = RenderEngine.surface(image) {
-            return (CIImage(ioSurface: surface, options: [.colorSpace: image.colorSpace ?? Rasterizer.extendedSRGB]), surface)
-        }
-        return materialize(CIImage(cgImage: image), size: size).map { ($0.image, $0.surface) }
+        return stack.setPlate(image, after: before)
     }
 
     /// The least opaque premultiplied colour T with after = T + (1 − T.alpha)·before, per pixel.
@@ -693,12 +681,12 @@ final class ExplodedRenderer {
     }
 
     /// A Core Image recipe rendered into an IOSurface of half floats, which Core Animation shows as it is.
-    private func surface(_ image: CIImage, size: CGSize) -> IOSurface? {
+    private func surface(_ image: CIImage, size: CGSize, space: CGColorSpace = Rasterizer.extendedSRGB) -> IOSurface? {
         guard let s = IOSurface(properties: [.width: Int(size.width), .height: Int(size.height), .bytesPerElement: 8,
                                              .pixelFormat: kCVPixelFormatType_64RGBAHalf]) else { return nil }
-        if let list = Rasterizer.extendedSRGB.copyPropertyList() { IOSurfaceSetValue(s, kIOSurfaceColorSpace, list) }
+        if let list = space.copyPropertyList() { IOSurfaceSetValue(s, kIOSurfaceColorSpace, list) }
         let destination = CIRenderDestination(ioSurface: s)
-        destination.colorSpace = Rasterizer.extendedSRGB
+        destination.colorSpace = space
         destination.isFlipped = true
         do { try ci.startTask(toRender: image, from: CGRect(origin: .zero, size: size), to: destination, at: .zero).waitUntilCompleted() } catch { return nil }
         return s
@@ -713,13 +701,13 @@ final class ExplodedRenderer {
         }
     }
 
-    /// The view as the camera sees it (headless checks): the planes, and in Default and Dark the stack's picture.
+    /// The view as the camera sees it (headless checks).
     func picture(_ frame: Frame, _ r: Request) -> CGImage? {
         var image = stage(r)
         for (plane, j) in zip(frame.images, frame.slots) where !plane.extent.isEmpty { image = place(plane, plane: j, r).composited(over: image) }
-        if let made = frame.picture, frame.blend == nil {
+        if let made = frame.picture {
             let e = CGSize(width: made.width, height: made.height)
-            let over = CIImage(ioSurface: made, options: [.colorSpace: Rasterizer.extendedSRGB])
+            let over = CIImage(ioSurface: made, options: [.colorSpace: Self.space(r)])
                 .transformed(by: CGAffineTransform(scaleX: r.viewport.width / e.width, y: r.viewport.height / e.height))
             image = over.composited(over: image)
         }
@@ -753,16 +741,24 @@ final class ExplodedRenderer {
         return out
     }
 
+    /// The space the view's picture is in: Clear's and Tinted's the one the canvas's icon is blended in (`GRScene.compositingSpace`).
+    private static func space(_ r: Request) -> CGColorSpace {
+        (r.document.appearance.isMono ? r.iconBackdrop?.space : nil).flatMap { CGColorSpaceCreateExtended($0) } ?? Rasterizer.extendedSRGB
+    }
+
     /// The same for the stack (`MeasuredStack`), its picture in the pixels the stack is composed at, drawn when it changes.
     private func stage(_ r: Request, size: CGSize) -> MeasuredStack.Stage {
-        let c = r.stage.converted(to: Rasterizer.extendedSRGB, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
-        let colour = SIMD4(Float(c[0]), Float(c[1]), Float(c[2]), 1)
-        guard let picture = r.stageImage, !r.stageRect.isEmpty else { stagePicture = nil; return MeasuredStack.Stage(colour: colour) }
-        if stagePicture?.image !== picture || stagePicture?.rect != r.stageRect || stagePicture?.size != size || stagePicture?.stage != r.stage {
-            let whole = stage(r).transformed(by: CGAffineTransform(scaleX: size.width / r.viewport.width, y: size.height / r.viewport.height))
-            stagePicture = surface(whole, size: size).map { (picture, r.stageRect, size, r.stage, $0) }
+        let space = Self.space(r), c = r.stage.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
+        var made = MeasuredStack.Stage(colour: SIMD4(Float(c[0]), Float(c[1]), Float(c[2]), 1), space: space)
+        guard let picture = r.stageImage, !r.stageRect.isEmpty else { stagePicture = nil; return made }
+        let k = CGAffineTransform(scaleX: size.width / r.viewport.width, y: size.height / r.viewport.height), rect = r.stageRect.applying(k)
+        // (It comes from the projection, and turning, a rounding of it drew the picture again every other frame: 5 ms.)
+        func near(_ a: CGRect, _ b: CGRect) -> Bool { max(abs(a.minX - b.minX), abs(a.minY - b.minY), abs(a.maxX - b.maxX), abs(a.maxY - b.maxY)) < 0.05 }
+        if let s = stagePicture, s.image === picture, s.size == size, s.stage == r.stage, s.space == space, near(s.rect, rect) {} else {
+            stagePicture = surface(stage(r).transformed(by: k), size: size, space: space).map { (picture, rect, size, r.stage, space, $0) }
         }
-        return MeasuredStack.Stage(colour: colour, picture: stagePicture.flatMap { stack?.texture($0.surface) })
+        made.picture = stagePicture.flatMap { stack?.texture($0.surface) }
+        return made
     }
 
     /// What is behind the bottom plane from the camera, in the plane's own pixels with a margin around it, as a Core Image
@@ -801,7 +797,7 @@ final class ExplodedNSView: NSView {
     private let renderer: ExplodedRenderer   // the store's, kept between visits
     private let host = CALayer()
     private let stack = CALayer()         // the layers' picture (`ExplodedRenderer.Frame.picture`), over the whole view
-    private var planes: [(id: UUID, layer: CALayer)] = []   // the planes laid out here, under it: the plate, or all of `renderChanges`
+    private var planes: [(id: UUID, layer: CALayer)] = []   // instead of it, laid out here (`renderChanges`)
     private var outlines: [UUID: CAShapeLayer] = [:]   // each slot's
     private var order: [UUID] = []                     // slot ids, bottom to top
     private var slots: [ExplodedRenderer.Slot] = []
@@ -828,8 +824,6 @@ final class ExplodedNSView: NSView {
         backdropLayer.contentsGravity = .resizeAspectFill
         backdropLayer.minificationFilter = .trilinear
         backdropLayer.isHidden = true
-        // The stage is in the planes' layer, under them: the Clear blend (arrange) blends onto what that layer
-        // holds, and with the stage beside it the planes beyond the plate had nothing to blend with.
         host.addSublayer(backdropLayer)
         host.addSublayer(stack)
         layer?.addSublayer(host)
@@ -1017,11 +1011,16 @@ final class ExplodedNSView: NSView {
         layoutPlanes()
     }
 
-    /// The layers for a frame: its planes, bottom to top, and the stack's picture over them, in Clear and Tinted blended
-    /// onto the plate and the stage as the system blends an icon's content.
+    /// The layers for a frame: its planes, bottom to top, and how light its picture may get.
     private func arrange(_ frame: ExplodedRenderer.Frame) {
-        if stack.compositingFilter as? String != frame.blend { stack.compositingFilter = frame.blend }
-        stack.isOpaque = frame.blend != nil   // (black: nothing there)
+        // Clear's and Tinted's lightest parts are lighter than white, and the canvas's system layers show them so on a
+        // display that can: without a headroom Core Animation cut them at white, and leaving the view they lit up.
+        let range: CALayer.DynamicRange = frame.documentKey?.appearance.isMono == true ? .high : .standard
+        if stack.preferredDynamicRange != range {
+            stack.preferredDynamicRange = range
+            stack.contentsHeadroom = range == .high ? MeasuredStack.lightest : 0
+            stack.toneMapMode = range == .high ? .never : .automatic   // (cut at white where the display can't, as the canvas's)
+        }
         guard frame.ids != planes.map(\.id) else { return }
         let before = planes
         planes = frame.ids.map { id in
@@ -1113,8 +1112,8 @@ final class ExplodedNSView: NSView {
 
     // MARK: Rendering
 
-    /// The outlines and the plate move with the picture made for their view, not before it: moved at once, they ran
-    /// ahead of the layers by a frame. Without a picture (`renderChanges`), or when no frame has come for 100 ms (a new
+    /// The outlines move with the picture made for their view, not before it: moved at once, they ran ahead of the
+    /// layers by a frame. Without a picture (`renderChanges`), or when no frame has come for 100 ms (a new
     /// resolution being prepared), they move at once.
     private var shownProjection: ExplodeProjection?
     private var waitingSince: Double?
@@ -1188,18 +1187,6 @@ final class ExplodedNSView: NSView {
         CATransaction.setDisableActions(true)
         defer { if !ready, frame.documentKey == shownDocument { becomeReady() } }
         arrange(frame)
-        if let picture = frame.picture {
-            // Clear's and Tinted Light's are not colours but the blend's inputs (one per channel): tagged as the window's
-            // own space, Core Animation hands them over as they are. Tagged extended sRGB, they were matched to the display's
-            // (Display P3), which mixed some of the white (red) into the darkening (green): layers beyond the plate came
-            // out darker than the wallpaper. The others are colours: tagged as the window's, Tinted Dark was more vivid
-            // than the canvas's on Display P3.
-            let encoded = frame.blend == ExplodedRenderer.iconBlend(.clear)
-            if let space = encoded ? window?.colorSpace?.cgColorSpace ?? window?.screen?.colorSpace?.cgColorSpace : Rasterizer.extendedSRGB,
-               let list = space.copyPropertyList() {
-                IOSurfaceSetValue(picture, kIOSurfaceColorSpace, list)
-            }
-        }
         if (stack.contents as? IOSurface) !== frame.picture { stack.contents = frame.picture }
         // Only what changed: setting a surface again still makes Core Animation take the layer in again.
         for (i, plane) in planes.enumerated() { if let s = frame.surfaces[i], (plane.layer.contents as? IOSurface) !== s { plane.layer.contents = s } }

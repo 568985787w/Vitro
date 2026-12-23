@@ -139,13 +139,6 @@ extension MeasuredStack {
         out.write(float4(v.xy, inside, v.w), p);
     }
 
-    // The plate less its light, so that the light blended back on (screen) gives the plate.
-    kernel void takeLight(uint2 p [[thread_position_in_grid]], constant float4& tint [[buffer(1)]], constant float4& w [[buffer(2)]],
-        In plate [[texture(0)]], In light [[texture(1)]], Out out [[texture(2)]]) {
-        float4 c = plate.read(p); float3 l = clamp(dot(light.read(p).rgb, w.rgb) * tint.rgb, 0.0, 0.95);
-        out.write(float4(c.a - (c.a - c.rgb) / (1 - l), c.a), p);
-    }
-
     // What the canvas shows more than the stack laid flat, where the canvas is opaque.
     kernel void measureRest(uint2 p [[thread_position_in_grid]], In flatStack [[texture(0)]], In canvas [[texture(1)]], Out out [[texture(2)]]) {
         float4 c = canvas.read(p); out.write(float4(c.a > 0.999 ? c.rgb - flatStack.read(p).rgb : float3(0), 0), p);
@@ -334,18 +327,39 @@ extension MeasuredStack {
         S o = s; o.picture.rgb += rest.sample(flat, v.uv).rgb * strength * onCanvas(v.uv); return o;
     }
 
-    // As the view takes it. Clear and Tinted: as the system's blend does, white in red and all the dark in green, or the
-    // tinted colour itself. Default and Dark: a colour that, over the stage, gives the picture. (Four times as opaque as
-    // it has to be: Core Animation matches a colour to the display before it blends it, and a strong one that lets much
-    // of the stage through came out off.)
-    fragment float4 finishView(V v [[stage_in]], constant float4& tint [[buffer(0)]], In in [[texture(0)]], In stage [[texture(1)]]) {
-        uint2 p = uint2(v.p.xy); float3 c = in.read(p).rgb;
-        if (!colour) return tint.w > 0 ? float4(c.r * tint.rgb, 1) : float4(c.r, min(c.g + c.b, 1.0), 0, 1);
-        float3 b = is_null_texture(stage) ? tint.rgb : stage.read(p).rgb;
+    // Clear and Tinted: the bottom plane, the glass plate, drawn over what the camera sees behind it. In Tinted Dark less
+    // the light the picture has of it, so that the light blended back on gives the plate.
+    fragment S addPlate(V v [[stage_in]], S s, constant float4& w [[buffer(0)]], constant float4& tint [[buffer(1)]],
+        Tex plate [[texture(0)]], Tex light [[texture(1)]], Tex shape [[texture(3)]]) {
+        S o = s; float4 c = plate.sample(deep, v.uv);
+        if (!is_null_texture(light)) {
+            float3 l = clamp(dot(light.sample(flat, v.uv).rgb, w.rgb) * inside(v.uv, shape) * tint.rgb, 0.0, 0.95);   // (as `addBase` drew it)
+            c.rgb = c.a - (c.a - c.rgb) / (1 - l);
+        }
+        o.fills = c * onCanvas(v.uv); return o;
+    }
+
+    // An icon's content on what is behind it, as the system's icon layer blends it: in Tinted Dark, whose content is the
+    // tinted colour itself, Core Animation's screenBlendMode, in the others its clearIconBlendMode. That one, measured off
+    // screen (0.002 off at most): white is what is behind it, more vivid and much lighter; red tells how much of that, green
+    // darkens. Left to Core Animation on the screen, the white followed the display's headroom, and on a display that shows
+    // brighter than white it was up to a tenth lighter than the canvas's.
+    static float3 blended(float3 b, float3 c, float4 tint) {
+        if (tint.w > 0) return b + c.r * tint.rgb * (1 - b);
+        float3 white = min(0.9 + 2 * b - 0.4 * dot(b, float3(0.2126, 0.7152, 0.0722)), 1.0859);
+        return mix(b, white, c.r) - min(c.g + c.b, 1.0);
+    }
+
+    // As the view takes it: a colour that, over the stage, gives the picture. (Four times as opaque as it has to be: Core
+    // Animation matches a colour to the display before it blends it, and a strong one that lets much of the stage through
+    // came out off.)
+    fragment S finishView(V v [[stage_in]], S s, constant float4& stage [[buffer(0)]], constant float4& tint [[buffer(1)]], In in [[texture(0)]], In behind [[texture(1)]]) {
+        uint2 p = uint2(v.p.xy); float3 c = in.read(p).rgb, b = is_null_texture(behind) ? stage.rgb : behind.read(p).rgb;
+        if (!colour) c = blended(s.fills.rgb + (1 - s.fills.a) * b, c, tint);
         float3 darker = 1 - c / max(b, 0.0001), lighter = (c - b) / max(1 - b, 0.0001);
         float3 a = select(select(float3(0), lighter, c > b + 0.0005), darker, c < b - 0.0005);
         float cover = saturate(4 * max3(a.r, a.g, a.b));
-        return cover > 0 ? float4(c - (1 - cover) * b, cover) : float4(0);
+        S o = s; o.picture = cover > 0 ? float4(c - (1 - cover) * b, cover) : float4(0); return o;
     }
     """
 }

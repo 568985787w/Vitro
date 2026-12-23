@@ -266,12 +266,15 @@ final class RenderEngine {
     /// ('RGhA', tagged extended sRGB) it takes as it is, so the frame is copied, not converted: one memcpy per row.
     /// (Redrawing it as 8-bit Display P3 here instead worked too, but colour-matching each pixel took longer than a
     /// frame.)
-    static func surface(_ image: CGImage) -> IOSurface? {
+    static func surface(_ image: CGImage) -> IOSurface? { surface(image, into: nil) }
+
+    /// The same into `old`, if it has the size (nothing may read it any more).
+    static func surface(_ image: CGImage, into old: IOSurface?) -> IOSurface? {
         if let existing = VideoFrames.surface(of: image) { return existing }
         guard image.bitsPerComponent == 16, image.bitsPerPixel == 64, image.bitmapInfo.contains(.floatComponents),
               image.alphaInfo == .premultipliedLast, let data = image.dataProvider?.data, let space = image.colorSpace,
-              let surface = IOSurface(properties: [.width: image.width, .height: image.height, .bytesPerElement: 8,
-                                                   .pixelFormat: kCVPixelFormatType_64RGBAHalf]) else { return nil }
+              let surface = old?.width == image.width && old?.height == image.height && old?.bytesPerElement == 8 ? old
+                  : IOSurface(properties: [.width: image.width, .height: image.height, .bytesPerElement: 8, .pixelFormat: kCVPixelFormatType_64RGBAHalf]) else { return nil }
         surface.lock(options: [], seed: nil)
         let rowBytes = image.width * 8, dst = surface.baseAddress, src = CFDataGetBytePtr(data)!
         let dstStride = surface.bytesPerRow, srcStride = image.bytesPerRow, h = image.height

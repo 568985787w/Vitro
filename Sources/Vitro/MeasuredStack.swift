@@ -15,9 +15,9 @@ import Metal
 /// - Default and Dark: the picture starts with what is behind the icon and the icon's background, in colour. How much a
 ///   layer covers, its shadow and its glass are one number a pixel for all three colours (per colour they came out the same).
 /// - Clear and Tinted: the picture is one grey (white in its red channel, dark edges and shade in the green; in Tinted
-///   Dark the grey times one colour), blended onto what is behind it as a whole. In Tinted Dark the plate's own light is
-///   part of it, under every layer (drawn with the plate, it shone through the layers that cover it: up to 0.02 lighter
-///   at the top).
+///   Dark the grey times one colour), blended onto what is behind it, the glass plate and the stage, as a whole. In Tinted
+///   Dark the plate's own light is part of it, under every layer (drawn with the plate, it shone through the layers that
+///   cover it: up to 0.02 lighter at the top).
 ///
 /// A System Glass group of a scene can't be measured: the system draws it for every view over the picture so far.
 ///
@@ -43,6 +43,12 @@ final class MeasuredStack {
         var system: SceneDocument?             // a System Glass group (`parts`: where it changes what is behind it)
     }
 
+    /// A view on its way: its picture can be shown once `done` is empty.
+    final class Drawing: @unchecked Sendable {
+        let done = DispatchGroup()
+        fileprivate(set) var gpuMs = 0.0
+    }
+
     /// The stack, measured: the same from every view.
     struct Prepared {
         var layers: [Layer]                    // bottom to top
@@ -55,10 +61,12 @@ final class MeasuredStack {
         var renders = 0, ms = 0.0
     }
 
-    /// What is behind the stack: a colour, and a picture of the view's size over it.
+    /// What is behind the stack: a colour, and a picture of the view's size over it. For Clear and Tinted in `space`, the
+    /// one they are blended in, which the finished picture is in then too.
     struct Stage {
         var colour: SIMD4<Float>
         var picture: MTLTexture?
+        var space = Rasterizer.extendedSRGB
         static let black = Stage(colour: SIMD4(0, 0, 0, 1))
     }
 
@@ -99,18 +107,18 @@ final class MeasuredStack {
     static func warm() { DispatchQueue.global(qos: .utility).async { _ = shared } }
 
     private struct Pipelines {
-        let stage, base, begin, layer, system, end, rest, finish: MTLRenderPipelineState
-        let parts, light, edges, box, bend, grow, change, difference, gather, blur, unlit: MTLComputePipelineState
+        let stage, base, begin, layer, system, end, rest, plate, finish: MTLRenderPipelineState
+        let parts, light, edges, box, bend, grow, change, difference, gather, blur: MTLComputePipelineState
 
         init(_ library: MTLLibrary, colour: Bool) throws {
             let kind = MTLFunctionConstantValues()
             var colour = colour
             kind.setConstantValue(&colour, type: .bool, index: 0)
-            func draw(_ vertex: String, _ fragment: String, targets: Int = 4) throws -> MTLRenderPipelineState {
+            func draw(_ vertex: String, _ fragment: String) throws -> MTLRenderPipelineState {
                 let d = MTLRenderPipelineDescriptor()
                 d.vertexFunction = try library.makeFunction(name: vertex, constantValues: kind)
                 d.fragmentFunction = try library.makeFunction(name: fragment, constantValues: kind)
-                for i in 0..<targets { d.colorAttachments[i].pixelFormat = .rgba16Float }
+                for i in 0..<4 { d.colorAttachments[i].pixelFormat = .rgba16Float }
                 return try library.device.makeRenderPipelineState(descriptor: d)
             }
             func compute(_ name: String) throws -> MTLComputePipelineState {
@@ -123,7 +131,8 @@ final class MeasuredStack {
             system = try draw("planeView", "addSystemGlass")
             end = try draw("wholeView", "endGroup")
             rest = try draw("planeView", "addRest")
-            finish = try draw("wholeView", "finishView", targets: 1)
+            plate = try draw("planeView", "addPlate")
+            finish = try draw("wholeView", "finishView")
             parts = try compute("measureParts")
             light = try compute("measureLight")
             edges = try compute("measureEdges")
@@ -134,7 +143,6 @@ final class MeasuredStack {
             difference = try compute("measureRest")
             gather = try compute("gatherBelow")
             blur = try compute("blurBelow")
-            unlit = try compute("takeLight")
         }
     }
     private func pipelines(_ r: Reading) -> Pipelines { r.colour ? pipelines.colour : pipelines.grey }
@@ -158,10 +166,12 @@ final class MeasuredStack {
     private var base: (key: SceneDocument, scale: Double, picture: MTLTexture?)?
     private var under: [UUID: IOSurface] = [:]                                  // what each System Glass group has behind it
     private var targets: [MTLTexture] = []                                      // the view's (`compose`)
+    private var plate: MTLTexture?                                              // Clear's and Tinted's, with its smaller versions
+    private var newPlate: (surface: IOSurface, texture: MTLTexture, waits: Bool)?   // as handed over (`setPlate`)
     private var blurred: [String: MTLTexture] = [:]
     private var pool: [(surface: IOSurface, texture: MTLTexture)] = []
     private var turn = 0
-    private(set) var gpuMs = 0.0                                                // of the last view
+    private(set) var drawing: Drawing?                                          // the last view, perhaps still on the GPU
 
     /// Frees the measured parts and the view's textures. The engines stay, as `ExplodedRenderer.releasePlanes` says.
     func release() {
@@ -170,6 +180,8 @@ final class MeasuredStack {
         base = nil
         under = [:]
         targets = []
+        plate = nil
+        newPlate = nil
         blurred = [:]
         pool = []
     }
@@ -547,7 +559,7 @@ final class MeasuredStack {
         guard let one = l.system, let surface = under[l.id], let behind = texture(surface, usage: [.shaderRead, .shaderWrite]), let c = cb.makeComputeCommandEncoder() else { return nil }
         gather(below, behind, l, plane, c)
         c.endEncoding()
-        gpuMs += finish(cb)
+        finish(cb)
         surface.lock(options: .readOnly, seed: nil)
         defer { surface.unlock(options: .readOnly, seed: nil) }
         guard let bytes = CGDataProvider(dataInfo: nil, data: surface.baseAddress, size: surface.bytesPerRow * h, releaseData: { _, _, _ in }),
@@ -613,6 +625,8 @@ final class MeasuredStack {
             func off(_ c: SIMD4<Float>) -> Float { let e = own - c * ((own * c).sum() / max((c * c).sum(), 1e-6)); return (e * e).sum() }
             r.tint = off(plain) < off(glass) ? plain : glass
             r.tint.w = 1
+        } else if d.appearance == .tintedDark {   // nothing on it: the plate's light alone
+            r = Reading(weights: plain / max((plain * plain).sum(), 1e-6), veil: 1, dark: 0, tint: SIMD4(plain.x, plain.y, plain.z, 1))
         } else {
             r.veil = max(plain.x, 0.05)
         }
@@ -633,15 +647,22 @@ final class MeasuredStack {
         Self.setUp(plainEngine, for: d)
         if colour { plainEngine.iconSteps = 0x807 }
         var made = plainEngine.render(bare, scale: scale, cached: true).image.flatMap { picture($0) }
-        if colour, let whole = made, let small = make(1, whole.width, whole.height, mipmaps: true)?[0], let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() {
-            blit.copy(from: whole, sourceSlice: 0, sourceLevel: 0, to: small, destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
-            if small.mipmapLevelCount > 1 { blit.generateMipmaps(for: small) }
-            blit.endEncoding()
+        if colour, let whole = made, let cb = queue.makeCommandBuffer() {
+            made = mipmapped(whole, cb)
             finish(cb)
-            made = small
         }
         base = (key, scale, made)
         return made
+    }
+
+    /// A copy of a picture with its smaller versions, in `old` if it fits.
+    private func mipmapped(_ whole: MTLTexture, _ cb: MTLCommandBuffer, into old: MTLTexture? = nil) -> MTLTexture? {
+        let fits = old?.width == whole.width && old?.height == whole.height
+        guard let small = fits ? old : make(1, whole.width, whole.height, mipmaps: true)?[0], let blit = cb.makeBlitCommandEncoder() else { return nil }
+        blit.copy(from: whole, sourceSlice: 0, sourceLevel: 0, to: small, destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
+        if small.mipmapLevelCount > 1 { blit.generateMipmaps(for: small) }
+        blit.endEncoding()
+        return small
     }
 
     /// What the canvas shows more than the stack laid flat (Default and Dark), where it is opaque: the rim's highlight
@@ -659,22 +680,6 @@ final class MeasuredStack {
         return out
     }
 
-    /// The plate without the light `compose` draws under the layers: that light on it is the plate again.
-    func withoutLight(_ plate: IOSurface, _ s: Prepared) -> IOSurface? {
-        guard !s.reading.colour, let light = s.base, light.width == plate.width, light.height == plate.height, let from = texture(plate),
-              let out = Self.halfFloats(plate.width, plate.height), let to = texture(out, usage: .shaderWrite) else { return nil }
-        run { c in
-            var tint = s.reading.tint
-            c.setComputePipelineState(pipelines.grey.unlit)
-            for (i, t) in [from, light, to].enumerated() { c.setTexture(t, index: i) }
-            set(c, s.reading, 0)
-            c.setBytes(&tint, length: 16, index: 1)
-            dispatch(c, plate.width, plate.height)
-        }
-        if let space = Rasterizer.extendedSRGB.copyPropertyList() { IOSurfaceSetValue(out, kIOSurfaceColorSpace, space) }
-        return out
-    }
-
     // MARK: A view
 
     /// A layer's plane as the shaders take it.
@@ -688,13 +693,31 @@ final class MeasuredStack {
         var adds: Float
     }
 
-    /// The stack as `p` sees it (in pixels of `size`). Default and Dark: a picture to lay over `stage`, which its glass and
-    /// blend modes take in; `rest`: how much of `Prepared.rest` it shows. Clear and Tinted: the encoded picture the view
-    /// blends onto the stage and the plate.
-    func compose(_ s: Prepared, _ p: ExplodeProjection, size: CGSize, over stage: Stage = .black, rest: Double = 0) -> IOSurface? {
+    /// The glass plate for the views from now on (Clear and Tinted). On any thread, before `plateDone` returns. Always in
+    /// one surface: over a picture it is drawn for every view, and a new one each time took 3 ms to hand to the GPU.
+    /// `before`: the view before (`drawing`), which reads the plate it replaces.
+    func setPlate(_ image: CGImage, after before: Drawing?) -> Bool {
+        before?.done.wait()
+        guard let surface = RenderEngine.surface(image, into: newPlate?.surface) else { return false }
+        guard let made = surface === newPlate?.surface ? newPlate?.texture : texture(surface) else { return false }
+        newPlate = (surface, made, true)
+        return true
+    }
+
+    /// How light Clear and Tinted get, white being 1 (`blended` in the shaders).
+    static let lightest = 1.0859
+
+    /// The stack as `p` sees it (in pixels of `size`): a picture to lay over `stage`, which its glass and blend modes take
+    /// in. `rest` (Default and Dark): how much of `Prepared.rest` it shows. `plateDone` (Clear and Tinted): waits for the
+    /// glass plate (`setPlate`), which may still be being drawn while the layers are. The GPU is still at the picture when
+    /// this returns (`drawing`): the next view's plate is drawn meanwhile (waiting for it here, a stack over a picture
+    /// turned at 60 frames a second instead of 90).
+    func compose(_ s: Prepared, _ p: ExplodeProjection, size: CGSize, over stage: Stage = .black, rest: Double = 0, plateDone: (() -> Void)? = nil) -> IOSurface? {
         let width = Int(size.width), height = Int(size.height), colour = s.reading.colour, pipelines = pipelines(s.reading)
+        drawing?.done.wait()   // (one at a time: they share the pictures)
+        drawing = nil
         guard width > 0, height > 0, let out = surface(width, height), var cb = queue.makeCommandBuffer() else { return nil }
-        gpuMs = 0
+        let drawing = Drawing()
         if targets.first?.width != width || targets.first?.height != height {
             // Two pictures (a group's glass reads the one below while it is drawn into the other), and what is known of
             // the group being drawn, which never leaves the GPU's tiles.
@@ -706,26 +729,31 @@ final class MeasuredStack {
         let planes = s.layers.map { plane($0, p, view.size, veil: s.reading.veil) }
         let places = s.layers.map { place($0, p, in: view) }
         let bottom = Layer(id: ExplodedRenderer.backgroundID, slot: 0, group: -1, mode: .normal, groupMode: .normal, glass: false)
-        let ground = s.base == nil ? .zero : place(bottom, p, in: view)
+        let ground = colour && s.base == nil ? .zero : place(bottom, p, in: view)
         // What is drawn. (Over a picture the whole view: a glass may show any of it.)
         let area = colour && stage.picture != nil ? view : (places + [ground]).reduce(CGRect.null) { $1.isEmpty ? $0 : $0.union($1) }
-        guard !area.isNull else { return clear(out, colour: colour, cb) }
 
         func clip(_ e: MTLRenderCommandEncoder, _ r: CGRect) {
             e.setScissorRect(MTLScissorRect(x: Int(r.minX), y: Int(r.minY), width: Int(r.width), height: Int(r.height)))
         }
+        let nothing = MTLClearColorMake(0, 0, 0, 0)
         let empty = colour ? MTLClearColorMake(Double(stage.colour.x), Double(stage.colour.y), Double(stage.colour.z), 1) : MTLClearColorMake(0, 0, 0, 1)
-        func draw(into picture: MTLTexture) -> MTLRenderCommandEncoder {
+        func draw(into picture: MTLTexture, _ empty: MTLClearColor) -> MTLRenderCommandEncoder {
             let d = MTLRenderPassDescriptor()
             for (i, t) in ([picture] + targets[2...]).enumerated() {
                 d.colorAttachments[i].texture = t
                 d.colorAttachments[i].loadAction = .clear
                 d.colorAttachments[i].storeAction = i == 0 ? .store : .dontCare
-                d.colorAttachments[i].clearColor = i == 0 ? empty : MTLClearColorMake(0, 0, 0, 0)
+                d.colorAttachments[i].clearColor = i == 0 ? empty : nothing
             }
             let e = cb.makeRenderCommandEncoder(descriptor: d)!
-            clip(e, area)
+            if !area.isNull { clip(e, area) }
             return e
+        }
+        guard !area.isNull else {
+            draw(into: out.texture, nothing).endEncoding()
+            finish(cb)
+            return out.surface
         }
         func cover(_ e: MTLRenderCommandEncoder) { e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
         func sheet(_ e: MTLRenderCommandEncoder, _ plane: Plane) {
@@ -743,7 +771,7 @@ final class MeasuredStack {
         }
 
         var now = 0   // the picture being drawn
-        var e = draw(into: targets[now])
+        var e = draw(into: targets[now], empty)
         if colour, let picture = stage.picture {
             e.setRenderPipelineState(pipelines.stage)
             e.setFragmentTexture(picture, index: 0)
@@ -772,7 +800,7 @@ final class MeasuredStack {
                 cb = next
                 let below = targets[now]
                 now = 1 - now
-                e = draw(into: targets[now])
+                e = draw(into: targets[now], empty)
                 e.setFragmentTexture(below, index: 4)
                 begin(e, carries: true)
                 guard let made else { continue }
@@ -791,7 +819,7 @@ final class MeasuredStack {
                 let below = targets[now]
                 now = 1 - now
                 for j in n..<m where s.layers[j].blur > 0 && !places[j].isEmpty { soft[j] = blurBelow(s.layers[j], planes[j], at: j, below, s, cb) }
-                e = draw(into: targets[now])
+                e = draw(into: targets[now], empty)
                 e.setFragmentTexture(below, index: 4)   // (carried over whole first)
             } else {
                 e.setFragmentTexture(targets[1 - now], index: 4)
@@ -828,29 +856,57 @@ final class MeasuredStack {
             e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         e.endEncoding()
-        return clear(out, colour: colour, cb) { e in
-            clip(e, area)
-            var tint = colour ? stage.colour : s.reading.tint
-            e.setRenderPipelineState(pipelines.finish)
-            e.setFragmentBytes(&tint, length: 16, index: 0)
-            e.setFragmentTexture(self.targets[now], index: 0)
-            e.setFragmentTexture(colour ? stage.picture : nil, index: 1)
-            cover(e)
+        var layers: MTLCommandBuffer?
+        if let plateDone {
+            cb.commit()
+            layers = cb
+            plateDone()
+            guard let next = queue.makeCommandBuffer() else { return nil }
+            cb = next
+            if let made = newPlate, made.waits {
+                plate = mipmapped(made.texture, cb, into: plate)
+                newPlate?.waits = false
+            }
         }
+        e = draw(into: out.texture, nothing)
+        var behind = stage.colour, tint = s.reading.tint, weights = s.reading.weights
+        if tint.w > 0, let c = Self.colour(tint, in: stage.space) { tint = c }
+        if layers != nil, let plate, !ground.isEmpty {
+            e.setRenderPipelineState(pipelines.plate)
+            e.setFragmentBytes(&tint, length: 16, index: 1)
+            e.setFragmentTexture(plate, index: 0)
+            e.setFragmentTexture(s.base, index: 1)
+            e.setFragmentTexture(s.shape, index: 3)
+            var u = plane(bottom, p, view.size, veil: s.reading.veil)
+            e.setVertexBytes(&u, length: MemoryLayout<Plane>.stride, index: 0)
+            e.setFragmentBytes(&weights, length: 16, index: 0)
+            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        e.setRenderPipelineState(pipelines.finish)
+        e.setFragmentBytes(&behind, length: 16, index: 0)
+        e.setFragmentBytes(&tint, length: 16, index: 1)
+        e.setFragmentTexture(targets[now], index: 0)
+        e.setFragmentTexture(stage.picture, index: 1)
+        cover(e)
+        e.endEncoding()
+        drawing.done.enter()
+        cb.addCompletedHandler { [layers] cb in
+            for b in [layers, cb] {
+                if let error = b?.error { print("MeasuredStack: \(error)") }
+                drawing.gpuMs += b.map { ($0.gpuEndTime - $0.gpuStartTime) * 1000 } ?? 0
+            }
+            drawing.done.leave()
+        }
+        cb.commit()
+        self.drawing = drawing
+        if let list = stage.space.copyPropertyList() { IOSurfaceSetValue(out.surface, kIOSurfaceColorSpace, list) }
+        return out.surface
     }
 
-    /// The finished picture: nothing (black, in Default and Dark clear), with what `draw` draws.
-    private func clear(_ out: (surface: IOSurface, texture: MTLTexture), colour: Bool, _ cb: MTLCommandBuffer, _ draw: ((MTLRenderCommandEncoder) -> Void)? = nil) -> IOSurface? {
-        let d = MTLRenderPassDescriptor()
-        d.colorAttachments[0].texture = out.texture
-        d.colorAttachments[0].loadAction = .clear
-        d.colorAttachments[0].storeAction = .store
-        d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, colour ? 0 : 1)
-        guard let e = cb.makeRenderCommandEncoder(descriptor: d) else { return nil }
-        draw?(e)
-        e.endEncoding()
-        gpuMs += finish(cb)
-        return cb.error == nil ? out.surface : nil
+    /// A colour in extended sRGB, in another space.
+    private static func colour(_ c: SIMD4<Float>, in space: CGColorSpace) -> SIMD4<Float>? {
+        let made = CGColor(colorSpace: Rasterizer.extendedSRGB, components: [CGFloat(c.x), CGFloat(c.y), CGFloat(c.z), 1])?.converted(to: space, intent: .defaultIntent, options: nil)
+        return made?.components.map { SIMD4(Float($0[0]), Float($0[1]), Float($0[2]), c.w) }
     }
 
     private func plane(_ l: Layer, _ p: ExplodeProjection, _ view: CGSize, veil: Float) -> Plane {

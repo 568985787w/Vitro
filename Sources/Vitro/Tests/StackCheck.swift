@@ -7,7 +7,8 @@ import GlassRenderer
 /// - laid flat, as its view shows it over grey, against the canvas's render over the same grey: little difference on
 ///   average, nothing drawn outside the icon; in Clear and Tinted hardly any pixel much lighter (glass edges keep their
 ///   dark outlines). Not at an icon's own outline: its rim is the bottom plane's, under the layers that reach it. In
-///   Default and Dark, with what the canvas shows more (`MeasuredStack.rest`), the canvas's picture.
+///   Default and Dark, with what the canvas shows more (`MeasuredStack.rest`), the canvas's picture;
+/// - in Clear and Tinted also over a strong colour in Display P3, as in a window on such a screen;
 /// - turned with no space between the layers: still the flat picture, seen at an angle;
 /// - with the Render pane's Refraction and Blur steps off (not in Tinted), against the canvas again;
 /// - apart, nothing on a plane away from its layer (a highlight along the icon's outline went into every layer's picture);
@@ -44,25 +45,19 @@ extension SelfTest {
             }
             let engine = RenderEngine()
             engine.iconBackdrop = IconBackdrop(color: grey)
-            func overGrey(_ px: FloatPixels) -> FloatPixels {   // (in floats: drawn into 8 bits the renders are tone mapped, `Rasterizer.sdr`)
+            func laid(_ px: FloatPixels, over stage: [CGFloat] = [0.5, 0.5, 0.5]) -> FloatPixels {   // (in floats: drawn into 8 bits the renders are tone mapped, `Rasterizer.sdr`)
                 var out = px
                 for j in stride(from: 0, to: px.p.count, by: 4) {
-                    for c in 0..<3 { out.p[j + c] += (1 - px.p[j + 3]) * 0.5 }
+                    for c in 0..<3 { out.p[j + c] += (1 - px.p[j + 3]) * Float(stage[c]) }
                     out.p[j + 3] = 1
                 }
                 return out
             }
             func onCanvas(_ d: SceneDocument) -> (icon: FloatPixels, whole: FloatPixels)? {
-                engine.render(d, scale: scale, cached: false).image.map { let px = FloatPixels($0); return (px, overGrey(px)) }
+                engine.render(d, scale: scale, cached: false).image.map { let px = FloatPixels($0); return (px, laid(px)) }
             }
             /// A frame as its view shows it.
-            func shown(_ frame: ExplodedRenderer.Frame) -> FloatPixels? {
-                guard let picture = frame.picture, let px = FloatPixels(raw: picture) else { return nil }
-                if let blend = frame.blend {
-                    return frame.surfaces.first.flatMap { $0 }.flatMap { GRRenderer.compositeClearBackground(grey, plate: $0, planes: [picture], filter: blend, size: size) }.map(FloatPixels.init)
-                }
-                return overGrey(px)
-            }
+            func shown(_ frame: ExplodedRenderer.Frame) -> FloatPixels? { frame.picture.flatMap(FloatPixels.init(raw:)).map { laid($0) } }
             guard let (shape, canvas) = onCanvas(d) else { check(title, false, "nothing drawn"); return }
             // Inside the icon, away from its outline: the render covers the pixels this far off in every direction too.
             let band = d.icon == nil ? 2 : shape.w / 40
@@ -74,17 +69,18 @@ extension SelfTest {
                 return true
             }
             /// Pixels more than 0.3 lighter than the canvas's, per 10,000, the mean difference, and the most drawn outside.
-            func compare(_ frame: ExplodedRenderer.Frame, _ canvas: FloatPixels) -> (lighter: Double, mean: Double, outside: Float) {
-                guard let px = shown(frame), let picture = frame.picture.flatMap(FloatPixels.init(raw:)),
+            func compare(_ frame: ExplodedRenderer.Frame, _ canvas: FloatPixels, over stage: [CGFloat] = [0.5, 0.5, 0.5]) -> (lighter: Double, mean: Double, outside: Float) {
+                guard let picture = frame.picture.flatMap(FloatPixels.init(raw:)), case let px = laid(picture, over: stage),
                       px.p.count == canvas.p.count, shape.p.count == canvas.p.count, picture.p.count == canvas.p.count else { return (.infinity, .infinity, .infinity) }
                 var n = 0, sum = 0.0, count = 0, outside: Float = 0
+                let top = mono ? Float(MeasuredStack.lightest) : 1
                 for y in 0..<px.h { for x in 0..<px.w {
                     let j = (y * px.w + x) * 4
-                    if x > 1, y > 1, x < px.w - 2, y < px.h - 2, all(x, y, by: 2, { $0 < 0.001 }) { outside = max(outside, mono ? max(picture.p[j], picture.p[j + 1]) : picture.p[j + 3]) }
+                    if x > 1, y > 1, x < px.w - 2, y < px.h - 2, all(x, y, by: 2, { $0 < 0.001 }) { outside = max(outside, picture.p[j + 3]) }
                     guard all(x, y, by: band, { $0 > 0.99 }) else { continue }
                     var off: Float = 0, lighter: Float = 0
-                    for c in 0..<3 {   // (up to white: the view's blend stops there)
-                        let v = min(max(px.p[j + c], 0), 1) - min(max(canvas.p[j + c], 0), 1)
+                    for c in 0..<3 {   // (as light as each is shown)
+                        let v = min(max(px.p[j + c], 0), top) - min(max(canvas.p[j + c], 0), top)
                         off += abs(v) / 3
                         lighter = max(lighter, v)
                     }
@@ -113,7 +109,21 @@ extension SelfTest {
                 if let sheet = ctx.makeImage() { _ = Rasterizer.writePNG(sheet, to: out.appendingPathComponent("\(name).png")) }
             }
             write(title, [canvas, shown(flat)])
-            if !mono {
+            if mono {   // (the system's blend mixes the colours of what is behind)
+                let orange = CGColor(srgbRed: 0.85, green: 0.4, blue: 0.1, alpha: 1), space = CGColorSpace(name: CGColorSpace.displayP3)!
+                var r = request(d)
+                r.stage = orange
+                r.iconBackdrop = IconBackdrop(color: orange, space: space)
+                engine.iconBackdrop = r.iconBackdrop
+                let made = engine.render(d, scale: scale, cached: false).image.flatMap(RenderEngine.surface)   // (in that space too)
+                let frame = renderer.render(r), stage = orange.converted(to: space, intent: .defaultIntent, options: nil)!.components!
+                engine.iconBackdrop = IconBackdrop(color: grey)
+                if let canvas = made.flatMap(FloatPixels.init(raw:)) {
+                    let mean = compare(frame, laid(canvas, over: stage), over: stage).mean
+                    write("\(title), over a colour", [laid(canvas, over: stage), frame.picture.flatMap(FloatPixels.init(raw:)).map { laid($0, over: stage) }])
+                    check("\(title), over a colour", mean < 0.006, String(format: "%.4f off on average", mean))
+                } else { check("\(title), over a colour", false, "nothing drawn") }
+            } else {
                 var whole = request(d)
                 whole.measuresRest = true
                 whole.rest = 1
@@ -122,13 +132,12 @@ extension SelfTest {
                 check("\(title), as the canvas shows it", mean < 0.002, String(format: "%.4f off on average", mean))
             }
 
-            // Turned (the stack's own picture: the plate under Clear's and Tinted's is not laid out here).
-            func raw(_ frame: ExplodedRenderer.Frame) -> FloatPixels? { mono ? frame.picture.flatMap(FloatPixels.init(raw:)) : shown(frame) }
-            guard let flatRaw = raw(flat) else { return }
-            let room = CGSize(width: size.width * 1.25, height: size.height * 1.25), channels = mono ? 2 : 3
+            // Turned.
+            guard let flatShown = shown(flat) else { return }
+            let room = CGSize(width: size.width * 1.25, height: size.height * 1.25)
             for (yaw, pitch) in [(-28.0, 16.0), (50.0, -30.0)] {
                 let p = view(yaw: yaw, pitch: pitch, room)
-                guard let turned = raw(renderer.render(request(d, p, room))) else { check("\(title), turned", false, "nothing drawn"); continue }
+                guard let turned = shown(renderer.render(request(d, p, room))) else { check("\(title), turned", false, "nothing drawn"); continue }
                 var sum = 0.0, count = 0
                 for y in 0..<turned.h { for x in 0..<turned.w {
                     guard let q = p.unproject(CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5), plane: 0) else { continue }
@@ -137,9 +146,9 @@ extension SelfTest {
                     let a = Int(u), b = Int(v)
                     guard a > band, b > band, a < shape.w - band, b < shape.h - band, all(a, b, by: band, { $0 > 0.99 }) else { continue }
                     let s = Float(u - Double(a)), t = Float(v - Double(b))
-                    for c in 0..<channels {
-                        let there = (flatRaw[a, b, c] * (1 - s) + flatRaw[a + 1, b, c] * s) * (1 - t) + (flatRaw[a, b + 1, c] * (1 - s) + flatRaw[a + 1, b + 1, c] * s) * t
-                        sum += Double(abs(turned[x, y, c] - there)) * 2 / Double(channels)
+                    for c in 0..<3 {
+                        let there = (flatShown[a, b, c] * (1 - s) + flatShown[a + 1, b, c] * s) * (1 - t) + (flatShown[a, b + 1, c] * (1 - s) + flatShown[a + 1, b + 1, c] * s) * t
+                        sum += Double(abs(turned[x, y, c] - there)) * 2 / 3
                     }
                     count += 1
                 } }
@@ -155,13 +164,13 @@ extension SelfTest {
                 var p = view(room)
                 (p.spacing, p.distance) = (0.15 * size.width, 3.2 * size.width)
                 let frame = renderer.render(request(small, p, room)), empty = renderer.render(request(bare, p, room))
-                if let a = frame.picture.flatMap(FloatPixels.init(raw:)), let b = empty.picture.flatMap(FloatPixels.init(raw:)), a.p.count == b.p.count {
+                if let a = shown(frame), let b = shown(empty), a.p.count == b.p.count {
                     var most: Float = 0
                     for y in 0..<a.h { for x in 0..<a.w where abs(x - a.w / 2) > a.w / 4 || abs(y - a.h / 2) > a.h / 4 {
-                        for c in 0..<channels { most = max(most, abs(a[x, y, c] - b[x, y, c])) }
+                        for c in 0..<3 { most = max(most, abs(a[x, y, c] - b[x, y, c])) }
                     } }
                     check("\(title), planes empty", most < 0.01, String(format: "%.4f at most away from the layers", most))
-                    write("\(title), planes empty", [overGrey(a)])
+                    write("\(title), planes empty", [a])
                 } else { check("\(title), planes empty", false, "nothing drawn") }
             }
 
@@ -175,10 +184,10 @@ extension SelfTest {
             turning.document.lightAngle -= 0.03
             _ = renderer.render(turning)
             turning.document.lightAngle = lit.lightAngle
-            if let quick = raw(renderer.render(turning)), let rests = raw(renderer.render(request(lit))), let afresh = raw(ExplodedRenderer().render(request(lit))) {
+            if let quick = shown(renderer.render(turning)), let rests = shown(renderer.render(request(lit))), let afresh = shown(ExplodedRenderer().render(request(lit))) {
                 write("\(title), another light", [afresh, rests, quick])
-                check("\(title), another light", off(quick, afresh) < (d.icon == nil ? 0.015 : 0.005) && off(rests, afresh) < (mono ? 0.0005 : 0.002),
-                      String(format: "%.5f off while it turns, %.5f at rest (the light changes %.5f)", off(quick, afresh), off(rests, afresh), off(flatRaw, afresh)))
+                check("\(title), another light", off(quick, afresh) < (d.icon == nil ? 0.015 : mono ? 0.008 : 0.005) && off(rests, afresh) < (mono ? 0.0015 : 0.002),
+                      String(format: "%.5f off while it turns, %.5f at rest (the light changes %.5f)", off(quick, afresh), off(rests, afresh), off(flatShown, afresh)))
             } else { check("\(title), another light", false, "nothing drawn") }
 
             if d.appearance == .clear, d.icon != nil {

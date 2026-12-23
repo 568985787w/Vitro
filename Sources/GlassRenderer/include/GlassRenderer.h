@@ -121,12 +121,6 @@ typedef NS_OPTIONS(NSInteger, GRSteps) {
                           renderMs:(nullable double *)renderMs CF_RETURNS_RETAINED NS_SWIFT_NAME(render(_:finalizeMs:renderMs:));
 /// Renders several live-backdrop scenes together with one Core Animation flush and one GPU fence (NSNull where one fails).
 + (NSArray *)renderScenes:(NSArray<GRScene *> *)scenes NS_SWIFT_NAME(render(_:));
-/// Checks only: the 3D view's Clear/Tinted planes laid flat as its view lays them, drawn off screen with Core Animation:
-/// `background` filling the frame, `plate` over it, then a layer of black with the planes over it (in order),
-/// blended onto those with `filter`, the system's for the appearance (`clearIconBlendMode`, `screenBlendMode` in Tinted
-/// Dark). Every surface fills the frame; extended sRGB throughout.
-+ (nullable CGImageRef)compositeClearBackground:(CGColorRef)background plate:(nullable IOSurfaceRef)plate
-                                          planes:(NSArray *)planes filter:(NSString *)filter size:(CGSize)size CF_RETURNS_RETAINED;
 @end
 
 @class CALayer;
