@@ -432,14 +432,15 @@ final class RenderEngine {
         return frame
     }
 
-    /// Layer bitmaps drawn again in place. The system's icon finaliser keeps every layer image it is handed (see
-    /// `ReusedBitmap`), so a layer whose content changed every frame (a colour dragged) leaked a bitmap a frame: about
-    /// 70 MB a second on the canvas, 55 in the exploded view. Each layer, at each pixel scale and cache slot, keeps one
-    /// buffer: a new rasterisation of it is copied into those pixels and handed out as a new image over the same buffer
-    /// (the renderer keeps what it read by image: without the legacy inset it showed the old content of an image drawn
-    /// again in place), its version goes up (the live Clear renders are kept by image identity and version), and cache
-    /// entries that still point to the old image under the old content's key are dropped (another layer with that
-    /// content draws its own).
+    /// Layer bitmaps drawn again in place. The system's icon finaliser keeps one reference to every layer image it is
+    /// handed and never lets it go (measured headless: 4.3 MB more per render with a new 1024-pixel background each time;
+    /// `leaks` lists those images as root leaks), so a layer whose content changed every frame (a colour dragged) leaked a
+    /// bitmap a frame: about 70 MB a second on the canvas, 55 in the exploded view. Each layer, at each pixel scale and
+    /// cache slot, keeps one buffer: a new rasterisation of it is copied into those pixels and handed out as a new image
+    /// over the same buffer (the renderer keeps what it read by image: without the legacy inset it showed the old content
+    /// of an image drawn again in place), its version goes up (the live Clear renders are kept by image identity and
+    /// version), and cache entries that still point to the old image under the old content's key are dropped (another
+    /// layer with that content draws its own).
     /// A buffer goes only with its engine and the last image over it (`Pages`), and the finaliser may keep images for long,
     /// so it is not kept to one size either: it has
     /// room for half as much again, and the layer drawn at another size that fits goes on in it (a scale typed or
@@ -626,9 +627,6 @@ final class RenderEngine {
         _ = render(document, scale: scale, cached: true)
         return scene
     }
-
-    /// What an exploded-view plane has behind it, drawn again in place each frame by whoever uses this engine.
-    lazy var backdropCanvas = ReusedBitmap()
 
     /// Engines for the red and blue renders of `renderDispersed`, made the first time a group disperses.
     private lazy var spectrum = [RenderEngine(), RenderEngine()]

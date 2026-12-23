@@ -188,7 +188,7 @@ extension SelfTest {
     }
 
     /// `--explodeglass outdir [--glasspreset id]`: `splitScene` (a System Glass capsule between Icon Glass groups) in the
-    /// exploded view's renderer, without a window: flat against the canvas (with and without the residual plane), a few
+    /// exploded view's renderer, without a window: flat against the canvas (with and without what the canvas shows more), a few
     /// views, and the time per frame of a turn (still frames, one after another).
     @MainActor static func runExplodeGlassCheck(_ out: String) {
         var doc = splitScene()
@@ -203,7 +203,7 @@ extension SelfTest {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let renderer = ExplodedRenderer()
         let slots = ExplodedRenderer.layout(of: doc), depths = slots.map(\.depth)
-        print("planes: " + slots.map { $0.group < 0 ? "background" : doc.groups[$0.group].name + ($0.shadow ? " shadow" : "") + (ExplodedRenderer.isSystemGlass(doc, $0.group) ? " (System Glass)" : "") }.joined(separator: ", "))
+        print("planes: " + slots.map { $0.group < 0 ? "background" : doc.groups[$0.group].name + (ExplodedRenderer.isSystemGlass(doc, $0.group) ? " (System Glass)" : "") }.joined(separator: ", "))
         let stage = CGColor(gray: 0.36, alpha: 1)
         func request(yaw: Double, pitch: Double, spacing: Double, scale: Double, size: CGSize) -> ExplodedRenderer.Request {
             let canvas = doc.previewCanvas, k = 0.55 * size.height / canvas.height
@@ -216,66 +216,58 @@ extension SelfTest {
         let flatP = ExplodeProjection(canvas: doc.previewCanvas, k: scale, center: CGPoint(x: size.width / 2, y: size.height / 2),
                                       yaw: 0, pitch: 0, spacing: 0, depths: depths, distance: 1e9)
         var r = ExplodedRenderer.Request(document: doc, projection: flatP, viewport: size, scale: scale, stage: stage)
-        r.residual = true
         var t = CFAbsoluteTimeGetCurrent()
-        let flatFrame = renderer.render(r, surfaces: false)
+        let flatFrame = renderer.render(r)
         print(String(format: "first flat frame: %.0f ms", (CFAbsoluteTimeGetCurrent() - t) * 1000))
         let engine = RenderEngine()
         waitForSimulators(doc)
         guard let canvas = engine.renderStack(doc.stackParts(all: true), scale: scale, cached: false).image,
               let flat = renderer.picture(flatFrame, r),
-              let reference = renderer.picture(ExplodedRenderer.Frame(images: [CIImage(cgImage: canvas)]), r) else { print("explodeglass: no pictures"); return }
+              let reference = renderer.picture(ExplodedRenderer.Frame(slots: [0], images: [CIImage(cgImage: canvas)]), r) else { print("explodeglass: no pictures"); return }
         _ = Rasterizer.writePNG(flat, to: dir.appendingPathComponent("flat.png"))
         _ = Rasterizer.writePNG(reference, to: dir.appendingPathComponent("flat-canvas.png"))
-        print(String(format: "flat planes vs the canvas: mean diff %.4f", meanDifference(flat, reference)))
-        if let res = flatFrame.residual {
-            var with = flatFrame
-            with.images.append(res.image)
-            with.slots.append(slots.count - 1)
-            if let w = renderer.picture(with, r) {
-                _ = Rasterizer.writePNG(w, to: dir.appendingPathComponent("flat-residual.png"))
-                print(String(format: "with the residual plane: mean diff %.4f", meanDifference(w, reference)))
-            }
-        } else { print("no residual plane") }
+        let off = meanDifference(flat, reference)
+        print(String(format: "%@ flat vs the canvas: mean diff %.4f", off < 0.01 ? "ok" : "FAIL", off))
+        r.measuresRest = true
+        r.rest = 1
+        if let with = renderer.picture(renderer.render(r), r) {
+            _ = Rasterizer.writePNG(with, to: dir.appendingPathComponent("flat-rest.png"))
+            let off = meanDifference(with, reference)
+            print(String(format: "%@ with what the canvas shows more: mean diff %.4f", off < 0.002 ? "ok" : "FAIL", off))
+        }
         // Views.
         let view = CGSize(width: 1400, height: 1000)
         for (n, v) in [(-28.0, 16.0), (30, 10), (0, 55)].enumerated() {
             let q = request(yaw: v.0, pitch: v.1, spacing: 110, scale: 1, size: view)
-            _ = renderer.render(q, surfaces: true)
+            _ = renderer.render(q)
             t = CFAbsoluteTimeGetCurrent()
-            let f = renderer.render(q, surfaces: true)
+            let f = renderer.render(q)
             let ms = (CFAbsoluteTimeGetCurrent() - t) * 1000
             if let im = renderer.picture(f, q) { _ = Rasterizer.writePNG(im, to: dir.appendingPathComponent("view-\(n).png")) }
-            print(String(format: "view %d (yaw %.0f, pitch %.0f): %.0f ms, %d live planes", n, v.0, v.1, ms, f.dynamic))
+            print(String(format: "view %d (yaw %.0f, pitch %.0f): %.0f ms", n, v.0, v.1, ms))
         }
-        // Moving, as the view renders while turning (backdrops at half detail, live planes at once, measured glass
-        // replayed), off the main thread like the view's render queue (System Glass waits for the main thread there).
+        // Off the main thread, like the view's render queue (System Glass waits for the main thread there).
         do {
-            let still = request(yaw: -28, pitch: 16, spacing: 110, scale: 1, size: view)
-            var q = still
-            q.backdropDetail = 0.5; q.parallel = true; q.baked = true
-            var moving: CGImage?, done = false
+            let q = request(yaw: -28, pitch: 16, spacing: 110, scale: 1, size: view)
+            var away: CGImage?, done = false
             // Lend this renderer to a single job until the main loop receives the result.
             let work = DispatchWorkItem { [q] in
-                for _ in 0..<3 { _ = renderer.render(q, surfaces: true) }
-                let f = renderer.render(q, surfaces: true)
-                let image = renderer.picture(f, q)
-                DispatchQueue.main.async { moving = image; done = true }
+                let image = renderer.picture(renderer.render(q), q)
+                DispatchQueue.main.async { away = image; done = true }
             }
             DispatchQueue.global(qos: .userInteractive).async(execute: work)
             while !done { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
-            let f = renderer.render(still, surfaces: true)
-            if let moving, let s = renderer.picture(f, still) {
-                _ = Rasterizer.writePNG(moving, to: dir.appendingPathComponent("view-moving.png"))
-                print(String(format: "moving view 0 vs still: mean diff %.4f", meanDifference(moving, s)))
+            if let away, let here = renderer.picture(renderer.render(q), q) {
+                let off = meanDifference(away, here)
+                print(String(format: "%@ view 0 off the main thread vs on it: mean diff %.4f", off < 0.001 ? "ok" : "FAIL", off))
             }
         }
-        // A turn: still frames one after another.
+        // A turn, frames one after another.
         var times: [Double] = []
         for f in 0..<24 {
             let q = request(yaw: -28 + 30 * sin(Double(f) / 6), pitch: 16, spacing: 110, scale: 1, size: view)
             t = CFAbsoluteTimeGetCurrent()
-            _ = renderer.render(q, surfaces: true)
+            _ = renderer.render(q)
             times.append((CFAbsoluteTimeGetCurrent() - t) * 1000)
         }
         let sorted = times.dropFirst(4).sorted()

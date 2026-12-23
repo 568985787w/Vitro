@@ -1064,7 +1064,7 @@ enum SelfTest {
         if arguments.contains("--platformcheck") { runPlatformCheck(); return true }
         if arguments.contains("--explode") { runExplodeCheck(); return true }
         if arguments.contains("--mipmapcheck") { runMipmapCheck(); return true }
-        if arguments.contains("--clearedgecheck") { runClearEdgeCheck(); return true }
+        if arguments.contains("--stackcheck") { runStackCheck(); return true }
         if arguments.contains("--repeatcheck") { runRepeatCheck(); return true }
         if let i = arguments.firstIndex(of: "--simroundtrip"), i + 2 < arguments.count { MainActor.assumeIsolated { runSimRoundTrip(arguments[i + 1], arguments[i + 2]) }; return true }
         if let i = arguments.firstIndex(of: "--simpos") { MainActor.assumeIsolated { runSimPosition(i + 1 < arguments.count ? arguments[i + 1] : "26.5") }; return true }
