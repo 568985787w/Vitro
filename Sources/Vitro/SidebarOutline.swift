@@ -41,7 +41,7 @@ struct SidebarOutline: NSViewRepresentable {
         outline.delegate = c
         outline.target = c
         outline.doubleAction = #selector(Coordinator.doubleClicked(_:))
-        outline.registerForDraggedTypes([Coordinator.memberType])
+        outline.registerForDraggedTypes([Coordinator.memberType, .fileURL])
         outline.setDraggingSourceOperationMask(.move, forLocal: true)
         let scroll = NSScrollView()
         scroll.documentView = outline
@@ -307,11 +307,36 @@ struct SidebarOutline: NSViewRepresentable {
             return (g, l)
         }
 
+        /// The files being dragged in from the Finder (read once for each drag: a drop is proposed at every move).
+        private var filesDragged: (drag: Int, files: [URL])?
+        private func draggedFiles(_ info: NSDraggingInfo) -> [URL] {
+            guard info.draggingSource == nil else { return [] }
+            if let f = filesDragged, f.drag == info.draggingSequenceNumber { return f.files }
+            let files = DroppedArtwork.files(info)
+            filesDragged = (info.draggingSequenceNumber, files)
+            return files
+        }
+
         func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-            guard let what = dragged(info) else { return [] }
             let it = item as? Item
             let groupCount = groups.count
             func groupRowIndex(_ id: UUID) -> Int { (groups.firstIndex { $0.id == id } ?? 0) + 1 }
+            let files = draggedFiles(info)
+            if let first = files.first {
+                if DroppedArtwork.isIcon(first) {   // opens: the whole list
+                    outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
+                    return .copy
+                }
+                let folders = files.allSatisfy(DroppedArtwork.isFolder)
+                switch it?.kind {
+                case .group(let id)? where folders: outlineView.setDropItem(nil, dropChildIndex: groupRowIndex(id) + 1)
+                case .layer(_, let gid)? where folders: outlineView.setDropItem(nil, dropChildIndex: groupRowIndex(gid) + 1)
+                case .group?: break   // between its layers, or onto it: its back, as in Icon Composer
+                default: retarget()
+                }
+                return .copy
+            }
+            guard let what = dragged(info) else { return [] }
             if !what.groups.isEmpty {
                 // Groups move among groups (top level; index 0 is the root row).
                 switch it?.kind {
@@ -322,24 +347,36 @@ struct SidebarOutline: NSViewRepresentable {
                 }
                 return .move
             }
-            switch it?.kind {
-            case nil:   // between groups or below them all: a new group there
-                outlineView.setDropItem(nil, dropChildIndex: index < 0 ? groupCount + 1 : max(1, index))
-            case .root?:
-                outlineView.setDropItem(nil, dropChildIndex: 1)
-            case .group(let id)?:
-                if index < 0 { outlineView.setDropItem(item, dropChildIndex: 0) }   // onto the group: its front
-                _ = id
-            case .layer(let lid, let gid)?:   // onto a layer: just above it
-                let at = groups.first { $0.id == gid }?.layers.firstIndex { $0.id == lid } ?? 0
-                outlineView.setDropItem(self.item(group: gid), dropChildIndex: at)
-            }
+            retarget()
             return .move
+
+            /// Layers: where they go.
+            func retarget() {
+                switch it?.kind {
+                case nil:   // between groups or below them all: a new group there
+                    outlineView.setDropItem(nil, dropChildIndex: index < 0 ? groupCount + 1 : max(1, index))
+                case .root?:
+                    outlineView.setDropItem(nil, dropChildIndex: 1)
+                case .group?:
+                    if index < 0 { outlineView.setDropItem(item, dropChildIndex: 0) }   // onto the group: its front
+                case .layer(let lid, let gid)?:   // onto a layer: just above it
+                    let at = groups.first { $0.id == gid }?.layers.firstIndex { $0.id == lid } ?? 0
+                    outlineView.setDropItem(self.item(group: gid), dropChildIndex: at)
+                }
+            }
         }
 
         func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
-            guard let what = dragged(info) else { return false }
             let it = item as? Item
+            let files = draggedFiles(info)
+            if !files.isEmpty {
+                var place = DroppedArtwork.Place(index: max(0, index - 1))
+                if case .group(let gid)? = it?.kind, let group = groups.first(where: { $0.id == gid }) {
+                    place = .init(group: gid, layer: index < 0 ? group.layers.count : index)
+                }
+                return store.drop(files, at: place)
+            }
+            guard let what = dragged(info) else { return false }
             if !what.groups.isEmpty {
                 store.moveGroups(what.groups, toFrontIndex: max(0, index - 1))
                 return true

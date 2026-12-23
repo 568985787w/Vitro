@@ -1369,6 +1369,7 @@ enum SelfTest {
     static func runShotIfRequested(_ store: Store) -> Bool {
         if arguments.contains("--glasswall") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runGlassWall() }; return true }
         if arguments.contains("--eyecheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runEyeCheck(store) }; return true }
+        if arguments.contains("--dropcheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runDropCheck(store) }; return true }
         if arguments.contains("--editedcheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runEditedCheck(store) }; return true }
         if arguments.contains("--blendpreviewcheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runBlendPreviewCheck(store) }; return true }
         if arguments.contains("--outlinecheck") { DispatchQueue.global().async { runOutlineCheck() }; return true }

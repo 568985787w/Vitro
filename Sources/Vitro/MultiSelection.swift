@@ -118,7 +118,7 @@ extension Store {
     }
 
     /// One undo step.
-    private func commit(_ doc: SceneDocument) {
+    func commit(_ doc: SceneDocument) {
         commitUndo()
         document = doc
         commitUndo()

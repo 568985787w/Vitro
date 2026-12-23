@@ -1775,16 +1775,9 @@ final class CanvasNSView: NSView {
         updateOverlays()
     }
 
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
-        guard let url = urls?.first else { return false }
-        if url.pathExtension.lowercased() == "icon" { store?.open(url); return true }   // an Icon Composer icon opens
-        guard Rasterizer.load(path: url.path) != nil else { return false }
-        store?.setBackgroundImage(path: url.path)
-        return true
-    }
+    // Files from the Finder (DroppedArtwork.swift).
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { DroppedArtwork.files(sender).isEmpty ? [] : .copy }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { store?.drop(DroppedArtwork.files(sender)) ?? false }
 }
 
 /// Holds the canvas as the document of a scroll view that never scrolls (the canvas pans and zooms itself), so
