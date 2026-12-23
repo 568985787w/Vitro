@@ -49,10 +49,17 @@ final class MeasuredStack {
         }
     }
 
-    /// A view on its way: its picture can be shown once `done` is empty.
+    /// A view on its way: its picture can be shown once `done` is empty. Nothing else is drawn into that picture as long
+    /// as someone holds this.
     final class Drawing: @unchecked Sendable {
         let done = DispatchGroup()
         fileprivate(set) var gpuMs = 0.0
+        private let picture: Picture
+        fileprivate init(_ p: Picture) { picture = p }
+    }
+    fileprivate final class Picture: @unchecked Sendable {
+        let surface: IOSurface, texture: MTLTexture
+        init(_ s: IOSurface, _ t: MTLTexture) { surface = s; texture = t }
     }
 
     /// The stack, measured: the same from every view.
@@ -190,8 +197,7 @@ final class MeasuredStack {
     private var plates: [Appearance: Plate] = [:]                               // guarded by plateLock
     private let plateLock = NSLock()
     private var blurred: [String: MTLTexture] = [:]
-    private var pool: [(surface: IOSurface, texture: MTLTexture)] = []
-    private var turn = 0
+    private var pool: [Picture] = []
     private(set) var drawing: Drawing?                                          // the last view, perhaps still on the GPU
 
     /// Frees the measured parts and the view's textures. The engines stay, as `ExplodedRenderer.releasePlanes` says.
@@ -742,7 +748,7 @@ final class MeasuredStack {
         drawing?.done.wait()   // (one at a time: they share the pictures)
         drawing = nil
         guard width > 0, height > 0, let out = surface(width, height), var cb = queue.makeCommandBuffer() else { return nil }
-        let drawing = Drawing()
+        let drawing = Drawing(out)
         if targets.first?.width != width || targets.first?.height != height {
             // Two pictures (a group's glass reads the one below while it is drawn into the other), and what is known of
             // the group being drawn, which never leaves the GPU's tiles.
@@ -778,6 +784,7 @@ final class MeasuredStack {
         guard !area.isNull else {
             draw(into: out.texture, nothing).endEncoding()
             finish(cb)
+            self.drawing = drawing
             return out.surface
         }
         func cover(_ e: MTLRenderCommandEncoder) { e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
@@ -1056,18 +1063,22 @@ final class MeasuredStack {
         c.setBytes(&weights, length: 16, index: 2)
     }
 
-    /// One the window server doesn't hold.
-    private func surface(_ w: Int, _ h: Int) -> (surface: IOSurface, texture: MTLTexture)? {
+    private var freePicture: Int? { pool.indices.first { isKnownUniquelyReferenced(&pool[$0]) && !pool[$0].surface.isInUse } }
+    /// Lets go of the pictures a fade needed besides.
+    func shrinkPool() { while pool.count > 3, let i = freePicture { pool.remove(at: i) } }
+
+    /// One that is neither on the screen nor in a frame on its way there (`Drawing`): while the picture fades a frame has
+    /// two, and taking only the window server's word for it, both were drawn into the same one.
+    private func surface(_ w: Int, _ h: Int) -> Picture? {
         if pool.first?.surface.width != w || pool.first?.surface.height != h { pool = [] }
-        let free = pool.indices.filter { !pool[$0].surface.isInUse }
-        if pool.count > 3, free.count > 1 { pool.remove(at: free[0]) }   // (while the picture fades there are two of each)
-        turn += 1
-        if pool.count > 2 {
-            for i in pool.indices { let q = pool[(turn + i) % pool.count]; if !q.surface.isInUse { return q } }
+        if pool.count > 2, let i = freePicture {   // (the one unused for longest)
+            pool.append(pool.remove(at: i))
+            return pool.last
         }
         guard let s = Self.halfFloats(w, h), let t = texture(s, usage: [.shaderRead, .renderTarget]) else { return nil }
-        pool.append((s, t))
-        return (s, t)
+        let p = Picture(s, t)
+        pool.append(p)
+        return p
     }
 }
 

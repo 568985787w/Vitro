@@ -3,15 +3,17 @@ import GlassRenderer
 
 /// --motioncheck <file.icon> … [--appearances default,dark,…] [--out folder]: the exploded view's planes on their way
 /// (`ExplodeMotion`), a frame every 60th of a second without a window: for each icon, a scene and each appearance a layer hidden, shown
-/// again, hidden and shown again on the way, and each other appearance:
+/// again, hidden and shown again on the way, made clear and back, and each other appearance:
 /// - the first frame is the picture as it was, the last one the new stack's as it would be without any motion;
 /// - no frame is far from the one before (a plane that appears, or a stack that changes at once);
 /// - planes of a stack never pass through each other;
-/// - what was measured before isn't measured again.
+/// - what was measured before isn't measured again;
+/// - no picture is drawn over another that is on the screen or on its way there.
 /// `--out`: every fourth frame of each, side by side.
 extension SelfTest {
     static func runMotionCheck() {
         guard let i = arguments.firstIndex(of: "--motioncheck") else { return }
+        ExplodedRenderer.showsEveryLayer = false   // (whatever the setting is)
         if let problem = GRRenderer.liveProblem() { print("FAIL \(problem)"); exit(3) }
         let wanted = value("--appearances").map { $0.split(separator: ",").compactMap { Appearance(rawValue: String($0)) } } ?? [.default, .dark, .clear]
         let out = value("--out").map { URL(fileURLWithPath: $0) }
@@ -38,12 +40,19 @@ extension SelfTest {
                     return motion.placed(ids, in: ExplodeProjection(canvas: c, k: k, center: CGPoint(x: size.width / 2, y: size.height * 0.56), yaw: -28 * .pi / 180, pitch: 16 * .pi / 180,
                                                                     spacing: 50 * min(1, 5 / max(motion.top.value, 1)), depths: [], distance: 3.2 * c.width * k))
                 }
+                // As in the window: one frame is on the screen, which uses its pictures, and one on its way there.
+                var onScreen: ExplodedRenderer.Frame?, waiting: ExplodedRenderer.Frame?, shared = 0
+                func pictures(_ f: ExplodedRenderer.Frame) -> [IOSurface] { [f.under?.picture, f.picture].compactMap { $0 } }
                 func frame() -> (made: ExplodedRenderer.Frame, picture: FloatPixels?) {
                     var r = ExplodedRenderer.Request(document: motion.document, projection: view(motion.slots.map(\.id)), viewport: size, scale: scale, stage: stage)
                     r.iconBackdrop = IconBackdrop(color: stage)
                     r.before = motion.before.map { ($0.document, view($0.slots.map(\.id))) }
                     r.fade = motion.shownFade
-                    let made = renderer.render(r)
+                    let made = renderer.render(r), ids = pictures(made).map(IOSurfaceGetID)
+                    if Set(ids).count < ids.count || !Set(ids).isDisjoint(with: [onScreen, waiting].flatMap { $0.map(pictures) ?? [] }.map(IOSurfaceGetID)) { shared += 1 }
+                    waiting.map(pictures)?.forEach { $0.incrementUseCount() }
+                    onScreen.map(pictures)?.forEach { $0.decrementUseCount() }
+                    (onScreen, waiting) = (waiting, made)
                     return (made, renderer.picture(made, r).map(FloatPixels.init))
                 }
                 func off(_ a: FloatPixels?, _ b: FloatPixels?) -> (mean: Double, most: Float) {
@@ -55,6 +64,7 @@ extension SelfTest {
                 /// Runs one change to its end; `turning`: another one comes after that many frames.
                 func run(_ name: String, to d: SceneDocument, turning: (after: Int, to: SceneDocument)? = nil, measured: Bool = true) {
                     let full = "\(title) \(appearance.rawValue), \(name)", rest = frame().picture
+                    shared = 0
                     motion.change(to: d, moves: true)
                     guard motion.moving else { check(full, false, "nothing moves"); return }
                     var last = rest, steps: [Double] = [], crossed = false, prepared = 0.0, strip: [FloatPixels] = [], ms: [Double] = []
@@ -85,6 +95,7 @@ extension SelfTest {
                     // (The share of the whole change in one frame: at 60 a second, half a second's motion has 30.)
                     check("\(full), without a jump", most < max(0.22 * sum, 0.002), String(format: "%.4f in one frame at most, %.4f in all", most, sum))
                     check("\(full), planes in order", !crossed, crossed ? "one passes through another" : "\(motion.planes.count) planes")
+                    check("\(full), each picture its own", shared == 0, "\(shared) frames drawn over another's or their own")
                     if measured { check("\(full), measured already", prepared < 60, String(format: "%.0f ms", prepared)) }
                     ms.sort()
                     if !ms.isEmpty { print(String(format: "   a frame p50 %.1f, p95 %.1f ms; %.0f ms of measuring", ms[ms.count / 2], ms[ms.count * 95 / 100], prepared)) }
@@ -103,6 +114,13 @@ extension SelfTest {
                     run("a layer hidden", to: less, measured: false)
                     run("shown again", to: whole)
                     run("hidden, then shown on the way", to: less, turning: (10, whole))
+                    var faint = whole
+                    faint.groups[s.group].layers[s.layer].opacity = 0
+                    faint.groups[s.group].layers[s.layer].glass = true
+                    check("\(title) \(appearance.rawValue), glass at opacity 0 keeps its plane", ExplodedRenderer.planes(of: faint).count == ExplodedRenderer.planes(of: whole).count, "\(ExplodedRenderer.planes(of: faint).count) planes")
+                    faint.groups[s.group].layers[s.layer].glass = false
+                    run("a layer without glass at opacity 0", to: faint, measured: false)
+                    run("opaque again", to: whole)
                 }
                 if let gi = whole.groups.indices.first(where: { ExplodedRenderer.isSystemGlass(whole, $0) }) {
                     var less = whole

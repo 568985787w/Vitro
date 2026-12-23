@@ -135,6 +135,7 @@ final class ExplodedRenderer {
         var before: (document: SceneDocument, projection: ExplodeProjection)?
         var fade = 1.0
         var requestedAt = CFAbsoluteTimeGetCurrent()
+        var every = ExplodedRenderer.showsEveryLayer   // the layers it has planes of (`planes`)
     }
 
     /// One plane: the background or a layer.
@@ -145,8 +146,8 @@ final class ExplodedRenderer {
     }
 
     /// The planes of a document, bottom to top: the background, then each visible layer of a visible group.
-    static func layout(of d: SceneDocument) -> [Slot] {
-        [Slot(id: backgroundID, depth: 0, group: -1, layer: -1)] + planes(of: d).enumerated().map { n, p in
+    static func layout(of d: SceneDocument, every: Bool = showsEveryLayer) -> [Slot] {
+        [Slot(id: backgroundID, depth: 0, group: -1, layer: -1)] + planes(of: d, every: every).enumerated().map { n, p in
             Slot(id: d.groups[p.group].layers[p.layer].id, depth: Double(n + 1), group: p.group, layer: p.layer)
         }
     }
@@ -169,7 +170,8 @@ final class ExplodedRenderer {
         var prepareMs = 0.0, composeMs = 0.0, gpuMs = 0.0, totalMs = 0.0
         var view: (ids: [UUID], projection: ExplodeProjection)?   // the request's
         var requestedAt = 0.0, startedAt = CFAbsoluteTimeGetCurrent()
-        var drawings: [MeasuredStack.Drawing] = []   // the pictures', which may still be on the GPU, one after another
+        // The pictures', which may still be on the GPU, one after another; they are this frame's as long as it has these.
+        var drawings: [MeasuredStack.Drawing] = []
 
         func finished() -> Frame {
             guard !drawings.isEmpty else { return self }
@@ -181,19 +183,25 @@ final class ExplodedRenderer {
     }
 
     /// The planes of a document, bottom to top: (group, layer) indices of every visible layer of a visible group, but
-    /// the layers its group covers (`covered`).
-    static func planes(of d: SceneDocument) -> [(group: Int, layer: Int)] {
+    /// the layers its group covers (`covered`) and those that show nothing: at opacity 0 without glass, or in a group at
+    /// opacity 0. (In a compiled icon a layer hidden in some appearances is one at opacity 0 there. Glass at opacity 0
+    /// still bends and lights what is behind it.) `every`: those too.
+    static func planes(of d: SceneDocument, every: Bool = showsEveryLayer) -> [(group: Int, layer: Int)] {
         let hidden = covered(d)
         var out: [(Int, Int)] = []
-        for (gi, g) in d.groups.enumerated() where g.visible {
+        for (gi, g) in d.groups.enumerated() where g.visible && (every || g.opacity > 0) {
             if isSystemGlass(d, gi) {   // one glass: one plane, under its top layer's id
                 if let li = g.layers.lastIndex(where: \.visible) { out.append((gi, li)) }
                 continue
             }
-            for (li, l) in g.layers.enumerated() where l.visible && !hidden.contains(l.id) { out.append((gi, li)) }
+            for (li, l) in g.layers.enumerated() where l.visible && (every || l.opacity > 0 || l.glass) && !hidden.contains(l.id) { out.append((gi, li)) }
         }
         return out
     }
+
+    /// Settings ▸ General: layers that show nothing at opacity 0 have planes too. The main thread's
+    /// (`Store.explodesEveryLayer`); a request brings what it was made with.
+    nonisolated(unsafe) static var showsEveryLayer = UserDefaults.standard.bool(forKey: "explodeEveryLayer")
 
     /// A scene's System Glass group (SystemGlass.swift): one glass of all its shapes, the system's, drawn off screen over
     /// what is behind it from the camera for every view (`systemGlass(_:over:scale:)`). Its plane is the whole group (its
@@ -282,7 +290,7 @@ final class ExplodedRenderer {
     // Render queue only.
     private let stack = MeasuredStack()
     /// Stacks as last measured, the newest first: a layer shown again, or an appearance gone back to, is there at once.
-    private var measured: [(key: SceneDocument, scale: Double, stack: MeasuredStack.Prepared, triedRest: Bool)] = []
+    private var measured: [(key: SceneDocument, every: Bool, scale: Double, stack: MeasuredStack.Prepared, triedRest: Bool)] = []
     /// What those besides the newest may hold on the GPU, and for how long after the last change (seconds).
     private static let keptBytes = 300 << 20, keptFor = 20.0
     private var changesMade = 0
@@ -374,7 +382,7 @@ final class ExplodedRenderer {
     private func start(_ r: Request) -> Frame {
         let t0 = CFAbsoluteTimeGetCurrent()
         let d = r.document, mono = d.appearance.isMono
-        let slots = Self.layout(of: d)
+        let slots = Self.layout(of: d, every: r.every)
         let size = CGSize(width: (d.previewCanvas.width * r.scale).rounded(), height: (d.previewCanvas.height * r.scale).rounded())
         var frame = Frame(documentKey: d, scale: r.scale, view: r.view, requestedAt: r.requestedAt)
         defer { frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000 }
@@ -384,7 +392,7 @@ final class ExplodedRenderer {
             frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
             return frame
         }
-        let old = r.before.flatMap { b in measured.first { $0.key == b.document }.map { (parts: $0.stack, document: b.document, projection: b.projection) } }
+        let old = r.before.flatMap { b in measured.first { $0.key == b.document && $0.every == r.every }.map { (parts: $0.stack, document: b.document, projection: b.projection) } }
         var waits: [Appearance: () -> Void] = [:]
         if let old, r.fade < 1, old.document.appearance.isMono { waits[old.document.appearance] = startPlate(r, old.document, size: size) }
         if mono, waits[d.appearance] == nil { waits[d.appearance] = startPlate(r, d, size: size) }
@@ -416,6 +424,7 @@ final class ExplodedRenderer {
             plates = plates.filter { $0.key == d.appearance }
             plateEngines = plateEngines.filter { $0.key == d.appearance }
             stack.keepPlates([d.appearance])
+            stack.shrinkPool()
             stagePictures = stagePictures.filter { $0.key == mono }
         }
         frame.composeMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
@@ -427,7 +436,7 @@ final class ExplodedRenderer {
     /// highlights are measured quickly, and in full once it rests.
     private func parts(_ r: Request, slots: [Slot], size: CGSize, frame: inout Frame) -> MeasuredStack.Prepared {
         let d = r.document, stack = stack!
-        if let i = measured.firstIndex(where: { $0.key == d && $0.scale == r.scale && (r.moving || $0.stack.exact) }) {
+        if let i = measured.firstIndex(where: { $0.key == d && $0.every == r.every && $0.scale == r.scale && (r.moving || $0.stack.exact) }) {
             if i > 0 {
                 measured.insert(measured.remove(at: i), at: 0)
                 forgetLater()
@@ -450,7 +459,7 @@ final class ExplodedRenderer {
                 $0.key != r.before?.document && (!$0.stack.exact || $0.scale != r.scale
                     || $0.key.appearance == d.appearance && $0.key.platform == d.platform && $0.stack.layers.map(\.id) == ids)
             }
-            measured.insert((d, r.scale, made, false), at: 0)
+            measured.insert((d, r.every, r.scale, made, false), at: 0)
             var counted = Set<ObjectIdentifier>(), bytes = 0
             _ = made.size(&counted)
             measured = measured.enumerated().filter { i, m in
@@ -916,6 +925,7 @@ final class ExplodedNSView: NSView {
     private var order: [UUID] = []                     // the planes' ids, bottom to top (those on their way out too)
     private var motion: ExplodeMotion?                 // where the planes are; the stack drawn may still be the one before
     private var shownDocument: SceneDocument?
+    private var shownEvery = ExplodedRenderer.showsEveryLayer
     private var hovered: UUID?
     private var refine: DispatchWorkItem?
     private var link: CADisplayLink?
@@ -1055,7 +1065,13 @@ final class ExplodedNSView: NSView {
     private func storeChanged() {
         guard let store else { return }
         let d = store.document
-        if d != shownDocument {
+        if shownEvery != ExplodedRenderer.showsEveryLayer {   // (the setting: at once)
+            shownEvery = ExplodedRenderer.showsEveryLayer
+            shownDocument = d
+            motion = ExplodeMotion(d)
+            rebuildPlanes()
+            requestRender(interactive: false)
+        } else if d != shownDocument {
             shownDocument = d
             // Planes that come and go are seen doing so once the stack is open.
             let moves = ready && lastFrame.picture != nil && (camera?.amount ?? 0) > 0.999 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

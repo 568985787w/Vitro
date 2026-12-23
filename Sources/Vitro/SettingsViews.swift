@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Settings ▸ General: how the canvas previews (it never changes what is exported).
+/// Settings ▸ General: how the canvas and the exploded view show things (it never changes what is exported).
 struct GeneralSettingsView: View {
     @ObservedObject var store: Store
 
@@ -16,6 +16,14 @@ struct GeneralSettingsView: View {
                 Text("Canvas")
             } footer: {
                 Text("Exports always render at full size.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Show layers with opacity 0", isOn: Binding(get: { store.explodesEveryLayer }, set: { store.setExplodesEveryLayer($0) }))
+            } header: {
+                Text("Exploded View")
+            } footer: {
+                Text("Layers that only some appearances show then stay in place instead of sliding in and out.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

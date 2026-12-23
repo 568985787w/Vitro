@@ -312,6 +312,14 @@ final class Store: ObservableObject {
         reduceWhileDragging = on
         UserDefaults.standard.set(on, forKey: "reduceWhileDragging")
     }
+    /// Settings ▸ General: layers that show nothing at opacity 0 have planes in the exploded view.
+    @Published var explodesEveryLayer = ExplodedRenderer.showsEveryLayer {
+        didSet { ExplodedRenderer.showsEveryLayer = explodesEveryLayer; explodedSink?() }
+    }
+    func setExplodesEveryLayer(_ on: Bool) {
+        explodesEveryLayer = on
+        UserDefaults.standard.set(on, forKey: "explodeEveryLayer")
+    }
     @Published var problem: String?
     /// The exploded 3D view in place of the canvas (Exploded.swift). The canvas does not render meanwhile.
     @Published var exploded = false {

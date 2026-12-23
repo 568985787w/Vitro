@@ -1734,8 +1734,9 @@ enum SelfTest {
         let swaps = value("--explodeswap").map { f in ((try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: f), includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "icon" }.sorted { $0.path < $1.path }.compactMap { try? IconFile.read($0) } } ?? []
         var swapped = 0
-        // --explodechanges hide,show,dark,…: a layer hidden (the middle one), the same shown again, another appearance; one
-        // every --explodechangeevery seconds (1.5), while the stack stands still or, with --explodeturn, turns.
+        // --explodechanges hide,show,dark,…: a layer hidden (the middle one), the same shown again, another appearance, the
+        // setting for layers at opacity 0 (every); one every --explodechangeevery seconds (1.5), while the stack stands
+        // still or, with --explodeturn, turns.
         let changes = value("--explodechanges")?.split(separator: ",").map(String.init) ?? []
         let changeEvery = value("--explodechangeevery").flatMap(Double.init) ?? 1.5
         var changedAt: [Double] = [], hiddenLayer: UUID?
@@ -1783,6 +1784,7 @@ enum SelfTest {
                     let what = changes[changedAt.count]
                     changedAt.append(tickNow)
                     if let a = Appearance(rawValue: what) { store.document.appearance = a }
+                    else if what == "every" { store.explodesEveryLayer.toggle() }   // (this run's only)
                     else if what == "hide", case let slots = ExplodedRenderer.layout(of: store.document), slots.count > 1 {
                         let s = slots[(slots.count + 1) / 2]
                         hiddenLayer = s.id
