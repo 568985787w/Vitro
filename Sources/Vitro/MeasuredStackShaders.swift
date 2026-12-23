@@ -14,7 +14,7 @@ extension MeasuredStack {
     typedef texture2d<float, access::read> In;
     typedef texture2d<float, access::write> Out;
     typedef texture2d<float> Tex;
-    struct Plane { float4 x, y, origin, view; float veil; int mode, glass, look; float4 box; };
+    struct Plane { float4 x, y, origin, view; float veil; int mode, glass, look; float4 box; float fade; };
     constant int BENDS = 1, BLURS = 2, SPLITS = 4;   // Plane.look
 
     // ---- Measuring
@@ -260,7 +260,7 @@ extension MeasuredStack {
         float2 at = (v.uv - u.box.xy) / u.box.zw; float4 a = fills.sample(deep, at), b = lights.sample(deep, at), m = marks.sample(deep, at);
         float3 artFill = u.mode != 0 ? artwork.sample(deep, at).rgb : float3(0);
         float2 dx = dfdx(v.uv), dy = dfdy(v.uv);
-        float cut = inside(v.uv, shape);
+        float cut = inside(v.uv, shape) * u.fade;
         if (cut <= 0) return s;
         a *= cut; b *= cut; m *= cut; artFill *= cut;
         S o = s;
@@ -289,7 +289,7 @@ extension MeasuredStack {
             if (!colour && u.mode == 6) fill = min(fill, max(saturate(a.w / art) * cut, under));
         }
         // Highlights and dark edges: over the fills; an upper glass hides those under it wherever it is.
-        float k = u.glass ? max(1 - m.w * 50, 0.0) : 1;
+        float k = u.glass ? 1 - u.fade * min(m.w / u.fade * 50, 1.0) : 1;
         if (!colour) fill = float3(max(fill.r, 0.0), max(a.y, k * under.y), 1 - (1 - a.z) * (1 - under.z));
         o.fills = float4(fill, covers);
         o.picture.x = art + (1 - art) * (cover > 0 ? s.picture.x : 0);
@@ -318,8 +318,8 @@ extension MeasuredStack {
     }
 
     // What System Glass made of the picture below, where it changes it.
-    fragment S addSystemGlass(V v [[stage_in]], S s, Tex picture [[texture(0)]], Tex where [[texture(1)]]) {
-        S o = s; o.picture.rgb = mix(s.picture.rgb, picture.sample(deep, v.uv).rgb, where.sample(flat, v.uv).r * onCanvas(v.uv)); return o;
+    fragment S addSystemGlass(V v [[stage_in]], S s, constant Plane& u [[buffer(0)]], Tex picture [[texture(0)]], Tex where [[texture(1)]]) {
+        S o = s; o.picture.rgb = mix(s.picture.rgb, picture.sample(deep, v.uv).rgb, where.sample(flat, v.uv).r * onCanvas(v.uv) * u.fade); return o;
     }
 
     // A colour as the renderer's finished picture has it: cut in Display P3, at 0 and at a little more than white.
@@ -360,11 +360,12 @@ extension MeasuredStack {
 
     // As the view takes it: a colour that, over the stage, gives the picture. (Four times as opaque as it has to be: Core
     // Animation matches a colour to the display before it blends it, and a strong one that lets much of the stage through
-    // came out off.)
-    fragment S finishView(V v [[stage_in]], S s, constant float4& stage [[buffer(0)]], constant float4& tint [[buffer(1)]], In in [[texture(0)]], In behind [[texture(1)]]) {
+    // came out off.) `whole`: with the stage, opaque, to fade in over another picture.
+    fragment S finishView(V v [[stage_in]], S s, constant float4& stage [[buffer(0)]], constant float4& tint [[buffer(1)]], constant int& whole [[buffer(2)]], In in [[texture(0)]], In behind [[texture(1)]]) {
         uint2 p = uint2(v.p.xy); float3 c = in.read(p).rgb, b = is_null_texture(behind) ? stage.rgb : behind.read(p).rgb;
         if (!colour) c = blended(s.fills.rgb + (1 - s.fills.a) * b, c, tint);
         else if (any(abs(c - b) > 0.0005)) c = drawn(c);
+        if (whole) { S o = s; o.picture = float4(c, 1); return o; }
         float3 darker = 1 - c / max(b, 0.0001), lighter = (c - b) / max(1 - b, 0.0001);
         float3 a = select(select(float3(0), lighter, c > b + 0.0005), darker, c < b - 0.0005);
         float cover = saturate(4 * max3(a.r, a.g, a.b));

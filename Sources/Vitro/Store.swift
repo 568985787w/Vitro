@@ -360,6 +360,7 @@ final class Store: ObservableObject {
     var canvasPan = CGPoint.zero   // the canvas's pan (view points; zero at Fit): the exploded view lies flat where the canvas shows the icon
     var explodedFrames = 0   // frames the exploded view has shown (self-test)
     var explodedLog: [String] = []   // self-test: per frame scale, times
+    var explodedTimes: [(at: Double, moves: Bool)] = []   // self-test: when each came, and whether planes were on their way
     var explodedSink: (() -> Void)?                              // the exploded view: the document or selection changed
     var leaveExploded: ((@escaping () -> Void) -> Void)?         // the exploded view's leave animation, then the canvas
 

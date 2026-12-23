@@ -1065,6 +1065,7 @@ enum SelfTest {
         if arguments.contains("--explode") { runExplodeCheck(); return true }
         if arguments.contains("--mipmapcheck") { runMipmapCheck(); return true }
         if arguments.contains("--stackcheck") { runStackCheck(); return true }
+        if arguments.contains("--motioncheck") { runMotionCheck(); return true }
         if arguments.contains("--repeatcheck") { runRepeatCheck(); return true }
         if let i = arguments.firstIndex(of: "--simroundtrip"), i + 2 < arguments.count { MainActor.assumeIsolated { runSimRoundTrip(arguments[i + 1], arguments[i + 2]) }; return true }
         if let i = arguments.firstIndex(of: "--simpos") { MainActor.assumeIsolated { runSimPosition(i + 1 < arguments.count ? arguments[i + 1] : "26.5") }; return true }
@@ -1733,6 +1734,11 @@ enum SelfTest {
         let swaps = value("--explodeswap").map { f in ((try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: f), includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "icon" }.sorted { $0.path < $1.path }.compactMap { try? IconFile.read($0) } } ?? []
         var swapped = 0
+        // --explodechanges hide,show,dark,…: a layer hidden (the middle one), the same shown again, another appearance; one
+        // every --explodechangeevery seconds (1.5), while the stack stands still or, with --explodeturn, turns.
+        let changes = value("--explodechanges")?.split(separator: ",").map(String.init) ?? []
+        let changeEvery = value("--explodechangeevery").flatMap(Double.init) ?? 1.5
+        var changedAt: [Double] = [], hiddenLayer: UUID?
         let start = CFAbsoluteTimeGetCurrent()
         let shownAtStart = store.shownFrames
         var lastTick = start
@@ -1773,7 +1779,18 @@ enum SelfTest {
                     store.document = next
                     swapped += 1
                 }
-                if t > 0.9 {
+                if changedAt.count < changes.count, let from = lightFrom, t >= from + Double(changedAt.count) * changeEvery {
+                    let what = changes[changedAt.count]
+                    changedAt.append(tickNow)
+                    if let a = Appearance(rawValue: what) { store.document.appearance = a }
+                    else if what == "hide", case let slots = ExplodedRenderer.layout(of: store.document), slots.count > 1 {
+                        let s = slots[(slots.count + 1) / 2]
+                        hiddenLayer = s.id
+                        store.selection = .layer(s.id)   // (its outline goes with it)
+                        store.document.groups[s.group].layers[s.layer].visible = false
+                    } else if let (g, l) = hiddenLayer.flatMap({ store.document.indices(ofLayer: $0) }) { store.document.groups[g].layers[l].visible = true }
+                }
+                if t > 0.9, changes.isEmpty || arguments.contains("--explodeturn") {
                     if arguments.contains("--explodezoom") {   // pinch: zoom between 1 and 2.2 instead of turning
                         // --explodezoomrange a,b: between those zooms instead, slowly (every resolution step on the way)
                         if let r = value("--explodezoomrange")?.split(separator: ",").compactMap({ Double($0) }), r.count == 2 {
@@ -1838,6 +1855,13 @@ enum SelfTest {
                     print(line)
                 }
                 let s = store.stats
+                for (n, at) in changedAt.enumerated() {
+                    let until = n + 1 < changedAt.count ? changedAt[n + 1] : tickNow, times = store.explodedTimes.filter { $0.moves && $0.at >= at && $0.at < until }.map(\.at)
+                    let gaps = zip(times, times.dropFirst()).map { ($1 - $0) * 1000 }.sorted()
+                    guard let first = times.first, let last = times.last, !gaps.isEmpty else { print("change \(changes[n]): nothing moved"); continue }
+                    print(String(format: "change %@: moves after %.0f ms, for %.0f ms · %.0f fps · frame gaps p50 %.1f / p95 %.1f / max %.1f ms, over 17 ms: %d of %d", changes[n], (first - at) * 1000,
+                                 (last - first) * 1000, Double(gaps.count) / (last - first), gaps[gaps.count / 2], gaps[gaps.count * 95 / 100], gaps.last!, gaps.filter { $0 > 17 }.count, gaps.count))
+                }
                 if exploding {
                     print("exploded frames (scale total/masks/behind/renderer/cut): " + store.explodedLog.suffix(40).joined(separator: " | "))
                     print(String(format: "exploded: %d frames in %.1f s turning (~%.0f fps) · last frame: renderer %.1f ms, all planes %.1f ms",

@@ -34,12 +34,23 @@ struct ExplodeProjection {
     var spacing: Double      // points between planes
     var depths: [Double]     // each plane's depth, the background (0) included
     var distance: Double     // camera distance, points
+    // Planes on their way (`ExplodeMotion`):
+    var top: Double?         // the stack's depth, if not its last plane's
+    var out: [Double] = []   // how far each plane is pulled out, up in its own plane: 0 in the stack … 1 gone
 
-    func z(_ i: Int) -> Double { (depths[i] - (depths.last ?? 0) / 2) * spacing }
+    var stackTop: Double { top ?? depths.last ?? 0 }
+    func z(_ i: Int) -> Double { (depths[i] - stackTop / 2) * spacing }
+    /// Canvas units a plane is moved up, and how much of it shows: it fades on the second half of its way.
+    func lift(_ i: Int) -> Double { out.isEmpty ? 0 : out[i] * canvas.height * 1.05 }
+    func fade(_ i: Int) -> Double {
+        guard !out.isEmpty else { return 1 }
+        let t = min(max((0.96 - out[i]) / 0.5, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
 
     /// Homogeneous view coordinates (X, Y, W) of a canvas point on plane i.
     func homogeneous(_ u: Double, _ v: Double, plane i: Int) -> (x: Double, y: Double, w: Double) {
-        var x = (u - canvas.width / 2) * k, y = (v - canvas.height / 2) * k, z = z(i)
+        var x = (u - canvas.width / 2) * k, y = (v - lift(i) - canvas.height / 2) * k, z = z(i)
         (x, z) = (x * cos(yaw) + z * sin(yaw), -x * sin(yaw) + z * cos(yaw))
         (y, z) = (y * cos(pitch) - z * sin(pitch), y * sin(pitch) + z * cos(pitch))
         let w = 1 - z / distance
@@ -111,13 +122,18 @@ final class ExplodedRenderer {
         var stageImage: CIImage?            // or a picture (the backdrop) over it, filling `stageRect`
         var stageRect = CGRect.zero         // viewport pixels, y down
         var moving = false                  // a frame of a movement: what costs most is done quickly, and in full once it rests
-        var view: ExplodeProjection?        // the same projection in view points (the view lays the planes out with the frame)
+        /// The same view in points, with the planes it has (the view lays its outlines out with the frame).
+        var view: (ids: [UUID], projection: ExplodeProjection)?
         var iconBackdrop: IconBackdrop?     // what the canvas has behind the icon (Clear and Tinted are drawn over it)
         /// The view in the pixels its picture is shown at (nil: `projection` and `viewport`).
         var display: (projection: ExplodeProjection, size: CGSize)?
         /// Default and Dark: measure what the canvas shows more than the flat stack (`MeasuredStack.rest`) if this document
         /// has it not yet, and how much of it to show (1 flat as the canvas, 0 once the stack is open).
         var measuresRest = false, rest = 0.0
+        /// The stack this one takes the place of, while its planes leave and then its picture fades to this one's (`fade`,
+        /// 0 its picture … 1 this one's). Its projection is in the display's pixels.
+        var before: (document: SceneDocument, projection: ExplodeProjection)?
+        var fade = 1.0
         var requestedAt = CFAbsoluteTimeGetCurrent()
     }
 
@@ -137,6 +153,12 @@ final class ExplodedRenderer {
 
     struct Frame {
         var picture: IOSurface?           // the view's, to lay over the stage (`MeasuredStack`)
+        var mono = false                  // …one of Clear's or Tinted's
+        /// With `Request.before`: its picture, over which `picture` fades in (`fade`); whether the planes both stacks have look
+        /// different in them (nil: that stack is not measured any more, and the new one is shown alone).
+        var under: (picture: IOSurface, mono: Bool)?
+        var fade = 1.0
+        var differs: Bool?
         // Without it, the planes the view lays out itself (`renderChanges`).
         var ids: [UUID] = []              // the slots' ids, bottom to top
         var slots: [Int] = []             // each image's slot in the layout (its depth); slots that drew nothing are left out
@@ -145,14 +167,14 @@ final class ExplodedRenderer {
         var documentKey: SceneDocument?   // the document it was made for
         var scale = 1.0
         var prepareMs = 0.0, composeMs = 0.0, gpuMs = 0.0, totalMs = 0.0
-        var view: ExplodeProjection?      // the view the frame was made for, in view points
+        var view: (ids: [UUID], projection: ExplodeProjection)?   // the request's
         var requestedAt = 0.0, startedAt = CFAbsoluteTimeGetCurrent()
-        var drawing: MeasuredStack.Drawing?   // the picture's, which may still be on the GPU
+        var drawings: [MeasuredStack.Drawing] = []   // the pictures', which may still be on the GPU, one after another
 
         func finished() -> Frame {
-            guard let drawing else { return self }
+            guard !drawings.isEmpty else { return self }
             var f = self
-            f.gpuMs = drawing.gpuMs
+            f.gpuMs = drawings.reduce(0) { $0 + $1.gpuMs }
             f.totalMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
             return f
         }
@@ -259,12 +281,18 @@ final class ExplodedRenderer {
 
     // Render queue only.
     private let stack = MeasuredStack()
-    private var ready: (key: SceneDocument, scale: Double, stack: MeasuredStack.Prepared, triedRest: Bool)?
+    /// Stacks as last measured, the newest first: a layer shown again, or an appearance gone back to, is there at once.
+    private var measured: [(key: SceneDocument, scale: Double, stack: MeasuredStack.Prepared, triedRest: Bool)] = []
+    /// What those besides the newest may hold on the GPU, and for how long after the last change (seconds).
+    private static let keptBytes = 300 << 20, keptFor = 20.0
+    private var changesMade = 0
     private var shape: (key: SceneDocument, scale: Double, surface: IOSurface?)?
-    private var plate: (key: SceneDocument, scale: Double, stage: CGColor, backdrop: IconBackdrop?)?   // what the stack has the plate of
-    private var stagePicture: (image: CIImage, rect: CGRect, size: CGSize, stage: CGColor, space: CGColorSpace, surface: IOSurface)?
+    private struct PlateKey: Equatable { var icon: SceneDocument, scale: Double, stage: CGColor, backdrop: IconBackdrop? }
+    private var plates: [Appearance: PlateKey] = [:]   // what the stack has the plates of
+    private var stagePictures: [Bool: (image: CIImage, rect: CGRect, size: CGSize, stage: CGColor, space: CGColorSpace, surface: IOSurface)] = [:]   // Clear's and Tinted's, and the others'
     private var changes: (key: SceneDocument, scale: Double, background: (CIImage, IOSurface?), planes: [UUID: (CIImage, IOSurface?)])?
-    private let plateEngine = RenderEngine()   // the plate, and `renderChanges`
+    private var plateEngines: [Appearance: RenderEngine] = [:]
+    private let changesEngine = RenderEngine()
     private let shapeEngine = RenderEngine()
     private let canvasEngine = RenderEngine()  // the canvas's render of the scene (`MeasuredStack.rest`)
 
@@ -296,10 +324,10 @@ final class ExplodedRenderer {
             lock.lock(); let busy = running || pending != nil; lock.unlock()
             if !busy {
                 stack?.release()
-                ready = nil
+                measured = []
                 shape = nil
-                plate = nil
-                stagePicture = nil
+                plates = [:]
+                stagePictures = [:]
                 changes = nil
                 ci.clearCaches()
             }
@@ -316,7 +344,7 @@ final class ExplodedRenderer {
                 pending = nil
                 lock.unlock()
                 let frame = start(request)
-                (frame.drawing?.done ?? DispatchGroup()).notify(queue: .main) { self.onFrame?(frame.finished()) }
+                (frame.drawings.last?.done ?? DispatchGroup()).notify(queue: .main) { self.onFrame?(frame.finished()) }
                 return true
             }
             if !more { return }
@@ -326,7 +354,7 @@ final class ExplodedRenderer {
     /// Renders one request on the calling thread (headless checks).
     func render(_ r: Request) -> Frame {
         let frame = start(r)
-        frame.drawing?.done.wait()
+        frame.drawings.last?.done.wait()
         return frame.finished()
     }
 
@@ -340,6 +368,9 @@ final class ExplodedRenderer {
     /// tinted colour itself) and blends it onto whatever is behind. So their layers are put together into one such picture
     /// as the camera sees them, and that is blended the same way onto the stage and the plate, the system's glass plate
     /// over what the camera sees behind it (`livePlate`), in the space the canvas's icon is blended in, the window's.
+    ///
+    /// While the stack takes another's place (`Request.before`), that one's picture is made the same way: alone while its
+    /// planes leave, then both, the new one's with the stage in it, to fade in over the other.
     private func start(_ r: Request) -> Frame {
         let t0 = CFAbsoluteTimeGetCurrent()
         let d = r.document, mono = d.appearance.isMono
@@ -347,52 +378,132 @@ final class ExplodedRenderer {
         let size = CGSize(width: (d.previewCanvas.width * r.scale).rounded(), height: (d.previewCanvas.height * r.scale).rounded())
         var frame = Frame(documentKey: d, scale: r.scale, view: r.view, requestedAt: r.requestedAt)
         defer { frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000 }
-        guard let stack, !mono || r.iconBackdrop != nil && GRRenderer.liveProblem() == nil else {
+        let withPlate = mono || r.before?.document.appearance.isMono == true
+        guard let stack, !withPlate || r.iconBackdrop != nil && GRRenderer.liveProblem() == nil else {
             renderChanges(r, into: &frame, slots: slots, size: size)
             frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
             return frame
         }
-        // The plate (the icon with nothing on it), meanwhile. Over one colour it looks the same from every view; where the
-        // view gives no picture behind it (edge on), it stays as it was.
-        var bare = d
-        bare.groups = []
-        let plateDone = DispatchGroup()
-        nonisolated(unsafe) var hasNewPlate = false
-        if mono, r.stageImage != nil || plate?.key != bare || plate?.scale != r.scale || plate?.stage != r.stage || plate?.backdrop != r.iconBackdrop {
-            let before = stack.drawing
-            DispatchQueue.global(qos: .userInteractive).async(group: plateDone) { autoreleasepool {
-                hasNewPlate = self.livePlate(r, plate: bare, size: size, after: before)
-            } }
+        let old = r.before.flatMap { b in measured.first { $0.key == b.document }.map { (parts: $0.stack, document: b.document, projection: b.projection) } }
+        var waits: [Appearance: () -> Void] = [:]
+        if let old, r.fade < 1, old.document.appearance.isMono { waits[old.document.appearance] = startPlate(r, old.document, size: size) }
+        if mono, waits[d.appearance] == nil { waits[d.appearance] = startPlate(r, d, size: size) }
+        let now = parts(r, slots: slots, size: size, frame: &frame)
+        let start = CFAbsoluteTimeGetCurrent()
+        let display = r.display ?? (r.projection, r.viewport)
+        func draw(_ parts: MeasuredStack.Prepared, _ d: SceneDocument, _ p: ExplodeProjection, rest: Double = 0, whole: Bool = false) -> IOSurface? {
+            let mono = d.appearance.isMono
+            let made = stack.compose(parts, p, size: display.size, over: stage(r, mono: mono, size: display.size), rest: rest, whole: whole,
+                                     plateOf: mono ? d.appearance : nil, plateDone: waits[d.appearance])
+            if made != nil, let drawing = stack.drawing { frame.drawings.append(drawing) }
+            return made
         }
-        // The layers' parts. While the light turns its highlights are measured quickly, and in full once it rests.
-        if ready?.key != d || ready?.scale != r.scale || !r.moving && ready?.stack.exact == false {
+        if let old {
+            frame.differs = !now.looksLike(old.parts)
+            frame.fade = r.fade
+        }
+        if let old, r.fade < 1, let picture = draw(old.parts, old.document, old.projection) {
+            (frame.picture, frame.mono) = (picture, old.document.appearance.isMono)
+            if r.fade > 0, let over = draw(now, d, display.projection, whole: true) {
+                frame.under = (picture, frame.mono)
+                (frame.picture, frame.mono) = (over, mono)
+            }
+        } else {
+            (frame.picture, frame.mono) = (draw(now, d, display.projection, rest: r.rest), mono)
+        }
+        for wait in waits.values { wait() }
+        if r.before == nil {   // (what only the stack before needed)
+            plates = plates.filter { $0.key == d.appearance }
+            plateEngines = plateEngines.filter { $0.key == d.appearance }
+            stack.keepPlates([d.appearance])
+            stagePictures = stagePictures.filter { $0.key == mono }
+        }
+        frame.composeMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        return frame
+    }
+
+    /// The document's layers measured, now if they aren't: what changed since the last times. While the light turns its
+    /// highlights are measured quickly, and in full once it rests.
+    private func parts(_ r: Request, slots: [Slot], size: CGSize, frame: inout Frame) -> MeasuredStack.Prepared {
+        let d = r.document, stack = stack!
+        if let i = measured.firstIndex(where: { $0.key == d && $0.scale == r.scale && (r.moving || $0.stack.exact) }) {
+            if i > 0 {
+                measured.insert(measured.remove(at: i), at: 0)
+                forgetLater()
+            }
+        } else {
+            var bare = d   // (the same shape in every appearance)
+            bare.groups = []
+            bare.appearance = .default
+            bare.showCurrent()
             let outline = Self.geometry(bare)
             if shape?.key != outline || shape?.scale != r.scale {
                 shape = (outline, r.scale, d.icon == nil ? nil : iconShape(d, scale: r.scale, size: size).flatMap { rawSurface($0, size: size) })
             }
-            let measured = stack.prepare(d, slots: slots, scale: r.scale, white: veil(1, size), black: veil(0, size), shape: shape?.surface, quick: r.moving)
-            ready = (d, r.scale, measured, false)
-            frame.prepareMs = measured.ms
+            let made = stack.prepare(d, slots: slots, scale: r.scale, white: veil(1, size), black: veil(0, size), shape: shape?.surface,
+                                     known: measured.map(\.stack), quick: r.moving)
+            // It takes the place of the one with the same planes (an edit, another light), and of those at another scale. The
+            // others stay as long as there is room.
+            let ids = made.layers.map(\.id)
+            measured.removeAll {
+                $0.key != r.before?.document && (!$0.stack.exact || $0.scale != r.scale
+                    || $0.key.appearance == d.appearance && $0.key.platform == d.platform && $0.stack.layers.map(\.id) == ids)
+            }
+            measured.insert((d, r.scale, made, false), at: 0)
+            var counted = Set<ObjectIdentifier>(), bytes = 0
+            _ = made.size(&counted)
+            measured = measured.enumerated().filter { i, m in
+                guard i > 0 else { return true }
+                let more = m.stack.size(&counted), stays = m.key == r.before?.document || bytes + more < Self.keptBytes
+                if stays { bytes += more }
+                return stays
+            }.map(\.element)
+            forgetLater()
+            frame.prepareMs = made.ms
             if LaunchEnvironment.values["VITRO_EXPLODELOG"] != nil {
-                print(String(format: "layers: %d measured in %d renders, %.0f ms%@", measured.layers.count, measured.renders, measured.ms, measured.exact ? "" : " (quick)"))
+                print(String(format: "layers: %d measured in %d renders, %.0f ms%@", made.layers.count, made.renders, made.ms, made.exact ? "" : " (quick)")
+                      + String(format: ", %d stacks kept, %d MB besides", measured.count, bytes >> 20))
             }
         }
         // (Not at every frame of an edit made with the stack open: it takes a render of the canvas.)
-        if r.measuresRest, !mono, let now = ready, !now.triedRest {
-            ready?.stack.rest = canvasPicture(d, scale: r.scale).flatMap { stack.rest(of: now.stack, $0, depths: slots.map(\.depth)) }
-            ready?.triedRest = true
+        if r.measuresRest, r.before == nil, !d.appearance.isMono, !measured[0].triedRest {
+            measured[0].stack.rest = canvasPicture(d, scale: r.scale).flatMap { stack.rest(of: measured[0].stack, $0, depths: slots.map(\.depth)) }
+            measured[0].triedRest = true
         }
-        let start = CFAbsoluteTimeGetCurrent()
-        let display = r.display ?? (r.projection, r.viewport)
-        if let measured = ready?.stack {
-            frame.picture = stack.compose(measured, display.projection, size: display.size, over: stage(r, size: display.size), rest: r.rest, plateDone: mono ? { plateDone.wait() } : nil)
+        return measured[0].stack
+    }
+
+    /// Lets the stacks besides the newest go once nothing has changed for a while.
+    private func forgetLater() {
+        changesMade += 1
+        guard measured.count > 1 else { return }
+        let now = changesMade
+        queue.asyncAfter(deadline: .now() + Self.keptFor) { [weak self] in
+            guard let self, self.changesMade == now else { return }
+            self.measured.removeLast(max(self.measured.count - 1, 0))
         }
-        plateDone.wait()
-        if hasNewPlate { plate = (bare, r.scale, r.stage, r.iconBackdrop) }
-        frame.composeMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
-        frame.drawing = frame.picture == nil ? nil : stack.drawing
-        frame.totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-        return frame
+    }
+
+    /// Starts drawing the document's glass plate (the icon with nothing on it) for this view, unless the stack has it: over
+    /// one colour it looks the same from every view. Returns what waits for it. Where the view gives no picture behind it
+    /// (edge on), it stays as it was.
+    private func startPlate(_ r: Request, _ d: SceneDocument, size: CGSize) -> () -> Void {
+        var bare = d
+        bare.groups = []
+        let key = PlateKey(icon: bare, scale: r.scale, stage: r.stage, backdrop: r.iconBackdrop), a = d.appearance
+        guard r.stageImage != nil || plates[a] != key else { return {} }
+        let engine = plateEngines[a] ?? RenderEngine()
+        plateEngines[a] = engine
+        let before = stack?.drawing, done = DispatchGroup()
+        nonisolated(unsafe) var isNew = false
+        DispatchQueue.global(qos: .userInteractive).async(group: done) { autoreleasepool {
+            isNew = self.livePlate(r, plate: bare, engine: engine, size: size, after: before)
+        } }
+        return {
+            done.wait()
+            if isNew { self.plates[a] = key }
+        }
     }
 
     /// What the canvas shows of `d`: the render, with a scene's System Glass groups drawn in as an export has them (the
@@ -499,10 +610,10 @@ final class ExplodedRenderer {
             var planes: [UUID: (CIImage, IOSurface?)] = [:]
             var doc = d
             for s in layers { doc.groups[s.group].layers[s.layer].opacity = 0 }
-            plateEngine.iconBackdrop = nil
-            plateEngine.iconSteps = 0x807
+            changesEngine.iconBackdrop = nil
+            changesEngine.iconSteps = 0x807
             func render(_ x: SceneDocument) -> FloatPixels? {
-                plateEngine.render(x, scale: r.scale, cached: true).image.map(FloatPixels.init)
+                changesEngine.render(x, scale: r.scale, cached: true).image.map(FloatPixels.init)
             }
             guard var before = render(doc), before.w == Int(size.width), before.h == Int(size.height),
                   let base = materialize(CIImage(cgImage: before.image()), size: size) else { return }
@@ -594,7 +705,7 @@ final class ExplodedRenderer {
     /// The Clear or Tinted plate (the icon with no layer on) over what plane 0 has behind it from the camera, rectified
     /// into the plane with a margin around it for the plate's edges. Only the plate draws again: the system layers of the
     /// same icon are kept (GlassRenderer), so a frame is the composite, its readback, and the plate's redraw.
-    private func livePlate(_ r: Request, plate: SceneDocument, size: CGSize, after before: MeasuredStack.Drawing?) -> Bool {
+    private func livePlate(_ r: Request, plate: SceneDocument, engine plateEngine: RenderEngine, size: CGSize, after before: MeasuredStack.Drawing?) -> Bool {
         guard let stack, GRRenderer.liveProblem() == nil else { return false }
         let t0 = CFAbsoluteTimeGetCurrent()
         defer { if LaunchEnvironment.values["VITRO_PLATELOG"] != nil { print(String(format: "plate %.1f ms", (CFAbsoluteTimeGetCurrent() - t0) * 1000)) } }
@@ -615,7 +726,7 @@ final class ExplodedRenderer {
         if LaunchEnvironment.values["VITRO_PLATELOG"] != nil {
             print(String(format: "  render %.1f ms (renderer %.1f)", (CFAbsoluteTimeGetCurrent() - t0) * 1000, rendered.renderMs))
         }
-        return stack.setPlate(image, after: before)
+        return stack.setPlate(image, for: plate.appearance, after: before)
     }
 
     /// The least opaque premultiplied colour T with after = T + (1 − T.alpha)·before, per pixel.
@@ -705,12 +816,14 @@ final class ExplodedRenderer {
     func picture(_ frame: Frame, _ r: Request) -> CGImage? {
         var image = stage(r)
         for (plane, j) in zip(frame.images, frame.slots) where !plane.extent.isEmpty { image = place(plane, plane: j, r).composited(over: image) }
-        if let made = frame.picture {
-            let e = CGSize(width: made.width, height: made.height)
-            let over = CIImage(ioSurface: made, options: [.colorSpace: Self.space(r)])
-                .transformed(by: CGAffineTransform(scaleX: r.viewport.width / e.width, y: r.viewport.height / e.height))
-            image = over.composited(over: image)
+        func lay(_ made: IOSurface, mono: Bool, opacity: Double = 1) {
+            let over = CIImage(ioSurface: made, options: [.colorSpace: Self.space(r, mono: mono)])
+                .transformed(by: CGAffineTransform(scaleX: r.viewport.width / Double(made.width), y: r.viewport.height / Double(made.height)))
+            let shown = CIVector(x: 0, y: 0, z: 0, w: opacity)
+            image = (opacity == 1 ? over : over.applyingFilter("CIColorMatrix", parameters: ["inputAVector": shown])).composited(over: image)
         }
+        if let under = frame.under { lay(under.picture, mono: under.mono) }
+        if let made = frame.picture { lay(made, mono: frame.mono, opacity: frame.under == nil ? 1 : frame.fade) }
         return ci.createCGImage(image, from: CGRect(origin: .zero, size: r.viewport), format: .RGBA8, colorSpace: Rasterizer.sRGB)
     }
 
@@ -742,22 +855,22 @@ final class ExplodedRenderer {
     }
 
     /// The space the view's picture is in: Clear's and Tinted's the one the canvas's icon is blended in (`GRScene.compositingSpace`).
-    private static func space(_ r: Request) -> CGColorSpace {
-        (r.document.appearance.isMono ? r.iconBackdrop?.space : nil).flatMap { CGColorSpaceCreateExtended($0) } ?? Rasterizer.extendedSRGB
+    private static func space(_ r: Request, mono: Bool) -> CGColorSpace {
+        (mono ? r.iconBackdrop?.space : nil).flatMap { CGColorSpaceCreateExtended($0) } ?? Rasterizer.extendedSRGB
     }
 
     /// The same for the stack (`MeasuredStack`), its picture in the pixels the stack is composed at, drawn when it changes.
-    private func stage(_ r: Request, size: CGSize) -> MeasuredStack.Stage {
-        let space = Self.space(r), c = r.stage.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
+    private func stage(_ r: Request, mono: Bool, size: CGSize) -> MeasuredStack.Stage {
+        let space = Self.space(r, mono: mono), c = r.stage.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
         var made = MeasuredStack.Stage(colour: SIMD4(Float(c[0]), Float(c[1]), Float(c[2]), 1), space: space)
-        guard let picture = r.stageImage, !r.stageRect.isEmpty else { stagePicture = nil; return made }
+        guard let picture = r.stageImage, !r.stageRect.isEmpty else { stagePictures = [:]; return made }
         let k = CGAffineTransform(scaleX: size.width / r.viewport.width, y: size.height / r.viewport.height), rect = r.stageRect.applying(k)
         // (It comes from the projection, and turning, a rounding of it drew the picture again every other frame: 5 ms.)
         func near(_ a: CGRect, _ b: CGRect) -> Bool { max(abs(a.minX - b.minX), abs(a.minY - b.minY), abs(a.maxX - b.maxX), abs(a.maxY - b.maxY)) < 0.05 }
-        if let s = stagePicture, s.image === picture, s.size == size, s.stage == r.stage, s.space == space, near(s.rect, rect) {} else {
-            stagePicture = surface(stage(r).transformed(by: k), size: size, space: space).map { (picture, rect, size, r.stage, space, $0) }
+        if let s = stagePictures[mono], s.image === picture, s.size == size, s.stage == r.stage, s.space == space, near(s.rect, rect) {} else {
+            stagePictures[mono] = surface(stage(r).transformed(by: k), size: size, space: space).map { (picture, rect, size, r.stage, space, $0) }
         }
-        made.picture = stagePicture.flatMap { stack?.texture($0.surface) }
+        made.picture = stagePictures[mono].flatMap { stack?.texture($0.surface) }
         return made
     }
 
@@ -797,10 +910,11 @@ final class ExplodedNSView: NSView {
     private let renderer: ExplodedRenderer   // the store's, kept between visits
     private let host = CALayer()
     private let stack = CALayer()         // the layers' picture (`ExplodedRenderer.Frame.picture`), over the whole view
+    private let over = CALayer()          // the next stack's while it fades in over that (`Frame.under`)
     private var planes: [(id: UUID, layer: CALayer)] = []   // instead of it, laid out here (`renderChanges`)
     private var outlines: [UUID: CAShapeLayer] = [:]   // each slot's
-    private var order: [UUID] = []                     // slot ids, bottom to top
-    private var slots: [ExplodedRenderer.Slot] = []
+    private var order: [UUID] = []                     // the planes' ids, bottom to top (those on their way out too)
+    private var motion: ExplodeMotion?                 // where the planes are; the stack drawn may still be the one before
     private var shownDocument: SceneDocument?
     private var hovered: UUID?
     private var refine: DispatchWorkItem?
@@ -821,11 +935,15 @@ final class ExplodedNSView: NSView {
         host.anchorPoint = .zero
         stack.anchorPoint = .zero
         stack.contentsGravity = .resize
+        over.anchorPoint = .zero
+        over.contentsGravity = .resize
+        over.isHidden = true
         backdropLayer.contentsGravity = .resizeAspectFill
         backdropLayer.minificationFilter = .trilinear
         backdropLayer.isHidden = true
         host.addSublayer(backdropLayer)
         host.addSublayer(stack)
+        host.addSublayer(over)
         layer?.addSublayer(host)
         renderer.onFrame = { [weak self] frame in self?.show(frame) }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
@@ -842,6 +960,8 @@ final class ExplodedNSView: NSView {
         store.explodedSink = { [weak self] in self?.storeChanged() }
         store.leaveExploded = { [weak self] done in
             guard let self, let camera = self.camera else { done(); return }
+            self.motion?.finish()
+            self.rebuildPlanes()
             self.animate(to: (camera.yaw, camera.pitch, 0), duration: 0.45, done: done)
         }
         // Enter: the canvas stays in view while the planes are prepared (a second or so the first time for an icon
@@ -879,6 +999,7 @@ final class ExplodedNSView: NSView {
         laidOutSize = bounds.size
         host.frame = bounds
         stack.frame = host.bounds
+        over.frame = host.bounds
         updateBackdrop()
         layoutPlanes()
         requestRender(interactive: true)
@@ -904,8 +1025,9 @@ final class ExplodedNSView: NSView {
         return min(max(v.width - 96, 1) / canvas.width, max(v.height - 96, 1) / canvas.height)
     }
 
-    private func projection() -> ExplodeProjection? {
-        guard let store, let camera else { return nil }
+    /// The view of the planes `ids`, of all there are without.
+    private func projection(_ ids: [UUID]? = nil) -> ExplodeProjection? {
+        guard let store, let camera, let motion else { return nil }
         let canvas = store.document.previewCanvas
         let v = clearArea
         // Flat, the planes sit where the canvas shows the scene, at its zoom and pan (so entering and leaving join the
@@ -922,11 +1044,12 @@ final class ExplodedNSView: NSView {
         let center = CGPoint(x: flat.x + (apart.x - flat.x) * t, y: flat.y + (apart.y - flat.y) * t)
         let deg = Double.pi / 180
         // Many layers: closer together, so the stack stays about as deep as five layers apart.
-        let crowding = min(1, 5 / Double(max((slots.last?.depth ?? 1), 1)))
-        return ExplodeProjection(canvas: canvas, k: k, center: center,
+        let crowding = min(1, 5 / max(motion.top.value, 1))
+        let p = ExplodeProjection(canvas: canvas, k: k, center: center,
                                  yaw: camera.yaw * deg * t, pitch: camera.pitch * deg * t,
-                                 spacing: camera.spacing * camera.zoom * crowding * t * k / max(apartK, 0.0001), depths: slots.map(\.depth),
+                                 spacing: camera.spacing * camera.zoom * crowding * t * k / max(apartK, 0.0001), depths: [],
                                  distance: 3.2 * max(canvas.width, canvas.height) * k)
+        return motion.placed(ids ?? order, in: p)
     }
 
     private func storeChanged() {
@@ -934,6 +1057,9 @@ final class ExplodedNSView: NSView {
         let d = store.document
         if d != shownDocument {
             shownDocument = d
+            // Planes that come and go are seen doing so once the stack is open.
+            let moves = ready && lastFrame.picture != nil && (camera?.amount ?? 0) > 0.999 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if motion == nil { motion = ExplodeMotion(d) } else { motion?.change(to: d, moves: moves) }
             rebuildPlanes()
             requestRender(interactive: true)
         }
@@ -990,9 +1116,7 @@ final class ExplodedNSView: NSView {
     }
 
     private func rebuildPlanes() {
-        guard let d = shownDocument else { return }
-        slots = ExplodedRenderer.layout(of: d)
-        let ids = slots.map(\.id)
+        guard let ids = motion?.planes.map(\.id) else { return }
         if ids != order {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -1011,16 +1135,21 @@ final class ExplodedNSView: NSView {
         layoutPlanes()
     }
 
-    /// The layers for a frame: its planes, bottom to top, and how light its picture may get.
-    private func arrange(_ frame: ExplodedRenderer.Frame) {
+    /// A frame's picture in its layer, and how light it may get.
+    private static func show(_ picture: IOSurface?, mono: Bool, in layer: CALayer) {
         // Clear's and Tinted's lightest parts are lighter than white, and the canvas's system layers show them so on a
         // display that can: without a headroom Core Animation cut them at white, and leaving the view they lit up.
-        let range: CALayer.DynamicRange = frame.documentKey?.appearance.isMono == true ? .high : .standard
-        if stack.preferredDynamicRange != range {
-            stack.preferredDynamicRange = range
-            stack.contentsHeadroom = range == .high ? MeasuredStack.lightest : 0
-            stack.toneMapMode = range == .high ? .never : .automatic   // (cut at white where the display can't, as the canvas's)
+        let range: CALayer.DynamicRange = mono ? .high : .standard
+        if layer.preferredDynamicRange != range {
+            layer.preferredDynamicRange = range
+            layer.contentsHeadroom = range == .high ? MeasuredStack.lightest : 0
+            layer.toneMapMode = range == .high ? .never : .automatic   // (cut at white where the display can't, as the canvas's)
         }
+        if (layer.contents as? IOSurface) !== picture { layer.contents = picture }
+    }
+
+    /// The layers for a frame: its planes, bottom to top.
+    private func arrange(_ frame: ExplodedRenderer.Frame) {
         guard frame.ids != planes.map(\.id) else { return }
         let before = planes
         planes = frame.ids.map { id in
@@ -1093,11 +1222,14 @@ final class ExplodedNSView: NSView {
             guard !outline.isHidden else { continue }
             let width = on ? ShapeOutlines.selectionWidth : ShapeOutlines.hoverWidth
             let item: Selection = id == ExplodedRenderer.backgroundID ? .canvas : glassGroup[id].map { .group($0.id) } ?? .layer(id)
-            outline.path = ShapeOutlines.shared.grownEdge(d, item, by: (ShapeOutlines.gap + width / 2) / stepped)
+            // (On its way out: its shape as it was, the document has it hidden or no more.)
+            let from = motion.flatMap { m in m.slots.contains { $0.id == id } ? nil : m.before?.document } ?? d
+            outline.path = ShapeOutlines.shared.grownEdge(from, item, by: (ShapeOutlines.gap + width / 2) / stepped)
             outline.lineWidth = width / k
             outline.lineJoin = .round
             outline.fillColor = nil
             outline.strokeColor = on ? colors.selection : colors.hover
+            outline.opacity = order.firstIndex(of: id).map { $0 < p.depths.count ? Float(p.fade($0)) : 1 } ?? 1   // (fades with its plane)
         }
         CATransaction.commit()
     }
@@ -1132,7 +1264,7 @@ final class ExplodedNSView: NSView {
     /// While the view moves, frames come at the step where the movement began; one sharp frame follows 150 ms after it
     /// stops. (A switch for planes at about a third of the resolution while moving was removed 2026-11-29.)
     private func requestRender(interactive: Bool) {
-        guard let store, let d = shownDocument, let p = projection(), bounds.width > 1 else { return }
+        guard let store, let motion, let all = projection(), let p = projection(motion.slots.map(\.id)), bounds.width > 1 else { return }
         let backing = window?.backingScaleFactor ?? 2
         // Plane pixels per canvas unit: the screen's, in steps so the measured layers are kept.
         // From the stack apart (not the enter animation's larger flat planes, which would prepare every plane twice),
@@ -1149,12 +1281,13 @@ final class ExplodedNSView: NSView {
             let r = pictureRect() ?? BackdropPicture.fill(CGSize(width: pic.image.width, height: pic.image.height), in: bounds)
             return CGRect(x: r.minX * s, y: r.minY * s, width: r.width * s, height: r.height * s)
         } ?? .zero
-        renderer.schedule(.init(document: d, projection: p.scaled(s),
+        renderer.schedule(.init(document: motion.document, projection: p.scaled(s),
                                 viewport: CGSize(width: (bounds.width * s).rounded(), height: (bounds.height * s).rounded()),
                                 scale: scale, stage: stage, stageImage: stagePicture?.ci, stageRect: stageRect,
-                                moving: interactive, view: p, iconBackdrop: store.engine.iconBackdrop,
+                                moving: interactive, view: (order, all), iconBackdrop: store.engine.iconBackdrop,
                                 display: (p.scaled(backing), CGSize(width: (bounds.width * backing).rounded(), height: (bounds.height * backing).rounded())),
-                                measuresRest: (camera?.amount ?? 1) < 1 || !interactive, rest: max(0, 1 - (camera?.amount ?? 1) / 0.3)))
+                                measuresRest: (camera?.amount ?? 1) < 1 || !interactive, rest: max(0, 1 - (camera?.amount ?? 1) / 0.3),
+                                before: motion.before.flatMap { b in projection(b.slots.map(\.id)).map { (b.document, $0.scaled(backing)) } }, fade: motion.shownFade))
         refine?.cancel()
         refine = nil
         if interactive {
@@ -1176,10 +1309,17 @@ final class ExplodedNSView: NSView {
         waitingSince = nil
         if stalled { stalled = false }   // (this frame may be older than where the planes are now: not moved back)
         // (Not to the view of a frame made for another document: it may have fewer planes than this one.)
-        else if syncing, let v = frame.view, v.depths.count == order.count { layoutPlanes(v) }
+        else if syncing, let v = frame.view, v.ids == order { layoutPlanes(v.projection) }
+        if motion?.waits == true, let d = frame.documentKey, frame.picture == nil || frame.differs != nil { motion?.measured(d, differs: frame.differs ?? true) }
+        if motion?.moving == true, frame.differs == nil, frame.documentKey == motion?.document, motion?.before != nil {   // (nothing to come from)
+            motion?.finish()
+            rebuildPlanes()
+            requestRender(interactive: true)
+        }
         frames += 1
         store?.explodedFrames += 1
         if SelfTest.arguments.contains("--exploded") {
+            store?.explodedTimes.append((CFAbsoluteTimeGetCurrent(), motion?.moving == true && motion?.waits == false))
             store?.explodedLog.append(String(format: "%.3f %.0f/%.0f/%.0f/%.0f lat %.0f", frame.scale, frame.totalMs, frame.prepareMs, frame.composeMs, frame.gpuMs,
                                              (CFAbsoluteTimeGetCurrent() - frame.requestedAt) * 1000))
         }
@@ -1187,7 +1327,10 @@ final class ExplodedNSView: NSView {
         CATransaction.setDisableActions(true)
         defer { if !ready, frame.documentKey == shownDocument { becomeReady() } }
         arrange(frame)
-        if (stack.contents as? IOSurface) !== frame.picture { stack.contents = frame.picture }
+        Self.show(frame.under?.picture ?? frame.picture, mono: frame.under?.mono ?? frame.mono, in: stack)
+        over.isHidden = frame.under == nil
+        Self.show(frame.under == nil ? nil : frame.picture, mono: frame.mono, in: over)
+        over.opacity = Float(frame.fade)
         // Only what changed: setting a surface again still makes Core Animation take the layer in again.
         for (i, plane) in planes.enumerated() { if let s = frame.surfaces[i], (plane.layer.contents as? IOSurface) !== s { plane.layer.contents = s } }
         layoutPlanes(shownProjection)   // (new planes have no place yet)
@@ -1224,9 +1367,10 @@ final class ExplodedNSView: NSView {
     private func animate(to target: (Double, Double, Double), duration: Double, done: (() -> Void)? = nil) {
         guard let c = camera else { done?(); return }
         animation?.done?()
-        let slow = SelfTest.value("--slowanim").flatMap(Double.init) ?? 1   // checks: watch a transition slowly
-        animation = ((c.yaw, c.pitch, c.amount), target, CACurrentMediaTime(), duration * slow, done)
+        animation = ((c.yaw, c.pitch, c.amount), target, CACurrentMediaTime(), duration * Self.slowness, done)
     }
+    private static let slowness = SelfTest.value("--slowanim").flatMap(Double.init) ?? 1   // checks: watch a transition slowly
+    private var lastTick = 0.0
 
     @objc private func tick() {
         if let w = waitingSince, CACurrentMediaTime() - w > 0.1 {   // no frame for a while: follow the camera directly
@@ -1240,6 +1384,13 @@ final class ExplodedNSView: NSView {
         if !NSEdgeInsetsEqual(safeAreaInsets, lastInsets) {   // the sidebars slide: follow them, as the canvas does
             lastInsets = safeAreaInsets
             layoutPlanes()
+            requestRender(interactive: true)
+        }
+        let now = link?.targetTimestamp ?? CACurrentMediaTime(), step = now - lastTick
+        lastTick = now
+        if motion?.moving == true, motion?.waits == false {
+            motion?.advance(by: step / Self.slowness)
+            if motion?.planes.map(\.id) != order { rebuildPlanes() }
             requestRender(interactive: true)
         }
         guard let a = animation, let c = camera else { return }
@@ -1267,7 +1418,7 @@ final class ExplodedNSView: NSView {
         guard let d = shownDocument, let p = projection() else { return nil }
         // By shape, as the canvas (`ShapeOutlines`): a layer's own shape, the background's the icon's.
         let inset = d.previewInset
-        for (i, id) in order.enumerated().reversed() {
+        for (i, id) in order.enumerated().reversed() where p.fade(i) > 0.5 {
             guard let u = p.unproject(point, plane: i) else { continue }
             if id == ExplodedRenderer.backgroundID {
                 if ShapeOutlines.shared.path(d, .canvas)?.contains(u) ?? false { return id }

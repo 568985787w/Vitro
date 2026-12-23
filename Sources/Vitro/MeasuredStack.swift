@@ -41,6 +41,12 @@ final class MeasuredStack {
         /// green's, red's and blue's.
         var maps: [MTLTexture] = []
         var system: SceneDocument?             // a System Glass group (`parts`: where it changes what is behind it)
+
+        fileprivate func looksLike(_ o: Layer) -> Bool {
+            func same(_ a: [MTLTexture], _ b: [MTLTexture]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { $0 === $1 } }
+            return mode == o.mode && groupMode == o.groupMode && groupOpacity == o.groupOpacity && bends == o.bends && blur == o.blur
+                && same(parts, o.parts) && same(maps, o.maps) && system == o.system
+        }
     }
 
     /// A view on its way: its picture can be shown once `done` is empty.
@@ -59,6 +65,20 @@ final class MeasuredStack {
         var reading: Reading
         var exact: Bool                        // the highlights in full (see `prepare`'s `quick`)
         var renders = 0, ms = 0.0
+        fileprivate var kept: [UUID: Kept] = [:]   // how each layer was measured, for the next time
+
+        /// What its layers hold on the GPU, but `counted`, bytes.
+        func size(_ counted: inout Set<ObjectIdentifier>) -> Int {
+            var sum = 0
+            for t in layers.flatMap({ $0.parts + $0.maps }) + [base, rest].compactMap({ $0 }) where counted.insert(ObjectIdentifier(t)).inserted { sum += t.allocatedSize }
+            return sum
+        }
+
+        /// Whether the planes both stacks have look the same in them.
+        func looksLike(_ other: Prepared) -> Bool {
+            let theirs = Dictionary(uniqueKeysWithValues: other.layers.map { ($0.id, $0) })
+            return reading == other.reading && base === other.base && layers.allSatisfy { l in theirs[l.id].map { l.looksLike($0) } ?? true }
+        }
     }
 
     /// What is behind the stack: a colour, and a picture of the view's size over it. For Clear and Tinted in `space`, the
@@ -71,7 +91,7 @@ final class MeasuredStack {
     }
 
     /// How a picture reads, and what the finished one becomes.
-    struct Reading {
+    struct Reading: Equatable {
         var colour = false                     // Default and Dark: as it is
         /// A grey's: in Clear and Tinted Light the red channel, in Tinted Dark along the tint. (In colour: for the shape
         /// and offsets of glass, which are the same in all three.)
@@ -149,7 +169,7 @@ final class MeasuredStack {
 
     // MARK: What is kept
 
-    private struct Kept {
+    fileprivate struct Kept {
         var one: SceneDocument, still: SceneDocument   // the layer's plane, and without its light
         var scale: Double
         var veil: Float
@@ -158,7 +178,6 @@ final class MeasuredStack {
         var spare: [MTLTexture] = []           // while the light turns: the parts before its last change,
         var halves = Halves()                  // …and the renders they were made from
     }
-    private var kept: [UUID: Kept] = [:]                                        // each layer as last measured
     private var maps: [UUID: (key: SceneDocument, maps: [MTLTexture])] = [:]    // a glass bends the same whatever its colour, light and scale
     private var engines: [UUID: (parts: RenderEngine, map: RenderEngine)] = [:]
     private let plainEngine = RenderEngine()                                    // the icon with nothing on it
@@ -166,8 +185,10 @@ final class MeasuredStack {
     private var base: (key: SceneDocument, scale: Double, picture: MTLTexture?)?
     private var under: [UUID: IOSurface] = [:]                                  // what each System Glass group has behind it
     private var targets: [MTLTexture] = []                                      // the view's (`compose`)
-    private var plate: MTLTexture?                                              // Clear's and Tinted's, with its smaller versions
-    private var newPlate: (surface: IOSurface, texture: MTLTexture, waits: Bool)?   // as handed over (`setPlate`)
+    /// Clear's and Tinted's glass plate: as handed over (`setPlate`), and with its smaller versions.
+    private struct Plate { var surface: IOSurface, texture: MTLTexture, waits: Bool, small: MTLTexture? }
+    private var plates: [Appearance: Plate] = [:]                               // guarded by plateLock
+    private let plateLock = NSLock()
     private var blurred: [String: MTLTexture] = [:]
     private var pool: [(surface: IOSurface, texture: MTLTexture)] = []
     private var turn = 0
@@ -175,13 +196,11 @@ final class MeasuredStack {
 
     /// Frees the measured parts and the view's textures. The engines stay, as `ExplodedRenderer.releasePlanes` says.
     func release() {
-        kept = [:]
         maps = [:]
         base = nil
         under = [:]
         targets = []
-        plate = nil
-        newPlate = nil
+        keepPlates([])
         blurred = [:]
         pool = []
     }
@@ -202,10 +221,10 @@ final class MeasuredStack {
     private static func lanes(at scale: Double) -> Int { scale > 1.25 ? 2 : 3 }
 
     /// Every layer's parts. `white`, `black`: pictures of the planes' size (`ExplodedRenderer.veil`); `shape`: the icon's.
-    /// A layer unchanged since the last time is taken over, one under another light only has its highlight and edges
-    /// measured again. `quick`: while the light turns, that takes one small render instead of three (`Halves`).
+    /// A layer as it was in one of `known` (the newest first) is taken over, one under another light only has its highlight
+    /// and edges measured again. `quick`: while the light turns, that takes one small render instead of three (`Halves`).
     func prepare(_ d: SceneDocument, slots: [ExplodedRenderer.Slot], scale: Double, white: CGImage, black: CGImage,
-                 shape: IOSurface?, quick: Bool = false) -> Prepared {
+                 shape: IOSurface?, known: [Prepared] = [], quick: Bool = false) -> Prepared {
         let start = CFAbsoluteTimeGetCurrent()
         let list = slots.enumerated().filter { $0.element.group >= 0 }
         for (_, s) in list where engines[s.id] == nil { engines[s.id] = (RenderEngine(), RenderEngine()) }
@@ -215,20 +234,20 @@ final class MeasuredStack {
         let reading = reading(of: d)
         let onBlack = reading.colour || d.appearance == .tintedDark   // (keeps the plate's light out of the picture)
         let ruled = RenderEngine.appearanceRules(d)   // (Dark may colour layers from the icon's fill, which a plane is without)
-        let before = kept
+        let before = Dictionary(uniqueKeysWithValues: list.map { s in (s.element.id, known.compactMap { $0.kept[s.element.id] }) })
         nonisolated(unsafe) var bottom: MTLTexture?
         var made = [(kept: Kept, renders: Int)?](repeating: nil, count: list.count)
         // System Glass first, on this thread: it waits for the main one, which may be this one (headless), waiting for the lanes.
         for (i, (slot, s)) in list.enumerated() where ExplodedRenderer.isSystemGlass(d, s.group) {
-            made[i] = measureSystemGlass(ExplodedRenderer.plane(d, group: s.group, layer: s.layer), s, slot: slot, scale: scale, before: before[s.id])
+            made[i] = measureSystemGlass(ExplodedRenderer.plane(d, group: s.group, layer: s.layer), s, slot: slot, scale: scale, before: before[s.id] ?? [])
         }
         made.withUnsafeMutableBufferPointer { out in
             nonisolated(unsafe) let out = out
             // The bottom plane and the layers, a lane's one after another, in a pool each (what the renders leave autoreleased piles up otherwise).
             let next = NSLock()
             nonisolated(unsafe) var k = -1   // (-1: the bottom plane)
-            let known = list.allSatisfy { before[$0.element.id].map { $0.scale == scale && $0.one.appearance == d.appearance } ?? false }
-            let lanes = known ? .max : Self.lanes(at: scale)   // (known: only what changed is measured, the light or a layer)
+            let few = list.allSatisfy { before[$0.element.id]?.contains { $0.scale == scale && $0.one.appearance == d.appearance } ?? false }
+            let lanes = few ? .max : Self.lanes(at: scale)   // (few: only what changed is measured, the light or a layer)
             DispatchQueue.concurrentPerform(iterations: min(lanes, list.count + 1)) { _ in
                 while true {
                     next.lock(); let i = k; k += 1; next.unlock()
@@ -238,17 +257,16 @@ final class MeasuredStack {
                         let (slot, s) = list[i]
                         if ExplodedRenderer.isSystemGlass(d, s.group) { return }
                         out[i] = self.measure(ruled, s, slot: slot, lowest: !reading.colour && s.group == list[0].element.group, scale: scale, reading: reading,
-                                              white: white, black: black, onBlack: onBlack, before: before[s.id], quick: quick)
+                                              white: white, black: black, onBlack: onBlack, before: before[s.id] ?? [], quick: quick)
                     }
                 }
             }
         }
-        kept = Dictionary(uniqueKeysWithValues: made.compactMap { $0.map { ($0.kept.layer.id, $0.kept) } })
-        maps = maps.filter { kept[$0.key] != nil }
+        maps = maps.filter { id, _ in list.contains { $0.element.id == id } }
         return Prepared(layers: made.compactMap { $0?.kept.layer }, canvas: d.previewCanvas, scale: scale, shape: shape.flatMap { texture($0) },
                         base: bottom, reading: reading,
                         exact: made.allSatisfy { $0?.kept.exact ?? true }, renders: made.reduce(0) { $0 + ($1?.renders ?? 0) },
-                        ms: (CFAbsoluteTimeGetCurrent() - start) * 1000)
+                        ms: (CFAbsoluteTimeGetCurrent() - start) * 1000, kept: Dictionary(uniqueKeysWithValues: made.compactMap { $0.map { ($0.kept.layer.id, $0.kept) } }))
     }
 
     private static func setUp(_ e: RenderEngine, for d: SceneDocument) {
@@ -318,7 +336,7 @@ final class MeasuredStack {
 
     /// `lowest`: of the lowest group, whose glass has nothing to show (Clear and Tinted).
     private func measure(_ d: SceneDocument, _ s: ExplodedRenderer.Slot, slot: Int, lowest: Bool, scale: Double, reading: Reading,
-                         white: CGImage, black: CGImage, onBlack: Bool, before: Kept?, quick: Bool) -> (Kept, Int)? {
+                         white: CGImage, black: CGImage, onBlack: Bool, before: [Kept], quick: Bool) -> (Kept, Int)? {
         let g = d.groups[s.group], l = g.layers[s.layer]
         var one = ExplodedRenderer.plane(d, group: s.group, layer: s.layer)
         one.groups[0].blendMode = .normal
@@ -335,7 +353,8 @@ final class MeasuredStack {
             layer.blur = ExplodedRenderer.blurs(d, group: s.group) ? g.blur / 16 : 0
         }
         layer.groupOpacity = g.opacity
-        if let before, before.scale == scale, before.veil == reading.veil, before.still == still, !layer.bends || !before.layer.maps.isEmpty {
+        let known = before.filter { $0.scale == scale && $0.veil == reading.veil && $0.still == still && (!layer.bends || !$0.layer.maps.isEmpty) }
+        if let before = known.first(where: { $0.exact && $0.one == one }) ?? known.first {
             (layer.parts, layer.box, layer.maps) = (before.layer.parts, before.layer.box, before.layer.maps)
             var now = Kept(one: one, still: still, scale: scale, veil: reading.veil, exact: true, layer: layer)
             if !l.glass { return (now, 0) }
@@ -343,7 +362,8 @@ final class MeasuredStack {
             var halves = before.halves
             guard let (parts, renders) = relight(layer, Variants(one), engines[s.id]!, scale: scale, reading: reading, white: white, black: black, onBlack: onBlack,
                                                  spare: before.spare, halves: &halves, quick: quick) else { return nil }
-            if quick { (now.spare, now.halves) = (before.layer.parts, halves) }   // (nothing draws with those parts any more: the next light's go there)
+            // (Nothing draws with a quick one's parts any more: the next light's go there. Another stack may hold those in full.)
+            if quick { (now.spare, now.halves) = (before.exact ? [] : before.layer.parts, halves) }
             now.layer.parts = parts
             now.exact = !quick
             return (now, renders)
@@ -404,7 +424,7 @@ final class MeasuredStack {
 
     /// A quick relight's two renders, at half the size (but no smaller than the test pictures): over nothing (or black) and
     /// over white. A frame renders one of them again, in turn: from one frame to the next the light turns little.
-    private struct Halves {
+    fileprivate struct Halves {
         var pictures: [MTLTexture] = [], lights: [SIMD2<Double>] = [], older = 0
         func near(_ light: SIMD2<Double>) -> Bool { !lights.isEmpty && lights.allSatisfy { abs($0.x - light.x) < 0.2 && abs($0.y - light.y) < 0.2 } }
     }
@@ -526,12 +546,12 @@ final class MeasuredStack {
 
     /// Where a System Glass group changes what is behind it (its face, rim, highlights, shadow, and what it bends or
     /// blurs): over black, over white and over waves. Elsewhere it shows what is behind it anyway.
-    private func measureSystemGlass(_ one: SceneDocument, _ s: ExplodedRenderer.Slot, slot: Int, scale: Double, before: Kept?) -> (Kept, Int)? {
+    private func measureSystemGlass(_ one: SceneDocument, _ s: ExplodedRenderer.Slot, slot: Int, scale: Double, before: [Kept]) -> (Kept, Int)? {
         let still = ExplodedRenderer.geometry(one)
         var layer = Layer(id: s.id, slot: slot, group: s.group, mode: .normal, groupMode: .normal, glass: false)
         layer.system = one
         func kept(_ l: Layer) -> Kept { Kept(one: one, still: still, scale: scale, veil: 1, exact: true, layer: l) }
-        if let before, before.scale == scale, before.still == still {
+        if let before = before.first(where: { $0.scale == scale && $0.still == still }) {
             (layer.parts, layer.box) = (before.layer.parts, before.layer.box)
             return (kept(layer), 0)
         }
@@ -690,18 +710,23 @@ final class MeasuredStack {
         var mode: Int32, glass: Int32
         var look: Int32                  // 1 bends, 2 blurs, 4 splits colours
         var box: SIMD4<Float>
+        var fade: Float                  // how much of it shows (a plane on its way out or in)
     }
 
-    /// The glass plate for the views from now on (Clear and Tinted). On any thread, before `plateDone` returns. Always in
+    /// An appearance's glass plate for the views from now on (Clear and Tinted). On any thread, before `plateDone` returns. Always in
     /// one surface: over a picture it is drawn for every view, and a new one each time took 3 ms to hand to the GPU.
     /// `before`: the view before (`drawing`), which reads the plate it replaces.
-    func setPlate(_ image: CGImage, after before: Drawing?) -> Bool {
+    func setPlate(_ image: CGImage, for appearance: Appearance, after before: Drawing?) -> Bool {
         before?.done.wait()
-        guard let surface = RenderEngine.surface(image, into: newPlate?.surface) else { return false }
-        guard let made = surface === newPlate?.surface ? newPlate?.texture : texture(surface) else { return false }
-        newPlate = (surface, made, true)
+        let old = plate(appearance)
+        guard let surface = RenderEngine.surface(image, into: old?.surface) else { return false }
+        guard let made = surface === old?.surface ? old?.texture : texture(surface) else { return false }
+        plateLock.withLock { plates[appearance] = Plate(surface: surface, texture: made, waits: true, small: old?.small) }
         return true
     }
+    private func plate(_ a: Appearance) -> Plate? { plateLock.withLock { plates[a] } }
+    /// Lets go of the other appearances' plates.
+    func keepPlates(_ wanted: Set<Appearance>) { plateLock.withLock { plates = plates.filter { wanted.contains($0.key) } } }
 
     /// How light Clear and Tinted get, white being 1 (`blended` in the shaders).
     static let lightest = 1.0859
@@ -710,8 +735,9 @@ final class MeasuredStack {
     /// in. `rest` (Default and Dark): how much of `Prepared.rest` it shows. `plateDone` (Clear and Tinted): waits for the
     /// glass plate (`setPlate`), which may still be being drawn while the layers are. The GPU is still at the picture when
     /// this returns (`drawing`): the next view's plate is drawn meanwhile (waiting for it here, a stack over a picture
-    /// turned at 60 frames a second instead of 90).
-    func compose(_ s: Prepared, _ p: ExplodeProjection, size: CGSize, over stage: Stage = .black, rest: Double = 0, plateDone: (() -> Void)? = nil) -> IOSurface? {
+    /// turned at 60 frames a second instead of 90). `whole`: the stage in the picture too, which is opaque then.
+    func compose(_ s: Prepared, _ p: ExplodeProjection, size: CGSize, over stage: Stage = .black, rest: Double = 0, whole: Bool = false,
+                 plateOf appearance: Appearance? = nil, plateDone: (() -> Void)? = nil) -> IOSurface? {
         let width = Int(size.width), height = Int(size.height), colour = s.reading.colour, pipelines = pipelines(s.reading)
         drawing?.done.wait()   // (one at a time: they share the pictures)
         drawing = nil
@@ -730,7 +756,7 @@ final class MeasuredStack {
         let bottom = Layer(id: ExplodedRenderer.backgroundID, slot: 0, group: -1, mode: .normal, groupMode: .normal, glass: false)
         let ground = colour && s.base == nil ? .zero : place(bottom, p, in: view)
         // What is drawn. (Over a picture the whole view: a glass may show any of it.)
-        let area = colour && stage.picture != nil ? view : (places + [ground]).reduce(CGRect.null) { $1.isEmpty ? $0 : $0.union($1) }
+        let area = whole || colour && stage.picture != nil ? view : (places + [ground]).reduce(CGRect.null) { $1.isEmpty ? $0 : $0.union($1) }
 
         func clip(_ e: MTLRenderCommandEncoder, _ r: CGRect) {
             e.setScissorRect(MTLScissorRect(x: Int(r.minX), y: Int(r.minY), width: Int(r.width), height: Int(r.height)))
@@ -846,7 +872,9 @@ final class MeasuredStack {
             // Halfway up the stack: it is mostly the rim, which lies on the icon's outline, and every plane has that outline
             // at its own depth; on the top plane it floated twice as far off the lowest layers' edges as the stack opened.
             var half = p, strength = Float(rest)
-            half.depths = [(p.depths.last ?? 0) / 2] + p.depths
+            half.top = p.stackTop
+            half.depths = [p.stackTop / 2] + p.depths
+            half.out = []
             var u = plane(bottom, half, view.size, veil: 1)
             e.setRenderPipelineState(pipelines.rest)
             e.setVertexBytes(&u, length: MemoryLayout<Plane>.stride, index: 0)
@@ -855,16 +883,20 @@ final class MeasuredStack {
             e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         e.endEncoding()
-        var layers: MTLCommandBuffer?
-        if let plateDone {
+        var layers: MTLCommandBuffer?, plate: MTLTexture?
+        if let plateDone, let appearance {
             cb.commit()
             layers = cb
             plateDone()
             guard let next = queue.makeCommandBuffer() else { return nil }
             cb = next
-            if let made = newPlate, made.waits {
-                plate = mipmapped(made.texture, cb, into: plate)
-                newPlate?.waits = false
+            if var made = self.plate(appearance) {
+                if made.waits {
+                    made.small = mipmapped(made.texture, cb, into: made.small)
+                    made.waits = false
+                    plateLock.withLock { plates[appearance] = made }
+                }
+                plate = made.small
             }
         }
         e = draw(into: out.texture, nothing)
@@ -884,6 +916,8 @@ final class MeasuredStack {
         e.setRenderPipelineState(pipelines.finish)
         e.setFragmentBytes(&behind, length: 16, index: 0)
         e.setFragmentBytes(&tint, length: 16, index: 1)
+        var opaque: Int32 = whole ? 1 : 0
+        e.setFragmentBytes(&opaque, length: 4, index: 2)
         e.setFragmentTexture(targets[now], index: 0)
         e.setFragmentTexture(stage.picture, index: 1)
         cover(e)
@@ -913,11 +947,12 @@ final class MeasuredStack {
         let w = Float(view.width), h = Float(view.height)
         return Plane(x: SIMD4(Float(x.x - o.x), Float(x.y - o.y), Float(x.w - o.w), 0), y: SIMD4(Float(y.x - o.x), Float(y.y - o.y), Float(y.w - o.w), 0),
                      origin: SIMD4(Float(o.x), Float(o.y), Float(o.w), 0), view: SIMD4(w, h, 1 / w, 1 / h), veil: veil,
-                     mode: Int32(l.mode.number), glass: l.glass ? 1 : 0, look: (l.bends ? 1 : 0) + (l.blur > 0 ? 2 : 0) + (l.maps.count > 1 ? 4 : 0), box: l.box)
+                     mode: Int32(l.mode.number), glass: l.glass ? 1 : 0, look: (l.bends ? 1 : 0) + (l.blur > 0 ? 2 : 0) + (l.maps.count > 1 ? 4 : 0), box: l.box, fade: Float(p.fade(l.slot)))
     }
 
     /// Where a layer lies in the view, in whole pixels.
     private func place(_ l: Layer, _ p: ExplodeProjection, in view: CGRect) -> CGRect {
+        guard p.fade(l.slot) > 0 else { return .zero }
         var r = CGRect.null
         for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] as [(Float, Float)] {
             let h = p.homogeneous(Double(l.box.x + x * l.box.z) * p.canvas.width, Double(l.box.y + y * l.box.w) * p.canvas.height, plane: l.slot)
@@ -1024,6 +1059,8 @@ final class MeasuredStack {
     /// One the window server doesn't hold.
     private func surface(_ w: Int, _ h: Int) -> (surface: IOSurface, texture: MTLTexture)? {
         if pool.first?.surface.width != w || pool.first?.surface.height != h { pool = [] }
+        let free = pool.indices.filter { !pool[$0].surface.isInUse }
+        if pool.count > 3, free.count > 1 { pool.remove(at: free[0]) }   // (while the picture fades there are two of each)
         turn += 1
         if pool.count > 2 {
             for i in pool.indices { let q = pool[(turn + i) % pool.count]; if !q.surface.isInUse { return q } }
