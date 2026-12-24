@@ -5,7 +5,8 @@ import GlassRenderer
 /// for each icon and appearance, and in Default and Dark for a scene with a wide canvas and chromatic dispersion and for
 /// two of glows that add their light, over grey (where they end, the glow under them must not lose a line) and over white
 /// (lighter than white, as a group above shows); and in all for icons of blended glass over glass, with a neutral shadow
-/// and with one in its colour, in Default on a light background and a dark one (under blended glass its shadow shows):
+/// and with one in its colour, in Default on a light background and a dark one (under blended glass its shadow shows);
+/// and in Default for three groups of glass with the same outline on a red background:
 /// - laid flat, as its view shows it over grey, against the canvas's render over the same grey: little difference on
 ///   average, nothing drawn outside the icon; in Clear and Tinted hardly any pixel much lighter (glass edges keep their
 ///   dark outlines). Not at an icon's own outline: its rim is the bottom plane's, under the layers that reach it. In
@@ -14,6 +15,8 @@ import GlassRenderer
 /// - turned with no space between the layers: still the flat picture, seen at an angle;
 /// - with the Render pane's Refraction and Blur steps off (not in Tinted), against the canvas again;
 /// - apart, nothing on a plane away from its layer (a highlight along the icon's outline went into every layer's picture);
+/// - with the same outline, the dark band around the glass alone, too few pixels for the average: as dark as the canvas's,
+///   not darker for each group, and as red;
 /// - under another light: measured quickly (while it turns) nearly, at half the resolution and in full, and once it rests
 ///   the same as measured afresh.
 /// Measured without the plate step (`MeasuredStack.bleedSteps`), Clear Light must fail for one of the icons at least, or
@@ -34,7 +37,7 @@ extension SelfTest {
         let grey = CGColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1), scale = 0.5   // (gray: 0.5 is another grey, 0.57 here)
         var most: Double?   // without the plate step
 
-        func run(_ d: SceneDocument, _ title: String, within limit: Double = 0.016) {
+        func run(_ d: SceneDocument, _ title: String, within limit: Double = 0.016, bands: Bool = false) {
             let mono = d.appearance.isMono
             let size = CGSize(width: d.previewCanvas.width * scale, height: d.previewCanvas.height * scale)
             func view(yaw: Double = 0, pitch: Double = 0, _ size: CGSize) -> ExplodeProjection {
@@ -112,6 +115,16 @@ extension SelfTest {
                 if let sheet = ctx.makeImage() { _ = Rasterizer.writePNG(sheet, to: out.appendingPathComponent("\(name).png")) }
             }
             write(title, [canvas, shown(flat)])
+            if bands, let px = shown(flat), px.p.count == canvas.p.count {
+                let ground = canvas[canvas.w / 6, canvas.h / 2, 0]
+                var sum: Float = 0, count = 0
+                for y in canvas.h / 6..<canvas.h * 5 / 6 { for x in canvas.w / 6..<canvas.w * 5 / 6 where canvas[x, y, 0] < ground - 0.04 {
+                    for c in 0..<3 { sum += abs(min(max(px[x, y, c], 0), 1) - min(max(canvas[x, y, c], 0), 1)) / 3 }
+                    count += 1
+                } }
+                let mean = sum / Float(max(count, 1))
+                check("\(title), dark band", count > 200 && mean < 0.03, String(format: "%.3f off on average, in %d pixels", mean, count))
+            }
             if mono {   // (the system's blend mixes the colours of what is behind)
                 let orange = CGColor(srgbRed: 0.85, green: 0.4, blue: 0.1, alpha: 1), space = CGColorSpace(name: CGColorSpace.displayP3)!
                 var r = request(d)
@@ -256,6 +269,15 @@ extension SelfTest {
                     }
                 }
             }
+        }
+        if wanted.contains(.default) {
+            var d = blended(.normal, on: RGBA(r: 0.85, g: 0.25, b: 0.2))
+            for i in d.groups.indices {
+                (d.groups[i].shadow, d.groups[i].layers[0].fill.color) = (.off, RGBA(r: 1, g: 1, b: 1))
+                (d.groups[i].layers[0].x, d.groups[i].layers[0].y) = (512, 512)
+                (d.groups[i].layers[0].width, d.groups[i].layers[0].height) = (480, 480)
+            }
+            run(d, "glass on glass, Default", within: 0.005, bands: true)
         }
         if let most { check("without the plate step", most > 10, String(format: "%.1f of 10,000 (must be many)", most)) }
 
