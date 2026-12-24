@@ -4,7 +4,8 @@ import GlassRenderer
 /// --stackcheck <file.icon> … [--appearances default,dark,…] [--out folder]: the exploded view's picture (`MeasuredStack`),
 /// for each icon and appearance, and in Default and Dark for a scene with a wide canvas and chromatic dispersion and for
 /// two of glows that add their light, over grey (where they end, the glow under them must not lose a line) and over white
-/// (lighter than white, as a group above shows):
+/// (lighter than white, as a group above shows); and in all for icons of blended glass over glass, with a neutral shadow
+/// and with one in its colour, in Default on a light background and a dark one (under blended glass its shadow shows):
 /// - laid flat, as its view shows it over grey, against the canvas's render over the same grey: little difference on
 ///   average, nothing drawn outside the icon; in Clear and Tinted hardly any pixel much lighter (glass edges keep their
 ///   dark outlines). Not at an icon's own outline: its rim is the bottom plane's, under the layers that reach it. In
@@ -225,6 +226,34 @@ extension SelfTest {
                     d.appearance = appearance
                     d.showCurrent()
                     run(d, "\(name), \(appearance.title)")
+                }
+            }
+        }
+        func blended(_ mode: BlendMode, on ground: RGBA) -> SceneDocument {
+            func glass(_ name: String, _ x: Double, _ y: Double, _ side: Double, _ colour: RGBA, _ shadow: ShadowKind, _ mode: BlendMode) -> GroupModel {
+                var l = LayerModel(name: name, kind: .shape, x: x, y: y, width: side, height: side, radius: 80)
+                l.fill = Fill(kind: .solid, color: colour)
+                var g = GroupModel(name: name, layers: [l])
+                (g.blendMode, g.shadow, g.shadowOpacity, g.translucencyOn, g.refractionOn, g.blurOn) = (mode, shadow, 1, false, false, false)
+                return g
+            }
+            var d = IconFile.newDocument()
+            d.background = Fill(kind: .solid, color: ground)
+            d.groups = [glass("Below", 420, 420, 480, RGBA(r: 0.9, g: 0.5, b: 0.2), .neutral, .normal),
+                        glass("Colour", 640, 380, 420, RGBA(r: 0.7, g: 0.75, b: 0.3), .chromatic, mode),
+                        glass("Neutral", 400, 680, 420, RGBA(r: 0.3, g: 0.5, b: 0.8), .neutral, mode)]
+            return d
+        }
+        // (Only Default draws the icon's own background.)
+        let light = RGBA(r: 0.45, g: 0.55, b: 0.65), dark = RGBA(r: 0.1, g: 0.12, b: 0.18)
+        for appearance in wanted {
+            for mode in [BlendMode.multiply, .overlay, .plusLighter] {
+                for (name, ground) in appearance == .default ? [("light", light), ("dark", dark)] : [("its background", light)] {
+                    autoreleasepool {
+                        var d = blended(mode, on: ground)
+                        d.appearance = appearance
+                        run(d, "\(mode.title) over glass on \(name), \(appearance.title)", within: 0.005)
+                    }
                 }
             }
         }

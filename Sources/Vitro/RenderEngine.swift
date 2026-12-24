@@ -1211,6 +1211,12 @@ final class RenderEngine {
         plate(d)?.colors.contains { (Rasterizer.lightness($0) ?? 0) >= 0.99 } == true ? .inside : .outside
     }
 
+    /// Whether shadows in a layer's colour are multiplied onto what they fall on. Where the icon's plate has a colour
+    /// as dark as this they lie over it instead (measured: plain at a lightness of 0.200, multiplied at 0.205).
+    static func multipliesShadows(_ d: SceneDocument) -> Bool {
+        plate(d)?.colors.allSatisfy { (Rasterizer.lightness($0) ?? 0) > 0.2005 } ?? false
+    }
+
     static let transparentPixel: CGImage = Rasterizer.context(1, 1)!.makeImage()!
     static let opaquePixel: CGImage = {
         let ctx = Rasterizer.context(1, 1)!

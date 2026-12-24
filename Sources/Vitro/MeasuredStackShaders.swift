@@ -14,8 +14,9 @@ extension MeasuredStack {
     typedef texture2d<float, access::read> In;
     typedef texture2d<float, access::write> Out;
     typedef texture2d<float> Tex;
-    struct Plane { float4 x, y, origin, view; float veil; int mode, glass, look; float4 box; float fade; };
+    struct Plane { float4 x, y, origin, view; float veil; int mode, glass, look; float4 box; float fade; int cast; float filled; };
     constant int BENDS = 1, BLURS = 2, SPLITS = 4;   // Plane.look
+    constant int MULTIPLIED = 1, ALONE = 2, ALONE_MULTIPLIED = 3, ALONE_OVER = 4;   // `Cast`
 
     // ---- Measuring
 
@@ -34,11 +35,13 @@ extension MeasuredStack {
     }
 
     // A layer's parts. The renders, over nothing or black (0) and over white (1): as it is, its artwork alone, its glass
-    // without the highlight, with it, with the shadow (no highlight), and its shape. info.y: 1 for glass.
-    kernel void measureParts(uint2 at [[thread_position_in_grid]], constant float4& info [[buffer(0)]], constant float4& w [[buffer(2)]],
+    // without the highlight, with it, with the shadow (no highlight), and its shape; its shadow alone where `cast` (a `Cast`)
+    // asks for it. info.y: 1 for glass.
+    kernel void measureParts(uint2 at [[thread_position_in_grid]], constant float4& info [[buffer(0)]], constant int& cast [[buffer(1)]], constant float4& w [[buffer(2)]],
         In own0 [[texture(0)]], In own1 [[texture(1)]], In art0 [[texture(2)]], In art1 [[texture(3)]], In quiet0 [[texture(4)]], In quiet1 [[texture(5)]],
         In bright0 [[texture(6)]], In bright1 [[texture(7)]], In shaded [[texture(8)]], In solid [[texture(9)]],
-        Out fillOut [[texture(10)]], Out lightOut [[texture(11)]], Out marksOut [[texture(12)]], Out artOut [[texture(13)]]) {
+        Out fillOut [[texture(10)]], Out lightOut [[texture(11)]], Out marksOut [[texture(12)]], Out artOut [[texture(13)]],
+        Out castOut [[texture(14)]], array<In, 7> shadows [[texture(15)]]) {
         float veil = info.x; bool glass = info.y > 0;
         uint2 p = clamp(at, uint2(1), uint2(own0.get_width() - 2, own0.get_height() - 2));   // the white picture leaves its corners out
         float3 own = value(own0, p, w), lit = value(bright0, p, w), art = value(art0, p, w), quiet = value(quiet0, p, w);
@@ -51,6 +54,17 @@ extension MeasuredStack {
         float shadow = saturate(1 - k / max(kBright, 0.001)) * smoothstep(0.1, 0.4, kBright);
         float dark = 0, shade = 0;
         if (!colour) { light = max(light, 0.0); dark = bright0.read(p).g * info.z; shade = max(own0.read(p).g * info.z - dark, 0.0); }
+        // Under a group that blends its shadow does show, and so does its colour.
+        if (cast > 0) {
+            // (Painted white an SVG loses its own transparency, and its shadow goes by that: its own colours tell, but where
+            // they are too dark to show any.)
+            float white = meanOf(value(shadows[1], p, w)), own = meanOf(value(shadows[4], p, w));
+            float left = white > 0.01 ? meanOf(value(shadows[0], p, w)) / white : 1;
+            if (own > 0.1 * veil) left = mix(left, meanOf(value(shadows[3], p, w)) / own, smoothstep(0.1, 0.3, own / veil));
+            shadow = saturate((cast == ALONE ? 1 : 2) * (1 - left));
+            if (cast >= ALONE && !colour) shade = shadows[2].read(p).g * info.z;
+            if (cast != ALONE) castOut.write(float4(2 * (value(shadows[5], p, w) - value(shadows[6], p, w)) / veil, 0), at);
+        }
         fillOut.write(float4(colour ? fill : float3(fill.r, dark, shade), 1 - kQuiet), at);
         lightOut.write(float4(light, lightCover), at);
         marksOut.write(float4(shadow, 1 - kArt, 0, glass ? coverOf(meanOf(value(solid, p, w)), info) : 0), at);
@@ -70,6 +84,7 @@ extension MeasuredStack {
     // The parts under another light: the highlight, and for a grey its dark edges and shade, which lie with the fill. The
     // renders may be smaller than the parts (`quick`), and so is the highlight then. box: the parts' place in the canvas.
     // info.y 1, quick: from two renders, over nothing or black (own0, bright0) and over white; a colour's with its shadow.
+    // 2: the renders have no shadow, which was measured alone.
     static float2 onCanvasAt(uint2 at, Tex canvas, Out out, float4 box) {
         float2 px = 1.5 / float2(canvas.get_width(), canvas.get_height());
         return clamp(box.xy + (float2(at) + 0.5) / float2(out.get_width(), out.get_height()) * box.zw, px, 1 - px);
@@ -84,7 +99,7 @@ extension MeasuredStack {
         float3 fill = colour ? f.rgb : float3(f.r, 0, 0);
         float kQuiet = 1 - f.w, kBright = saturate(meanOf(value(bright1.sample(flat, uv), w) - lit) / info.x);
         // (With its shadow, which is told from what covers only where enough shows through, as in `measureParts`.)
-        bool shaded = colour && info.y > 0;
+        bool shaded = colour && info.y == 1;
         if (shaded) kBright /= max(1 - marks.sample(between, here, level(finer)).x, 0.001);
         float cover = kQuiet > 0.02 ? saturate(1 - kBright / kQuiet) : 0;
         if (shaded) cover *= smoothstep(0.1, 0.4, kQuiet);
@@ -199,7 +214,8 @@ extension MeasuredStack {
     // What a pixel holds while a group is drawn. picture: the finished groups; w: the group's shadow. fills: the group's
     // fill and its cover. lights: its highlight and that one's cover. seen: the picture below as the group's glass shows
     // it; w: how much of the pixel is glass that has. (A grey's y and z: in picture and seen its dark edges and shade, in
-    // fills those of the group.) From a group's first layer to its end picture.x is how much its artwork covers.
+    // fills those of the group.) From a group's first layer to its end picture.x is how much its artwork covers, and in a
+    // colour y, z and w how much its shadow takes of each of the three.
     struct S { float4 picture [[color(0)]]; float4 fills [[color(1)]]; float4 lights [[color(2)]]; float4 seen [[color(3)]]; };
 
     // How much of a pixel lies on the canvas, inside the icon's shape.
@@ -219,7 +235,7 @@ extension MeasuredStack {
 
     fragment S beginGroup(V v [[stage_in]], S s, constant int& carries [[buffer(0)]], In below [[texture(4)]]) {
         float3 now = carries > 0 ? below.read(uint2(v.p.xy)).rgb : s.picture.rgb;
-        S o; o.picture = float4(now, 0); o.fills = 0; o.lights = 0; o.seen = float4(now, 0); return o;
+        S o; o.picture = float4(now, 0); if (colour && carries == 0) o.picture.yz = 0; o.fills = 0; o.lights = 0; o.seen = float4(now, 0); return o;
     }
 
     // (Colours above 1 or below 0 go in as they are and come out so: the renderer cuts them in the finished picture,
@@ -256,13 +272,19 @@ extension MeasuredStack {
 
     fragment S addLayer(V v [[stage_in]], S s, constant Plane& u [[buffer(0)]],
         Tex fills [[texture(0)]], Tex lights [[texture(1)]], Tex marks [[texture(2)]], Tex shape [[texture(3)]],
-        Tex below [[texture(4)]], Tex map [[texture(5)]], Tex blurred [[texture(6)]], Tex artwork [[texture(7)]], Tex red [[texture(8)]], Tex blue [[texture(9)]]) {
+        Tex below [[texture(4)]], Tex map [[texture(5)]], Tex blurred [[texture(6)]], Tex artwork [[texture(7)]], Tex red [[texture(8)]], Tex blue [[texture(9)]], Tex tint [[texture(10)]]) {
         float2 at = (v.uv - u.box.xy) / u.box.zw; float4 a = fills.sample(deep, at), b = lights.sample(deep, at), m = marks.sample(deep, at);
         float3 artFill = u.mode != 0 ? artwork.sample(deep, at).rgb : float3(0);
         float2 dx = dfdx(v.uv), dy = dfdy(v.uv);
         float cut = inside(v.uv, shape) * u.fade;
         if (cut <= 0) return s;
-        a *= cut; b *= cut; m *= cut; artFill *= cut;
+        float3 takes = m.x, over = 0;
+        if (colour && u.cast != 0 && u.cast != ALONE) {
+            over = tint.sample(deep, at).rgb;
+            if (u.cast != ALONE_OVER) takes = saturate(m.x - over);
+            if (u.cast == MULTIPLIED) a.rgb -= (1 - a.w) * over;
+        }
+        takes *= cut; a *= cut; b *= cut; m *= cut; artFill *= cut;
         S o = s;
 
         // What the glass shows of the groups below.
@@ -277,16 +299,25 @@ extension MeasuredStack {
             o.seen.rgb += glass * (1 - s.seen.w) * (shown - here);
             o.seen.w = max(s.seen.w, glass);
         }
+        // (The shadow that lies over it, at once: nothing keeps both how much it covers and its colour until the end.)
+        if (colour && u.cast == ALONE_OVER) { o.seen.rgb = (1 - m.x) * o.seen.rgb + cut * over; takes = 0; }
 
         // Its fill over the group's fills so far.
         float art = m.y, cover = s.fills.w, covers = a.w + (1 - art) * cover; float3 under = s.fills.rgb, fill = a.rgb + (1 - art) * under;
-        if (u.mode != 0 && cover > 0.001 && art > 0.001) {
+        if ((u.mode == 3 || u.mode == 6) && cover > 0.001 && art > 0.001) {
+            // Plus Darker and Plus Lighter add covers as well as colours, both up to what the group lets through (`most`). A
+            // shape filled with a colour is that colour, added whole and then seen through the shape (`through`). A grey's
+            // are cut at black and white, but not below what was there: where a glow ends, too little of it is left to tell
+            // what its group lets through, and the light under it lost a line.
+            float through = u.filled > 0 ? min(art / u.filled, 1.0) : cut, most = saturate(a.w / art);
+            float4 own = a / through; float whole = min(own.w + cover, max(most, cover));
+            float3 both = u.mode == 6 ? own.rgb + under : whole - (cover - under) - (own.w - own.rgb);
+            if (!colour) both = u.mode == 6 ? min(both, max(most, under)) : max(both, 0.0);
+            fill = mix(under, both, through); covers = mix(cover, whole, through);
+        } else if (u.mode != 0 && cover > 0.001 && art > 0.001) {
             float3 own = artFill / art;
             fill += art * cover * (mixed(u.mode, under / cover, own) - (u.mode == 9 ? saturate(own) : own));
             if (u.mode == 9) fill = clamp(fill, 0.0, covers);
-            // (A grey's added light is cut at white, which its group's opacity lowers. Never below what was there: where a
-            // glow ends, too little of it is left to tell that opacity, and the light under it lost a line.)
-            if (!colour && u.mode == 6) fill = min(fill, max(saturate(a.w / art) * cut, under));
         }
         // Highlights and dark edges: over the fills; an upper glass hides those under it wherever it is.
         float k = u.glass ? 1 - u.fade * min(m.w / u.fade * 50, 1.0) : 1;
@@ -294,7 +325,7 @@ extension MeasuredStack {
         o.fills = float4(fill, covers);
         o.picture.x = art + (1 - art) * (cover > 0 ? s.picture.x : 0);
         if (u.glass) o.lights = b + k * s.lights;
-        o.picture.w = 1 - (1 - m.x) * (1 - s.picture.w);
+        if (colour) o.picture.yzw = 1 - (1 - takes) * (1 - s.picture.yzw); else o.picture.w = 1 - (1 - m.x) * (1 - s.picture.w);
         return o;
     }
 
@@ -303,7 +334,7 @@ extension MeasuredStack {
     // much of it that leaves) lets what is below through.
     fragment S endGroup(V v [[stage_in]], S s, constant float4& group [[buffer(0)]]) {
         float veil = group.x, cover = s.fills.w, light = min(s.lights.w, 1.0), shadow = s.picture.w; int mode = int(group.y);
-        float3 fill = veil * s.fills.rgb, below = s.seen.rgb * (1 - shadow);
+        float3 fill = veil * s.fills.rgb, below = s.seen.rgb * (1 - (colour ? s.picture.yzw : float3(shadow)));
         float leaves = min(cover / max(s.picture.x * group.z, 0.001), 1.0);
         float3 white = mode == 0 || cover < 0.001 ? fill + (1 - cover) * below
                      : mode == 6 ? below + clamp(fill, 0.0, leaves * max(1 - below, 0.0))
@@ -312,7 +343,13 @@ extension MeasuredStack {
         white = white * (1 - light) + veil * s.lights.rgb;
         if (!colour) {
             float through = (1 - cover) * (1 - light) * (1 - shadow);
-            white = float3(max(white.r, 0.0), max(s.fills.y, through * s.seen.g), 1 - (1 - s.fills.z) * (1 - through * s.seen.b));
+            float dark = through * s.seen.g, shade = 1 - (1 - s.fills.z) * (1 - through * s.seen.b);
+            if (mode != 0 && cover >= 0.001) {   // darkness blends as a light would that is white where nothing is dark
+                float3 lit = float3(1 - s.seen.g, (1 - s.fills.z) * (1 - s.seen.b), 0);
+                lit = mode == 6 ? lit + min(cover, leaves * (1 - lit)) : (1 - cover) * lit + cover * mixed(mode, lit, float3(1));
+                dark = (1 - light) * (1 - lit.x); shade = 1 - lit.y;
+            }
+            white = float3(max(white.r, 0.0), max(s.fills.y, dark), shade);
         }
         S o = s; o.picture = float4(white, 1); return o;
     }

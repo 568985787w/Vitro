@@ -11,7 +11,8 @@ import Metal
 /// - A group's fills go over one another first, then the group onto the groups below it, with its blend mode.
 /// - Its highlights and dark edges lie over all its fills. An upper glass hides those of the glass under it.
 /// - Its glass shows the picture of the groups below bent, blurred, or bent and then blurred; never its own group's.
-/// - Shadows darken the groups below, before the blend.
+/// - Shadows darken the groups below, before the blend: in a layer's colour they are multiplied onto them, or lie over them
+///   if the icon's background is dark. Under a group with a blend mode they show inside its glass too (`Cast`).
 /// - Default and Dark: the picture starts with what is behind the icon and the icon's background, in colour. How much a
 ///   layer covers, its shadow and its glass are one number a pixel for all three colours (per colour they came out the same).
 /// - Clear and Tinted: the picture is one grey (white in its red channel, dark edges and shade in the green; in Tinted
@@ -33,9 +34,12 @@ final class MeasuredStack {
         var bends = false                      // shows what is below bent…
         var blur = 0.0                         // …or blurred: sigma, as a share of the canvas's shorter side
         var groupOpacity = 1.0
+        var cast = Cast.asDrawn
+        var filled = 0.0                       // the opacity of the colour a bitmap or shape is filled with; 0: it has its own colours
         /// Its fill and cover (a grey's: fill, dark edge, shade, cover) | its highlight and that one's cover | its shadow,
         /// the artwork's cover, its opacity, its glass | the artwork's fill (only for a blend mode).
         var parts: [MTLTexture] = []
+        var castColour: MTLTexture?            // its shadow's, over nothing (only for a shadow in its colour that needs it)
         var box = SIMD4<Float>(0, 0, 1, 1)     // the part of the canvas they hold: x, y, width, height, as shares of it
         /// Where its glass takes each pixel from: offset (shares of the canvas), inside, known. With chromatic dispersion
         /// green's, red's and blue's.
@@ -45,8 +49,17 @@ final class MeasuredStack {
         fileprivate func looksLike(_ o: Layer) -> Bool {
             func same(_ a: [MTLTexture], _ b: [MTLTexture]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { $0 === $1 } }
             return mode == o.mode && groupMode == o.groupMode && groupOpacity == o.groupOpacity && bends == o.bends && blur == o.blur
-                && same(parts, o.parts) && same(maps, o.maps) && system == o.system
+                && cast == o.cast && filled == o.filled && castColour === o.castColour && same(parts, o.parts) && same(maps, o.maps) && system == o.system
         }
+    }
+
+    /// How a layer's shadow is measured and drawn.
+    enum Cast: Int32 {
+        case asDrawn        // with the layer: a colour's lies over what is below, as if in its fill
+        case multiplied     // the same, but its colour is multiplied onto what is below
+        // Of a group with a blend mode, which shows it through its glass, and takes none of it on itself: measured alone.
+        case alone, aloneMultiplied, aloneOver   // (grey; in a colour)
+        var isAlone: Bool { rawValue >= Cast.alone.rawValue }
     }
 
     /// A view on its way: its picture can be shown once `done` is empty. Nothing else is drawn into that picture as long
@@ -77,7 +90,7 @@ final class MeasuredStack {
         /// What its layers hold on the GPU, but `counted`, bytes.
         func size(_ counted: inout Set<ObjectIdentifier>) -> Int {
             var sum = 0
-            for t in layers.flatMap({ $0.parts + $0.maps }) + [base, rest].compactMap({ $0 }) where counted.insert(ObjectIdentifier(t)).inserted { sum += t.allocatedSize }
+            for t in layers.flatMap({ $0.parts + $0.maps + [$0.castColour].compactMap { $0 } }) + [base, rest].compactMap({ $0 }) where counted.insert(ObjectIdentifier(t)).inserted { sum += t.allocatedSize }
             return sum
         }
 
@@ -291,15 +304,38 @@ final class MeasuredStack {
         var artwork: SceneDocument             // not glass at all
         var solid: SceneDocument               // its shape, white
         var clear: SceneDocument               // its glass alone, without highlight: the artwork may hide all that lies below
+        // Its shadow under its glass too: white and multiplied, it leaves what is below as it is but for the shadow, a
+        // neutral one (one in its colour would be white; it is twice as strong). `own`: the same in its own colours.
+        // `tint`, the shadow's colour: half there and adding its light, so nothing is cut at white. Each with the shadow
+        // and without.
+        var cast: (with: SceneDocument, without: SceneDocument)
+        var own: (with: SceneDocument, without: SceneDocument)
+        var tint: (with: SceneDocument, without: SceneDocument)
 
-        init(_ one: SceneDocument) {
+        /// Whether painting it white may change how transparent it is.
+        var clears: Bool { one.groups[0].layers.contains { $0.kind == .image && Rasterizer.isSVG($0.path) } }
+
+        init(_ whole: SceneDocument, _ kind: Cast) {
             func isReal(_ l: LayerModel) -> Bool { l.id != RenderEngine.invisibleLayerID }
             func with(_ d: SceneDocument, _ change: (inout GroupModel) -> Void) -> SceneDocument {
                 var d = d
                 change(&d.groups[0])
                 return d
             }
+            let one = kind.isAlone ? with(whole) { $0.shadowOpacity = 0 } : whole
             self.one = one
+            func shadowed(_ mode: BlendMode, _ change: (inout LayerModel) -> Void) -> (SceneDocument, SceneDocument) {
+                let d = with(whole) { g in
+                    (g.blurOn, g.refractionOn, g.specular, g.blendMode) = (false, false, .off, mode)
+                    for i in g.layers.indices where isReal(g.layers[i]) { g.layers[i].blendMode = .normal; change(&g.layers[i]) }
+                }
+                return (d, with(d) { $0.shadowOpacity = 0 })
+            }
+            cast = shadowed(.multiply) { $0.fill = Fill(kind: .solid, color: .white) }
+            own = shadowed(.multiply) { _ in }
+            cast.with.groups[0].shadow = .neutral
+            own.with.groups[0].shadow = .neutral
+            tint = shadowed(.plusLighter) { $0.opacity /= 2 }
             noLens = with(one) { $0.blurOn = false; $0.refractionOn = false }
             bright = with(noLens) { $0.shadowOpacity = 0 }
             quiet = with(bright) { $0.specular = .off }
@@ -361,14 +397,19 @@ final class MeasuredStack {
             layer.blur = ExplodedRenderer.blurs(d, group: s.group) ? g.blur / 16 : 0
         }
         layer.groupOpacity = g.opacity
-        let known = before.filter { $0.scale == scale && $0.veil == reading.veil && $0.still == still && (!layer.bends || !$0.layer.maps.isEmpty) }
+        if RenderEngine.translucentFill(l) { layer.filled = l.opacity * (l.fill.kind == .solid ? l.fill.color.a : 1) }
+        if l.glass, g.shadowOpacity > 0, g.shadow != .off {
+            let coloured = reading.colour && g.shadow == .chromatic, multiplied = coloured && RenderEngine.multipliesShadows(d)
+            layer.cast = g.blendMode == .normal ? (multiplied ? .multiplied : .asDrawn) : multiplied ? .aloneMultiplied : coloured ? .aloneOver : .alone
+        }
+        let known = before.filter { $0.scale == scale && $0.veil == reading.veil && $0.still == still && $0.layer.cast == layer.cast && (!layer.bends || !$0.layer.maps.isEmpty) }
         if let before = known.first(where: { $0.exact && $0.one == one }) ?? known.first {
-            (layer.parts, layer.box, layer.maps) = (before.layer.parts, before.layer.box, before.layer.maps)
+            (layer.parts, layer.box, layer.maps, layer.castColour) = (before.layer.parts, before.layer.box, before.layer.maps, before.layer.castColour)
             var now = Kept(one: one, still: still, scale: scale, veil: reading.veil, exact: true, layer: layer)
             if !l.glass { return (now, 0) }
             if before.one == one, before.exact || quick { (now.exact, now.spare, now.pair) = (before.exact, before.spare, before.pair); return (now, 0) }
             var pair = before.pair
-            guard let (parts, renders) = relight(layer, Variants(one), engines[s.id]!, scale: scale, reading: reading, white: white, black: black, onBlack: onBlack,
+            guard let (parts, renders) = relight(layer, Variants(one, layer.cast), engines[s.id]!, scale: scale, reading: reading, white: white, black: black, onBlack: onBlack,
                                                  spare: before.spare, pair: &pair, quick: quick) else { return nil }
             // (Nothing draws with a quick one's parts any more: the next light's go there. Another stack may hold those in full.)
             if quick { (now.spare, now.pair) = (before.exact ? [] : before.layer.parts, pair) }
@@ -377,7 +418,7 @@ final class MeasuredStack {
             return (now, renders)
         }
 
-        let v = Variants(one), shot = Shots(self, engines[s.id]!.parts, scale: scale)
+        let v = Variants(one, layer.cast), shot = Shots(self, engines[s.id]!.parts, scale: scale)
         guard measureParts(&layer, v, shot, reading: reading, white: white, ground: onBlack ? black : nil) else { return nil }
         var count = shot.count
         if layer.bends {
@@ -400,12 +441,26 @@ final class MeasuredStack {
                   let shaded = shot(v.shaded, over: ground), let solid = shot(v.solid, over: ground) else { return false }
             glass = (bright0, bright1, shaded, solid)
         }
+        var cast: [MTLTexture] = []   // its shadow: white with it and without, over nothing (a grey's), its own colours with and without, the shadow's colour
+        let coloured = layer.cast != .asDrawn && layer.cast != .alone, art = layer.mode != .normal
+        if layer.cast != .asDrawn {
+            guard let with = shot(v.cast.with, over: white), let without = shot(v.cast.without, over: white),
+                  let nothing = reading.colour ? with : shot(v.own.with, over: ground) else { return false }
+            cast = [with, without, nothing, with, without]
+            if v.clears, let with = shot(v.own.with, over: white), let without = shot(v.own.without, over: white) { cast[3...4] = [with, without] }
+            if coloured {
+                guard let with = shot(v.tint.with, over: ground), let without = shot(v.tint.without, over: ground) else { return false }
+                cast += [with, without]
+            }
+        }
         let w = own0.width, h = own0.height
-        guard let whole = make(4, w, h), let bounds = device.makeBuffer(bytes: [UInt32.max, UInt32.max, 0, 0], length: 16, options: .storageModeShared) else { return false }
+        guard let whole = make(5, w, h), let bounds = device.makeBuffer(bytes: [UInt32.max, UInt32.max, 0, 0], length: 16, options: .storageModeShared) else { return false }
         run { c in
             c.setComputePipelineState(pipelines(reading).parts)
-            for (i, t) in ([own0, own1, art0, art1, quiet0, quiet1, glass.0, glass.1, glass.2, glass.3] + whole).enumerated() { c.setTexture(t, index: i) }
+            for (i, t) in ([own0, own1, art0, art1, quiet0, quiet1, glass.0, glass.1, glass.2, glass.3] + whole + cast).enumerated() { c.setTexture(t, index: i) }
             set(c, reading, layer.glass ? 1 : 0)
+            var kind = layer.cast.rawValue
+            c.setBytes(&kind, length: 4, index: 1)
             dispatch(c, w, h)
             c.setComputePipelineState(pipelines(reading).box)
             for (i, t) in whole[..<3].enumerated() { c.setTexture(t, index: i) }
@@ -417,15 +472,16 @@ final class MeasuredStack {
         let empty = b[0] == .max
         let x = empty ? 0 : max(Int(b[0]) - margin, 0), y = empty ? 0 : max(Int(b[1]) - margin, 0)
         let cw = empty ? 1 : min(Int(b[2]) + margin + 1, w) - x, ch = empty ? 1 : min(Int(b[3]) + margin + 1, h) - y
-        guard let parts = make(layer.mode == .normal ? 3 : 4, cw, ch, mipmaps: true), let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else { return false }
-        for (from, to) in zip(whole, parts) {
+        guard let parts = make(3 + (art ? 1 : 0) + (coloured ? 1 : 0), cw, ch, mipmaps: true), let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else { return false }
+        for (from, to) in zip(whole[..<3] + (art ? [whole[3]] : []) + (coloured ? [whole[4]] : []), parts) {
             blit.copy(from: from, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: x, y: y, z: 0), sourceSize: MTLSize(width: cw, height: ch, depth: 1),
                       to: to, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
             if to.mipmapLevelCount > 1 { blit.generateMipmaps(for: to) }
         }
         blit.endEncoding()
         finish(cb)
-        layer.parts = parts
+        layer.parts = Array(parts[..<(art ? 4 : 3)])
+        layer.castColour = coloured ? parts.last : nil
         layer.box = SIMD4(Float(x) / Float(w), Float(y) / Float(h), Float(cw) / Float(w), Float(ch) / Float(h))
         return true
     }
@@ -470,7 +526,7 @@ final class MeasuredStack {
         run(mipmaps: reading.colour ? [light] : [fill, light]) { c in
             var box = layer.box
             c.setBytes(&box, length: 16, index: 3)
-            set(c, reading, quick ? 1 : 0)
+            set(c, reading, layer.cast.isAlone ? 2 : quick ? 1 : 0)
             for (i, t) in [own, bright0, bright1, layer.parts[0], light, layer.parts[2]].enumerated() { c.setTexture(t, index: i) }
             c.setComputePipelineState(pipelines(reading).light)
             dispatch(c, lw, lh)
@@ -725,6 +781,8 @@ final class MeasuredStack {
         var look: Int32                  // 1 bends, 2 blurs, 4 splits colours
         var box: SIMD4<Float>
         var fade: Float                  // how much of it shows (a plane on its way out or in)
+        var cast: Int32 = 0              // `Cast`
+        var filled: Float = 0            // `Layer.filled`
     }
 
     /// An appearance's glass plate for the views from now on (Clear and Tinted). On any thread, before `plateDone` returns. Always in
@@ -865,16 +923,21 @@ final class MeasuredStack {
                 e.setFragmentTexture(targets[1 - now], index: 4)
                 clip(e, here)
             }
-            begin(e, carries: looks)
-            clip(e, here)
+            if looks {
+                begin(e, carries: true)
+                clip(e, here)
+            }
+            begin(e, carries: false)   // (only here: elsewhere the picture stays as it is)
             e.setRenderPipelineState(pipelines.layer)
             for j in n..<m where !places[j].isEmpty {
                 let l = s.layers[j], none = l.parts[2]
                 var u = planes[j]
                 if !looks { u.look = 0 }
+                u.cast = l.cast.rawValue
+                u.filled = Float(l.filled)
                 for i in 0..<3 { e.setFragmentTexture(l.parts[i], index: i) }
                 e.setFragmentTexture(s.shape, index: 3)
-                for (i, t) in [(5, l.maps.first), (6, soft[j]), (7, l.parts.count > 3 ? l.parts[3] : nil), (8, l.maps.count > 1 ? l.maps[1] : nil), (9, l.maps.last)] { e.setFragmentTexture(t ?? none, index: i) }
+                for (i, t) in [(5, l.maps.first), (6, soft[j]), (7, l.parts.count > 3 ? l.parts[3] : nil), (8, l.maps.count > 1 ? l.maps[1] : nil), (9, l.maps.last), (10, l.castColour)] { e.setFragmentTexture(t ?? none, index: i) }
                 sheet(e, u)
             }
             var group = SIMD4<Float>(s.reading.veil, Float(s.layers[n].groupMode.number), Float(s.layers[n].groupOpacity), 0)
