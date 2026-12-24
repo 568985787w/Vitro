@@ -69,11 +69,12 @@ jobs:
           EOF
           )
 
-            EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+            EXISTING_PR=$(gh pr list -R "${{ github.repository }}" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
             if [ -n "$EXISTING_PR" ]; then
-              gh pr edit "$EXISTING_PR" --body "$BODY"
+              gh pr edit -R "${{ github.repository }}" "$EXISTING_PR" --body "$BODY"
             else
               gh pr create \
+                -R "${{ github.repository }}" \
                 --base main \
                 --head "$BRANCH" \
                 --title "chore(upstream): 同步上游更新 (${LATEST_TAG} / ${UPSTREAM_SHA})" \
@@ -102,6 +103,7 @@ jobs:
           EOF
           )
             gh issue create \
+              -R "${{ github.repository }}" \
               --title "上游同步冲突：${LATEST_TAG} (${UPSTREAM_SHA})" \
               --body "$ISSUE_BODY"
           fi
