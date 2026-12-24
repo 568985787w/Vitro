@@ -194,18 +194,20 @@ extension Store {
     func saveAlert(_ question: SaveQuestion) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        let save = alert.addButton(withTitle: "Save Anyway")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        let save = alert.addButton(withTitle: L("Save Anyway"))
+        alert.addButton(withTitle: L("Cancel")).keyEquivalent = "\u{1b}"
         save.keyEquivalent = ""   // (Return must not be the way to lose something)
         switch question {
         case .changedOnDisk:
-            alert.messageText = "“\(windowTitle)” was changed by another app."
-            alert.informativeText = "If you save, your version replaces those changes. If you revert, the file opens as it is now and your unsaved changes are lost."
-            alert.addButton(withTitle: "Revert")
+            alert.messageText = L("“%@” was changed by another app.", windowTitle)
+            alert.informativeText = L("If you save, your version replaces those changes. If you revert, the file opens as it is now and your unsaved changes are lost.")
+            alert.addButton(withTitle: L("Revert"))
         case .missing(let names):
-            alert.messageText = names.count == 1 ? "“\(names[0])” is missing." : "\(names.count) images are missing."
+            alert.messageText = names.count == 1 ? L("“%@” is missing.", names[0]) : L("%lld images are missing.", names.count)
             let list = names.count == 1 ? "" : names.prefix(8).joined(separator: ", ") + (names.count > 8 ? "…" : "") + "\n\n"
-            alert.informativeText = list + "Vitro can’t find \(names.count == 1 ? "this image" : "these images"), so layers that use \(names.count == 1 ? "it" : "them") will be saved without artwork."
+            alert.informativeText = list + (names.count == 1
+                ? L("Vitro can’t find this image, so layers that use it will be saved without artwork.")
+                : L("Vitro can’t find these images, so layers that use them will be saved without artwork."))
         }
         return alert
     }

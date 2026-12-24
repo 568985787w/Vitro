@@ -5,11 +5,11 @@ enum RingEdge: String, CaseIterable {
     case inside, center, outside
     static let defaultsKey = "ringFitEdge"
     var title: String {
-        switch self {
+        L { switch self {
         case .inside: "Inside (Outer Edge on the Line)"
         case .center: "Center (Middle on the Line)"
         case .outside: "Outside (Inner Edge on the Line)"
-        }
+        } }
     }
     static var current: RingEdge { RingEdge(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .inside }
 }
@@ -19,11 +19,11 @@ enum RingEdge: String, CaseIterable {
 struct RingSpec: Codable, Equatable, Hashable {
     enum Outline: String, Codable, CaseIterable {
         case roundedSquare, circle
-        var title: String { self == .roundedSquare ? "Rounded Square" : "Circle" }
+        var title: String { L(self == .roundedSquare ? "Rounded Square" : "Circle") }
     }
     enum Corners: String, Codable, CaseIterable {
         case concentric, equalGap
-        var title: String { self == .concentric ? "Concentric" : "Equal Gap" }
+        var title: String { L(self == .concentric ? "Concentric" : "Equal Gap") }
     }
     var outline = Outline.roundedSquare
     var corners = Corners.concentric

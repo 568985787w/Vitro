@@ -463,7 +463,7 @@ struct SidebarOutline: NSViewRepresentable {
                     if op == .divide { sub.addItem(.separator()) }
                     sub.addItem(Entry(op.title) { [store] in store.combineSelectedLayers(op) })
                 }
-                let parent = NSMenuItem(title: "Combine Shapes", action: nil, keyEquivalent: "")
+                let parent = NSMenuItem(title: L("Combine Shapes"), action: nil, keyEquivalent: "")
                 parent.submenu = sub
                 menu.addItem(parent)
             }
@@ -473,7 +473,7 @@ struct SidebarOutline: NSViewRepresentable {
                 let sub = NSMenu()
                 sub.autoenablesItems = false
                 for p in partners { sub.addItem(Entry(p.name) { [store] in store.addIntersection(id, p.id) }) }
-                let parent = NSMenuItem(title: "New Layer from Intersection", action: nil, keyEquivalent: "")
+                let parent = NSMenuItem(title: L("New Layer from Intersection"), action: nil, keyEquivalent: "")
                 parent.submenu = sub
                 parent.isEnabled = !partners.isEmpty
                 menu.addItem(.separator())
@@ -482,7 +482,7 @@ struct SidebarOutline: NSViewRepresentable {
                     let modes = NSMenu()
                     modes.autoenablesItems = false
                     for m in SVGSplit.Mode.allCases { modes.addItem(Entry(m.title) { [store] in store.splitLayer(by: m) }) }
-                    let split = NSMenuItem(title: "Split into Layers", action: nil, keyEquivalent: "")
+                    let split = NSMenuItem(title: L("Split into Layers"), action: nil, keyEquivalent: "")
                     split.submenu = modes
                     menu.addItem(split)
                 }

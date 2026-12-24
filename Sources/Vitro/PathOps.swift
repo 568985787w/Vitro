@@ -15,13 +15,13 @@ enum PathOperation: String, CaseIterable, Identifiable {
     case union, subtract, intersect, exclude, divide
     var id: Self { self }
     var title: String {
-        switch self {
+        L { switch self {
         case .union: "Union"
         case .subtract: "Subtract"
         case .intersect: "Intersect"
         case .exclude: "Exclude"
         case .divide: "Divide"
-        }
+        } }
     }
 }
 

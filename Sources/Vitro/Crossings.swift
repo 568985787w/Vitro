@@ -22,23 +22,23 @@ enum CrossingStyle: String, Codable, CaseIterable {
     static let menu: [CrossingStyle] = [.off, .merge, .overlap]
 
     var title: String {
-        switch self {
+        L { switch self {
         case .off: "Off"
         case .merge: "Merge"
         case .edge: "Edge"
         case .overlap: "Overlap"
         case .overlapEdge: "Overlap + Edge"
-        }
+        } }
     }
 
     var help: String {
-        switch self {
+        L { switch self {
         case .off: "Each layer keeps its own rim"
         case .merge: "Fuse layers into one shape"
         case .edge: "Fuse, with a rim where strokes cross"
         case .overlap: "Fuse; the upper stroke is separate glass"
         case .overlapEdge: "Overlap, with a gap in the lower stroke"
-        }
+        } }
     }
 
     var fuses: Bool { self != .off }

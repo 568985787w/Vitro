@@ -114,7 +114,7 @@ struct InspectorSection<Content: View>: View {
             content
         } header: {
             HStack {
-                Text(title)
+                Text(L(title))
                 Spacer()
                 if let scope {
                     ScopePicker(section: scope.section, store: scope.store, off: scopeDisabled)
@@ -440,7 +440,7 @@ struct OptionsMenu<Items: View>: View {
     var body: some View {
         Menu { items } label: {
             Image(systemName: "chevron.down")   // (a menu reads its label's image to VoiceOver)
-                .accessibilityLabel(help)
+                .accessibilityLabel(L(help))
                 .opacity(enabled ? 1 : 0.45)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -452,8 +452,8 @@ struct OptionsMenu<Items: View>: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .accessibilityLabel(help)
-        .help(help)
+        .accessibilityLabel(L(help))
+        .help(L(help))
     }
 }
 
@@ -577,7 +577,7 @@ struct PropertyRow<Trailing: View>: View {
     private var label: some View {
         HStack(spacing: 8) {
             if let icon { icon } else { Color.clear.frame(width: 14, height: 1) }
-            Text(title)
+            Text(L(title))
             if let vitroOnly { VitroBadge(kind: vitroOnly, what: vitroWhat) }
         }
         .padding(.leading, 4)   // Icon Composer's symbols sit 14 pt inside the card
@@ -625,7 +625,7 @@ struct VitroBadge: View {
     private var badge: some View {
         Image(systemName: "v.circle")
             .foregroundStyle(.secondary)
-            .help(what.map { "\($0): " + kind.help } ?? kind.help)
+            .help(what.map { "\(L($0)): " + L(kind.help) } ?? L(kind.help))
             .accessibilityLabel("Vitro only")
     }
 }
@@ -2156,10 +2156,10 @@ struct DisclosureHeader: View {
             withAnimation(.easeInOut(duration: 0.2)) { isOpen.toggle() }
         } label: {
             HStack {
-                Text(title)
+                Text(L(title))
                 if let vitroOnly { VitroBadge(kind: vitroOnly) }
                 Spacer()
-                if !isOpen, let detail { Text(detail).foregroundStyle(.secondary) }
+                if !isOpen, let detail { Text(L(detail)).foregroundStyle(.secondary) }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .rotationEffect(.degrees(isOpen ? 90 : 0))
@@ -2167,8 +2167,8 @@ struct DisclosureHeader: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+        .accessibilityLabel(L(title))
+        .accessibilityValue(L(isOpen ? "Expanded" : "Collapsed"))
         .padding(.top, first ? 0 : 27.5)
     }
 }
@@ -2181,14 +2181,14 @@ struct RadioButton: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSButton {
         let b = NSButton(radioButtonWithTitle: "", target: context.coordinator, action: #selector(Coordinator.click))
-        b.setAccessibilityLabel(title)
+        b.setAccessibilityLabel(L(title))
         return b
     }
 
     func updateNSView(_ b: NSButton, context: Context) {
         context.coordinator.action = action
         b.state = isOn ? .on : .off
-        b.setAccessibilityLabel(title)
+        b.setAccessibilityLabel(L(title))
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(action: action) }

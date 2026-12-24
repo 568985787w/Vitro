@@ -4,23 +4,23 @@ import AppKit
 enum GlassMapsView: String, CaseIterable {
     case off, height, direction, edgeBlur, refraction
     var title: String {
-        switch self {
+        L { switch self {
         case .off: "Off"
         case .height: "Height"
         case .direction: "Direction"
         case .edgeBlur: "Edge Blur"
         case .refraction: "Refraction"
-        }
+        } }
     }
     /// What each shows (the inspector's tooltips).
     var help: String {
-        switch self {
+        L { switch self {
         case .off: ""
         case .height: "Glass height"
         case .direction: "Direction into the shape (red: across, green: down)"
         case .edgeBlur: "Softened edge used for the chromatic shadow"
         case .refraction: "Grid as seen through the glass"
-        }
+        } }
     }
 }
 

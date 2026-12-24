@@ -68,11 +68,10 @@ enum IconBrowser {
         if warn {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Icons Here Belong to Their Owners"
-            alert.informativeText = "Icons imported from apps, the system or the Simulator are for study and reference only. "
-                + "Don’t redistribute them or use them in your own products: doing so may infringe their owners’ copyrights and trademarks."
-            alert.addButton(withTitle: "Browse Icons")   // what it does, as macOS alerts name their buttons
-            alert.addButton(withTitle: "Cancel")
+            alert.messageText = L("Icons Here Belong to Their Owners")
+            alert.informativeText = L("Icons imported from apps, the system or the Simulator are for study and reference only. Don’t redistribute them or use them in your own products: doing so may infringe their owners’ copyrights and trademarks.")
+            alert.addButton(withTitle: L("Browse Icons"))   // what it does, as macOS alerts name their buttons
+            alert.addButton(withTitle: L("Cancel"))
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         store.browserRequest += 1   // ContentView opens the window (openWindow needs a view's environment)
@@ -89,13 +88,13 @@ enum BrowserSource: Hashable {
 
     var title: String {
         switch self {
-        case .applications: "Applications"
-        case .graphic: "Graphic Icons"
-        case .types: "Document & Type Icons"
-        case .systemStacks: "Other System Icons"
-        case .dynamic: "Calendar & Clock"
+        case .applications: L("Applications")
+        case .graphic: L("Graphic Icons")
+        case .types: L("Document & Type Icons")
+        case .systemStacks: L("Other System Icons")
+        case .dynamic: L("Calendar & Clock")
         case .simulator(let r): r.name
-        case .recent: "Recent"
+        case .recent: L("Recent")
         case .folder(let p): FileManager.default.displayName(atPath: p)
         }
     }

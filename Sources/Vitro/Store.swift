@@ -1437,11 +1437,11 @@ final class Store: ObservableObject {
         guard isEdited, asksAboutChanges else { return true }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Do you want to save the changes you made to “\(title)”?"
-        alert.informativeText = (because.isEmpty ? "" : because + " ") + "Your changes will be lost if you don’t save them."
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        let discard = alert.addButton(withTitle: "Don’t Save")
+        alert.messageText = L("Do you want to save the changes you made to “%@”?", title)
+        alert.informativeText = (because.isEmpty ? "" : L(because) + " ") + L("Your changes will be lost if you don’t save them.")
+        alert.addButton(withTitle: L("Save"))
+        alert.addButton(withTitle: L("Cancel")).keyEquivalent = "\u{1b}"
+        let discard = alert.addButton(withTitle: L("Don’t Save"))
         discard.keyEquivalent = "d"
         discard.keyEquivalentModifierMask = .command
         if Self.answerChanges != nil {   // (--answerchanges, a test; a timer: the main queue may be busy running this)
@@ -1466,13 +1466,13 @@ final class Store: ObservableObject {
     /// Asks which of a catalog's icons to import (an app's alternate icons, or a catalog of several).
     private static func pickStack(_ names: [String], preferred: String?, app: String) -> String? {
         let alert = NSAlert()
-        alert.messageText = "Which icon from “\(app)”?"
+        alert.messageText = L("Which icon from “%@”?", app)
         let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
         popup.addItems(withTitles: names)
         if let p = preferred, let i = names.firstIndex(of: p) { popup.selectItem(at: i) }
         alert.accessoryView = popup
-        alert.addButton(withTitle: "Import")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: L("Import"))
+        alert.addButton(withTitle: L("Cancel"))
         return alert.runModal() == .alertFirstButtonReturn ? popup.titleOfSelectedItem : nil
     }
 
@@ -1524,8 +1524,8 @@ final class Store: ObservableObject {
     func setBakeEffects(_ on: Bool) {
         if on, !Residual.hasRoom(document) {
             let alert = NSAlert()
-            alert.messageText = "No Room for Vitro Effects"
-            alert.informativeText = "Vitro Effects need a group of their own, and the icon already has four, the most Xcode supports. Hide or merge a group first."
+            alert.messageText = L("No Room for Vitro Effects")
+            alert.informativeText = L("Vitro Effects need a group of their own, and the icon already has four, the most Xcode supports. Hide or merge a group first.")
             alert.runModal()
             return
         }

@@ -72,7 +72,7 @@ struct ExportColumn: Identifiable, Hashable {
 
 enum ExportDirection: String, Codable, CaseIterable {
     case leftToRight, rightToLeft, both
-    var title: String { switch self { case .leftToRight: "Left to Right"; case .rightToLeft: "Right to Left"; case .both: "Both" } }
+    var title: String { L { switch self { case .leftToRight: "Left to Right"; case .rightToLeft: "Right to Left"; case .both: "Both" } } }
 }
 
 /// What the export window exports (kept between launches).

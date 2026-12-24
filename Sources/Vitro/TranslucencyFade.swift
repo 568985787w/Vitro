@@ -18,22 +18,22 @@ enum TranslucencyDirection: String, Codable, CaseIterable {
     case topToBottom, bottomToTop, outsideIn, insideOut, uniform, followLight
 
     var title: String {
-        switch self {
+        L { switch self {
         case .topToBottom: "Top to Bottom"
         case .bottomToTop: "Bottom to Top"
         case .outsideIn: "Outside In"
         case .insideOut: "Inside Out"
         case .uniform: "Uniform"
         case .followLight: "Follow Light"
-        }
+        } }
     }
 
     var help: String {
-        switch self {
+        L { switch self {
         case .topToBottom, .bottomToTop, .outsideIn, .insideOut: ""
         case .uniform: "Unlike Opacity, edges and highlights remain"
         case .followLight: "Opaque on the side facing the light"
-        }
+        } }
     }
 
     var usesRange: Bool { self != .uniform }
@@ -60,14 +60,14 @@ struct FadeCurve: Codable, Equatable {
     enum Preset: String, CaseIterable {
         case `default`, linear, easeIn, easeOut, easeInOut, custom
         var title: String {
-            switch self {
+            L { switch self {
             case .default: "Default"
             case .linear: "Linear"
             case .easeIn: "Ease In"
             case .easeOut: "Ease Out"
             case .easeInOut: "Ease In Out"
             case .custom: "Custom"
-            }
+            } }
         }
         /// Linear keeps its handles on the diagonal (not at the corners) so they can be grabbed.
         var curve: FadeCurve? {

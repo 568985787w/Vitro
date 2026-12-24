@@ -1893,7 +1893,7 @@ struct CanvasView: NSViewRepresentable {
     final class Item: NSMenuItem {
         var run: () -> Void = {}
         convenience init(_ title: String, enabled: Bool = true, alternate: Bool = false, _ run: @escaping () -> Void) {
-            self.init(title: title, action: #selector(fire), keyEquivalent: "")
+            self.init(title: L(title), action: #selector(fire), keyEquivalent: "")
             target = self
             isEnabled = enabled
             self.run = run
@@ -1922,7 +1922,7 @@ struct CanvasView: NSViewRepresentable {
         let sub = NSMenu()
         sub.autoenablesItems = false
         for p in partners { sub.addItem(Item(p.name) { store.addIntersection(id, p.id) }) }
-        let parent = NSMenuItem(title: "New Layer from Intersection", action: nil, keyEquivalent: "")
+        let parent = NSMenuItem(title: L("New Layer from Intersection"), action: nil, keyEquivalent: "")
         parent.submenu = sub
         parent.isEnabled = !partners.isEmpty
         menu.addItem(parent)

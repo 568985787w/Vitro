@@ -15,13 +15,13 @@ struct ShapeSpec: Codable, Equatable, Hashable {
         case rectangle, ellipse, polygon, star, superellipse
         var id: Self { self }
         var title: String {
-            switch self {
+            L { switch self {
             case .rectangle: "Rectangle"
             case .ellipse: "Ellipse"
             case .polygon: "Polygon"
             case .star: "Star"
             case .superellipse: "Superellipse"
-            }
+            } }
         }
         var symbol: String {
             switch self {

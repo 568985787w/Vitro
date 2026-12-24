@@ -8,6 +8,13 @@
   <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+> **简体中文汉化版说明**
+> 本仓库基于 [jhao941/Vitro](https://github.com/jhao941/Vitro)（MIT License）构建，为 Vitro 提供完整的 macOS 简体中文界面本地化（`Resources/zh-Hans.lproj/Localizable.strings`），并配置了每日自动追踪上游更新的 GitHub Actions 工作流（`scripts/workflows/sync-upstream.yml`）与漏翻检查脚本（`scripts/check-l10n.py`）。
+>
+> - **低冲突架构**：采用标准 Apple `.lproj` 本地化机制，在中文 macOS 下自动显示简体中文界面，英文系统保持英文原版；`.icon` 文稿格式与 `vitro` 命令行工具与上游 100% 兼容。
+> - **一键同步上游**：本地运行 `./scripts/sync-upstream.sh` 即可拉取上游最新提交并检测新增未翻译界面文案。
+> - **从源码构建中文版**：在 macOS 27 + Xcode 27 环境下直接运行 `./run.sh`。
+
 Vitro 是一款 Mac app，用于设计 Liquid Glass app 图标，也用于研究 Liquid Glass 本身。它能打开和存储 Icon Composer 文稿，用系统内建的渲染器绘制图标，还能把不同系统版本的玻璃放在同一张画布上对照。
 
 <!-- 视频，15–20 秒：分层 3D 视图转动；iOS 26、iOS 27 和 macOS 27 的玻璃在同一张画布上；最后是 Refraction 视图。 -->

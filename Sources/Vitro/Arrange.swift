@@ -42,14 +42,14 @@ enum CopiedStyle {
 enum AlignEdge: CaseIterable {
     case left, center, right, top, middle, bottom
     var title: String {
-        switch self {
+        L { switch self {
         case .left: "Align Left"
         case .center: "Align Center"
         case .right: "Align Right"
         case .top: "Align Top"
         case .middle: "Align Middle"
         case .bottom: "Align Bottom"
-        }
+        } }
     }
     var horizontal: Bool { self == .left || self == .center || self == .right }
 }
@@ -57,19 +57,19 @@ enum AlignEdge: CaseIterable {
 enum Distribution: CaseIterable {
     case horizontalSpace, horizontalCenters, verticalSpace, verticalCenters
     var title: String {
-        switch self {
+        L { switch self {
         case .horizontalSpace: "Distribute Horizontal Space"
         case .horizontalCenters: "Distribute Horizontal Centers"
         case .verticalSpace: "Distribute Vertical Space"
         case .verticalCenters: "Distribute Vertical Centers"
-        }
+        } }
     }
 }
 
 /// Icon Composer's grid line colour (its toolbar menu).
 enum GridStyle: String, CaseIterable {
     case light, dark
-    var title: String { self == .light ? "Light" : "Dark" }
+    var title: String { L(self == .light ? "Light" : "Dark") }
     var color: CGColor { self == .light ? CGColor(gray: 1, alpha: 0.55) : CGColor(gray: 0, alpha: 0.5) }
 }
 

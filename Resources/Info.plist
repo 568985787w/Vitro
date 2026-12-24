@@ -6,6 +6,12 @@
     <key>CFBundleIdentifier</key><string>io.github.jhao941.Vitro</string>
     <key>CFBundleName</key><string>Vitro</string>
     <key>CFBundleDisplayName</key><string>Vitro</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
     <key>CFBundlePackageType</key><string>APPL</string>
     <!-- Resources/AppIcon.icon, compiled by run.sh (actool): Assets.car for the Liquid Glass icon, AppIcon.icns before. -->
     <key>CFBundleIconName</key><string>AppIcon</string>

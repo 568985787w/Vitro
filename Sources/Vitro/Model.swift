@@ -31,7 +31,7 @@ enum BlendMode: Int, Codable, CaseIterable, Identifiable {
     static let menuGroups: [[BlendMode]] = [[.normal], [.darken, .multiply, .plusDarker], [.lighten, .screen, .plusLighter],
                                             [.overlay, .softLight, .hardLight]]
     var title: String {
-        switch self {
+        L { switch self {
         case .normal: "Normal"
         case .darken: "Darken"
         case .multiply: "Multiply"
@@ -42,7 +42,7 @@ enum BlendMode: Int, Codable, CaseIterable, Identifiable {
         case .overlay: "Overlay"
         case .softLight: "Soft Light"
         case .hardLight: "Hard Light"
-        }
+        } }
     }
 }
 
@@ -121,7 +121,7 @@ struct Fill: Codable, Equatable, Hashable {
     }
 
     var title: String {
-        switch kind {
+        L { switch kind {
         case .none: "None"
         case .automatic: "Automatic"
         case .solid: "Solid"
@@ -130,7 +130,7 @@ struct Fill: Codable, Equatable, Hashable {
         case .systemLight: "System Light"
         case .systemDark: "System Dark"
         case .video: "Video"
-        }
+        } }
     }
 
     /// Icon Composer's System Light and System Dark: vertical greys over the filled area, IconRendering's own
@@ -172,13 +172,13 @@ struct GradientAxis: Codable, Equatable, Hashable {
 
 enum ShadowKind: Int, Codable, CaseIterable {
     case neutral = 3, chromatic = 2, off = 0
-    var title: String { switch self { case .neutral: "Neutral"; case .chromatic: "Chromatic"; case .off: "Off" } }
+    var title: String { L { switch self { case .neutral: "Neutral"; case .chromatic: "Chromatic"; case .off: "Off" } } }
 }
 
 /// Icon Composer's Specular menu.
 enum SpecularKind: Int, Codable, CaseIterable {
     case off, automatic, inside, outside
-    var title: String { switch self { case .off: "Off"; case .automatic: "Automatic"; case .inside: "Inside"; case .outside: "Outside" } }
+    var title: String { L { switch self { case .off: "Off"; case .automatic: "Automatic"; case .inside: "Inside"; case .outside: "Outside" } } }
     /// The renderer's placement, as a compiled icon's (GRCatalog): 0 automatic, 1 inside, 2 outside. Measured
     /// 2026-11-28 on hello.icon's strokes, against ictool: Automatic draws there as Inside, Outside differently; Vitro
     /// sent Outside as 0 (and assumed 0 was the outer rim), so Inside, Outside and Automatic all looked the same.
@@ -198,14 +198,14 @@ enum Appearance: String, Codable, CaseIterable {
     case clear              // Clear Light (the raw value scenes were saved with)
     case clearDark, tinted, tintedDark
     var title: String {
-        switch self {
+        L { switch self {
         case .default: "Default"
         case .dark: "Dark"
         case .clear: "Clear Light"
         case .clearDark: "Clear Dark"
         case .tinted: "Tinted Light"
         case .tintedDark: "Tinted Dark"
-        }
+        } }
     }
     var isDark: Bool { self == .dark || self == .clearDark || self == .tintedDark }
     var isMono: Bool { self != .default && self != .dark }

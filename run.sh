@@ -23,6 +23,11 @@ xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$PWD/$APP/Contents/Resourc
     >/dev/null || echo "run.sh: actool could not compile Resources/AppIcon.icon" >&2
 # The command line (vitro help): a script beside the resources (Contents/MacOS/vitro would be Vitro on this
 # case-insensitive disk), and .build/vitro linked to it.
+for lproj in Resources/*.lproj; do
+  [ -d "$lproj" ] || continue
+  rm -rf "$APP/Contents/Resources/$(basename "$lproj")"
+  cp -R "$lproj" "$APP/Contents/Resources/"
+done
 cp Resources/vitro "$APP/Contents/Resources/vitro"
 chmod +x "$APP/Contents/Resources/vitro"
 ln -sf "$PWD/$APP/Contents/Resources/vitro" .build/vitro

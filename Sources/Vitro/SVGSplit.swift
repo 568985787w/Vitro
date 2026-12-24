@@ -21,11 +21,11 @@ enum SVGSplit {
         case elements, shapes, colors
 
         var title: String {
-            switch self {
+            L { switch self {
             case .elements: "By Element"
             case .shapes: "By Shape"
             case .colors: "By Color"
-            }
+            } }
         }
     }
 

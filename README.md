@@ -8,6 +8,9 @@
   <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+> **Simplified Chinese Localization Fork**
+> This repository tracks upstream [jhao941/Vitro](https://github.com/jhao941/Vitro) (MIT License) with full macOS Simplified Chinese UI localization (`zh-Hans.lproj`) and automated daily upstream sync (`scripts/workflows/sync-upstream.yml`). On English macOS systems, Vitro continues to display in English; on Simplified Chinese macOS systems, it displays in Simplified Chinese automatically. See [README.zh-CN.md](README.zh-CN.md) for details.
+
 Vitro is a Mac app for designing Liquid Glass app icons and for studying
 Liquid Glass itself. It opens and saves Icon Composer documents, draws them
 with the same renderer the system uses, and places the glass of different
