@@ -9,7 +9,7 @@
 </p>
 
 > **简体中文汉化版说明**
-> 本仓库基于 [jhao941/Vitro](https://github.com/jhao941/Vitro)（MIT License）构建，为 Vitro 提供完整的 macOS 简体中文界面本地化（`Resources/zh-Hans.lproj/Localizable.strings`），并配置了每日自动追踪上游更新的 GitHub Actions 工作流（`scripts/workflows/sync-upstream.yml`）与漏翻检查脚本（`scripts/check-l10n.py`）。
+> 本仓库基于 [jhao941/Vitro](https://github.com/jhao941/Vitro)（MIT License）构建，为 Vitro 提供完整的 macOS 简体中文界面本地化（`Resources/zh-Hans.lproj/Localizable.strings`），并配置了每日自动追踪上游更新的 GitHub Actions 工作流（`.github/workflows/sync-upstream.yml`）与漏翻检查脚本（`scripts/check-l10n.py`）。
 >
 > - **低冲突架构**：采用标准 Apple `.lproj` 本地化机制，在中文 macOS 下自动显示简体中文界面，英文系统保持英文原版；`.icon` 文稿格式与 `vitro` 命令行工具与上游 100% 兼容。
 > - **一键同步上游**：本地运行 `./scripts/sync-upstream.sh` 即可拉取上游最新提交并检测新增未翻译界面文案。
