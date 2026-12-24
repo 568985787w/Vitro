@@ -1532,60 +1532,7 @@ enum SelfTest {
         if arguments.contains("--nostats") { store.showStats = false }   // no performance overlay (side-by-side UI captures)
         if let grid = value("--grid") { store.showGrid = true; store.gridStyle = GridStyle(rawValue: grid) ?? .dark }
         if let maps = value("--glassmaps") { store.glassMaps = GlassMapsView(rawValue: maps) ?? .height }   // View ▸ Glass Maps
-        if arguments.contains("--previewgrid") {   // the preview, entered once the window is up
-            // --previewappearances default,dark (raw values; else all), --previewdevice mac|iPhone|iPad,
-            // --previewscale n, --previewhero points (the size in the large place)
-            let ps = store.previewSettings
-            ps.compare = !arguments.contains("--previewsingle")   // (the self-tests compare, as they did)
-            ps.appearances = Set((value("--previewappearances")?.split(separator: ",").compactMap { Appearance(rawValue: String($0)) }) ?? Appearance.allCases)
-            if let d = value("--previewdevice").flatMap(PreviewDevice.init(rawValue:)) { ps.device = d }
-            if let s = value("--previewscale").flatMap(Int.init) { ps.scale = s }
-            ps.hero = value("--previewhero").flatMap(Double.init)
-            ps.cards = arguments.contains("--previewcards")
-            let delay = value("--previewdelay").flatMap(Double.init) ?? 0.8
-            // --previewfocus mac|iPhone|iPad|watch, --previewzoom 2: the camera moved once the tiles are in
-            // --previewcenter x,y: that point of the canvas (points at zoom 1) in the middle
-            let focus = value("--previewfocus").flatMap(PreviewDevice.init(rawValue:)), zoom = value("--previewzoom").flatMap(Double.init)
-            let center = value("--previewcenter")?.split(separator: ",").compactMap { Double($0) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                store.togglePreviewGrid()
-                if focus != nil || zoom != nil || center != nil {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                        store.previewCanvas?.focus(focus, zoom: zoom, center: center.flatMap { $0.count == 2 ? CGPoint(x: $0[0], y: $0[1]) : nil })
-                    }
-                }
-            }
-            if arguments.contains("--previewlightsizecheck") {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3) {
-                    guard let canvas = store.previewCanvas else { print("FAIL no preview"); exit(1) }
-                    canvas.checkLightSizeChanges()
-                }
-            }
-            if arguments.contains("--previewlightbench") {   // turns the light for 4 s: frame gaps and updates printed
-                DispatchQueue.main.asyncAfter(deadline: .now() + (value("--previewbenchat").flatMap(Double.init) ?? 5)) { store.previewCanvas?.startLightBench() }
-            }
-            if arguments.contains("--previewbench") {   // pans for 4 s: frame times printed
-                DispatchQueue.main.asyncAfter(deadline: .now() + (value("--previewbenchat").flatMap(Double.init) ?? 5)) { store.previewCanvas?.startBench() }
-            }
-            if let after = value("--previewleave").flatMap(Double.init) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + after) { store.togglePreviewGrid() }
-            }
-            if let flip = value("--previewflip") {   // hero (16 pt or the smallest), scale, appearances (two fewer), device or cards, 3 s in
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3) {
-                    let s = store.previewSettings
-                    switch flip {
-                    case "hero": s.hero = s.shown(for: store.document.platform).device.sizes.last
-                    case "scale": s.scale = s.scale == 1 ? 2 : 1
-                    case "appearances": s.appearances = Set(Appearance.allCases.filter { s.appearances.contains($0) }.dropLast(2))
-                    case "device": s.device = s.device == .mac ? .iPhone : .mac
-                    default: s.cards.toggle()
-                    }
-                }
-            }
-            if let n = value("--previewcycle").flatMap(Int.init) {   // in and out n times more, 3 s each way
-                for i in 0..<(2 * n) { DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3 + Double(i) * 3) { store.togglePreviewGrid() } }
-            }
-        }
+        showPreviewIfRequested(store)
         if arguments.contains("--exploded") {   // the exploded view, entered once the window is up
             if let v = value("--explodeview")?.split(separator: ",").compactMap({ Double($0) }), v.count >= 2 {   // yaw,pitch[,spacing]
                 store.explodeCamera.yaw = v[0]
@@ -1631,6 +1578,64 @@ enum SelfTest {
             }
         }
         return true
+    }
+
+    /// --previewgrid: the preview, entered once the window is up. --previewsingle: the canvas's appearance alone (else a board
+    /// for each of --previewappearances).
+    private static func showPreviewIfRequested(_ store: Store) {
+        guard arguments.contains("--previewgrid") else { return }
+        // --previewappearances default,dark (raw values; else all), --previewdevice mac|iPhone|iPad,
+        // --previewscale n, --previewhero points (the size in the large place)
+        let ps = store.previewSettings
+        ps.compare = !arguments.contains("--previewsingle")   // (the self-tests compare, as they did)
+        ps.appearances = Set((value("--previewappearances")?.split(separator: ",").compactMap { Appearance(rawValue: String($0)) }) ?? Appearance.allCases)
+        if let d = value("--previewdevice").flatMap(PreviewDevice.init(rawValue:)) { ps.device = d }
+        if let s = value("--previewscale").flatMap(Int.init) { ps.scale = s }
+        ps.hero = value("--previewhero").flatMap(Double.init)
+        ps.cards = arguments.contains("--previewcards")
+        let delay = value("--previewdelay").flatMap(Double.init) ?? 0.8
+        // --previewfocus mac|iPhone|iPad|watch, --previewzoom 2: the camera moved once the tiles are in
+        // --previewcenter x,y: that point of the canvas (points at zoom 1) in the middle
+        let focus = value("--previewfocus").flatMap(PreviewDevice.init(rawValue:)), zoom = value("--previewzoom").flatMap(Double.init)
+        let center = value("--previewcenter")?.split(separator: ",").compactMap { Double($0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            store.togglePreviewGrid()
+            if focus != nil || zoom != nil || center != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    store.previewCanvas?.focus(focus, zoom: zoom, center: center.flatMap { $0.count == 2 ? CGPoint(x: $0[0], y: $0[1]) : nil })
+                }
+            }
+        }
+        if arguments.contains("--previewlightsizecheck") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3) {
+                guard let canvas = store.previewCanvas else { print("FAIL no preview"); exit(1) }
+                canvas.checkLightSizeChanges()
+            }
+        }
+        if arguments.contains("--previewlightbench") {   // turns the light for 4 s: frame gaps and updates printed
+            DispatchQueue.main.asyncAfter(deadline: .now() + (value("--previewbenchat").flatMap(Double.init) ?? 5)) { store.previewCanvas?.startLightBench() }
+        }
+        if arguments.contains("--previewbench") {   // pans for 4 s: frame times printed
+            DispatchQueue.main.asyncAfter(deadline: .now() + (value("--previewbenchat").flatMap(Double.init) ?? 5)) { store.previewCanvas?.startBench() }
+        }
+        if let after = value("--previewleave").flatMap(Double.init) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + after) { store.togglePreviewGrid() }
+        }
+        if let flip = value("--previewflip") {   // hero (16 pt or the smallest), scale, appearances (two fewer), device or cards, 3 s in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3) {
+                let s = store.previewSettings
+                switch flip {
+                case "hero": s.hero = s.shown(for: store.document.platform).device.sizes.last
+                case "scale": s.scale = s.scale == 1 ? 2 : 1
+                case "appearances": s.appearances = Set(Appearance.allCases.filter { s.appearances.contains($0) }.dropLast(2))
+                case "device": s.device = s.device == .mac ? .iPhone : .mac
+                default: s.cards.toggle()
+                }
+            }
+        }
+        if let n = value("--previewcycle").flatMap(Int.init) {   // in and out n times more, 3 s each way
+            for i in 0..<(2 * n) { DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3 + Double(i) * 3) { store.togglePreviewGrid() } }
+        }
     }
 
     static func runIfRequested(_ store: Store) {
@@ -1707,6 +1712,7 @@ enum SelfTest {
         }
         var scales: [Double] = []
         if arguments.contains("--noinspector") { store.inspectorVisible = false }
+        showPreviewIfRequested(store)
         if let p = value("--preview").flatMap(Double.init) { store.previewResolution = p }
         if arguments.contains("--full") { store.reduceWhileDragging = false }
         if arguments.contains("--reduce") { store.reduceWhileDragging = true }

@@ -58,7 +58,8 @@ extension SelfTest {
                 if key.appearance.isMono { freshEngine.iconBackdrop = bg }
                 let scale = Double(side) / d.previewCanvas.width
                 guard let turned = image.flatMap(HalfImage.init),
-                      let fresh = freshEngine.render(d, scale: scale, cached: false).image.flatMap(HalfImage.init),
+                      // (Default and Dark are shown cut at white.)
+                      let fresh = freshEngine.render(d, scale: scale, cached: false).image.map({ key.appearance.isMono ? $0 : RenderEngine.cutAtWhite($0) }).flatMap(HalfImage.init),
                       turned.width == side, turned.width == fresh.width, turned.height == fresh.height else {
                     check(name, false)
                     continue

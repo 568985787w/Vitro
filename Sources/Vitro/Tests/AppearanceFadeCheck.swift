@@ -8,7 +8,8 @@ import GlassRenderer
 /// - each keeps its own setting for parts lighter than white, and a Default or Dark icon has none in a fade
 ///   (`RenderEngine.cutAtWhite`), another platform's included;
 /// - appearances changed quickly stay over each other; the live tile waits for the end;
-/// - an edit, another document, and a change under the 3D view or the preview don't fade; another platform still morphs.
+/// - an edit, another document, and a change under the 3D view or the preview don't fade; another platform still morphs;
+/// - the preview's own large icon does the same.
 extension SelfTest {
     @MainActor static func runAppearanceFadeCheck(_ store: Store, _ input: String) {
         setvbuf(stdout, nil, _IOLBF, 0)
@@ -155,6 +156,72 @@ extension SelfTest {
             await rest()
             check("a scene zoomed in fades, the part shown with it", await turn(.dark) && canvas.leaving.first?.sublayers?.count == 1, "\(canvas.leaving.first?.sublayers?.count ?? 0)")
             store.zoom = nil
+
+            // In the preview, over a picture: Default and Dark icons have nothing lighter than white (a Clear one beside or
+            // under them made it show), another appearance comes as soon as it is drawn, and changed quickly, whole icons
+            // stay under those fading in.
+            store.backdropURL = picture; store.backdropKind = .picture
+            await rest(icon)
+            store.previewSettings.compare = false
+            store.togglePreviewGrid()
+            _ = await wait { store.previewCanvas?.largeIcon.layers.isEmpty == false }
+            try? await Task.sleep(for: .seconds(2))
+            for a in [Appearance.default, .clear, .dark, .tinted, .default] {
+                store.document.appearance = a
+                let asked = CFAbsoluteTimeGetCurrent()
+                if a != .default || store.previewCanvas?.largeIcon.appearance != a {
+                    let came = await wait { store.previewCanvas.map { $0.largeIcon.appearance == a && $0.largeIcon.layers.count > 1 } == true }
+                    let after = CFAbsoluteTimeGetCurrent() - asked
+                    check("in the preview, \(a.rawValue): fades in at once", came && after < 0.6, String(format: "after %.2f s", after))
+                }
+                try? await Task.sleep(for: .seconds(0.8))
+                let layers = store.previewCanvas?.largeIcon.layers ?? []
+                check("in the preview, \(a.rawValue): alone after", layers.count == 1 && layers[0].opacity == 1)
+                if !a.isMono, let l = layers.first { let m = most(pixels(l.contents)); check("in the preview, \(a.rawValue): nothing lighter than white", pixels(l.contents).count > 0 && m < 1.002, String(format: "%.4f", m)) }
+            }
+            // (Each new one over it comes with its fade: without, it showed whole until the next frame, a flash.)
+            var bare = 0, came = 0, deepest = 0, seen = Set<ObjectIdentifier>()
+            for a in [Appearance.dark, .default, .clear, .dark, .clear, .default, .dark] {
+                store.document.appearance = a
+                let until = CFAbsoluteTimeGetCurrent() + 0.12
+                while CFAbsoluteTimeGetCurrent() < until {
+                    let layers = store.previewCanvas?.largeIcon.layers ?? []
+                    if let new = store.previewCanvas?.largeIcon.own, layers.count > 1, seen.insert(ObjectIdentifier(new)).inserted {
+                        came += 1
+                        if (new.animation(forKey: "vitro.fadeIn") as? CAKeyframeAnimation)?.values?.first as? Double ?? 1 > 0.02 { bare += 1 }
+                    }
+                    if layers.first?.opacity != 1 { bare += 1 }
+                    deepest = max(deepest, layers.count)
+                    try? await Task.sleep(for: .seconds(0.004))
+                }
+            }
+            check("in the preview, changed quickly: each fades in over a whole icon", bare == 0 && came > 3 && deepest > 2, "\(bare) of \(came) at once, \(deepest) at most")
+            // Back to Clear before the other is in: its glass, still under that one, comes back as that one goes.
+            store.document.appearance = .clear
+            try? await Task.sleep(for: .seconds(1))
+            var jump = 0.0, shown = 1.0, before = CACurrentMediaTime(), least = 1.0
+            if let glass = store.previewCanvas?.largeIcon.own {
+                for (a, time) in [(Appearance.default, 0.2), (.clear, 0.1), (.default, 0.15), (.clear, 0.6)] {
+                    store.document.appearance = a
+                    let until = CACurrentMediaTime() + time
+                    while CACurrentMediaTime() < until {
+                        CATransaction.flush()
+                        var part = 0.0
+                        for l in store.previewCanvas?.largeIcon.layers ?? [] {
+                            let o = Double((l.presentation() ?? l).opacity)
+                            part = l === glass ? o : part * (1 - o)
+                        }
+                        let now = CACurrentMediaTime()
+                        jump = max(jump, abs(part - shown) - 8 * (now - before))   // (a fade's fastest: 6 a second)
+                        (shown, before, least) = (part, now, min(least, part))
+                        try? await Task.sleep(for: .seconds(0.004))
+                    }
+                }
+            }
+            check("in the preview, back to Clear midway: no jump", jump < 0.1 && least < 0.7 && shown == 1, String(format: "jump %.2f, down to %.2f, %.2f at the end", jump, least, shown))
+            store.togglePreviewGrid()
+            _ = await wait { !store.previewGrid }
+            store.backdropKind = .solid
 
             // Under the preview, and another platform.
             await rest(icon)

@@ -242,6 +242,10 @@ final class CanvasNSView: NSView {
     }
 
     func show(_ frame: RenderedFrame?) {
+        // (One commit: the new picture never shows without the old one going out over it.)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         var image: Any? = frame.flatMap { $0.surface ?? $0.image }
         let drawn = frame?.base == true ? frame?.document : store?.lastFrameDocument
         if image != nil, window != nil, let store, let was = shownScene, let now = drawn {
@@ -290,7 +294,7 @@ final class CanvasNSView: NSView {
         if let drawn { shownCanvas = drawn.previewCanvas }
         CATransaction.commit()
         // A tile showing an older scene waits for a newer render (`updateLive`); iOS glass sees the new one.
-        if pendingMorph?.tile != nil || live != nil && (liveStaleSince != nil || liveWarmUntil != nil || live?.doc != store?.document) { updateOverlays() }
+        if pendingMorph != nil || live != nil && (liveStaleSince != nil || liveWarmUntil != nil || live?.doc != store?.document) { updateOverlays() }
         else if !simShown.isEmpty { updateOverlays() }
     }
 

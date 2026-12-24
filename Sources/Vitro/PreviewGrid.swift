@@ -643,7 +643,10 @@ final class PreviewTileRenderer {
             }
             turned = icon?.render(angle: d.lightAngle, intensity: d.lightIntensity)
         }
-        guard let shown = turned ?? engine.render(d, scale: scale, cached: true).image else { return nil }
+        guard let drawn = turned ?? engine.render(d, scale: scale, cached: true).image else { return nil }
+        // A Default or Dark icon as the canvas shows it: with a Clear or Tinted one beside it (or fading into it), its
+        // highlights were lighter than white here, and lit up as that came.
+        let shown = key.appearance.isMono ? drawn : RenderEngine.cutAtWhite(drawn)
         let surface = RenderEngine.surface(shown)
         let pad = key.shadow ? key.points * (grow - 1) / 2 : 0
         if !key.appearance.isMono {
@@ -690,6 +693,8 @@ final class PreviewTileRenderer {
     }
 }
 
+private func ease(_ t: Double) -> Double { t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t) }
+
 /// The preview canvas (AppKit, Core Animation): zooms and pans, every layer placed in the view's own points each time
 /// anything moves, so the live tiles can be handed what is behind them.
 final class PreviewCanvasNSView: NSView {
@@ -727,16 +732,36 @@ final class PreviewCanvasNSView: NSView {
         var backdropToken = ""             // uniform backdrop key last handed to a live tile
         var points = 0.0                   // the size its layer is drawn for (another tile's, taken over: see `adopt`)
         var stale = false                  // showing the tile it took over, until its own comes (then crossfading)
-        var fadeIn: CFTimeInterval?        // its own just came, over the old
+        var fade: Fade?                    // its own just came, over the old
         var image: CGImage?                // its render (not live), as rendered
         var surface: IOSurface?            // `image` in an 'RGhA' IOSurface for Core Animation
         var blockPool: BlockSurfacePool?   // double-buffered 'RGhA' IOSurfaces when magnified at rest
         var blocks = 0                     // its pixels shown as squares of so many screen pixels (0: the render as is)
     }
     private var placed: [PreviewTileKey: Placed] = [:]
-    /// The old layers of tiles that took another's over, under their own as it fades in where the tile is now.
-    private var leaving: [PreviewTileKey: (layer: CALayer, points: Double, pad: Double, start: CFTimeInterval)] = [:]
+    /// A layer's opacity on its way from one to the other.
+    private struct Fade {
+        var start: CFTimeInterval, from = 0.0, to = 1.0
+        func at(_ t: CFTimeInterval) -> Double { from + (to - from) * ease((t - start) / PreviewCanvasNSView.crossfade) }
+    }
+    /// The old layers of tiles that took another's over, where the tile is now, from the bottom: its own fades in over them
+    /// (since `start`); changed again meanwhile, each is under the next, still fading in itself. Or, when its own is a live
+    /// one still among them, those over that fade out.
+    private struct Leaving { var layer: CALayer, points: Double, pad: Double, fade: Fade?, start: CFTimeInterval }
+    private var leaving: [PreviewTileKey: [Leaving]] = [:]
     private static let crossfade = 0.25
+    private static let fadeSlack = 0.1   // the window server's fade starts a little later: what is under stays so much longer
+    private static let fadeName = "vitro.fadeIn"
+    /// For the self-test (`--appearancefadecheck`): the large icon's layers from the bottom, its own, and its appearance.
+    var largeIcon: (appearance: Appearance, layers: [CALayer], own: CALayer?) {
+        let own = placed[plan.anchor]?.layer
+        return (plan.anchor.appearance, fromBottom((leaving[plan.anchor] ?? []).map(\.layer) + (own.map { [$0] } ?? [])) { $0 }, own)
+    }
+    private func fromBottom<T>(_ a: [T], _ layer: (T) -> CALayer) -> [T] {
+        guard a.count > 1, let all = tileHost.sublayers else { return a }
+        let at = Dictionary(all.enumerated().map { (ObjectIdentifier($1), $0) }, uniquingKeysWith: { $1 })
+        return a.sorted { at[ObjectIdentifier(layer($0))] ?? 0 < at[ObjectIdentifier(layer($1))] ?? 0 }
+    }
     /// Another platform's shape (a rounded square, a circle) coming into a large place: the old icon and the new both
     /// cut by one outline that goes from the one shape to the other as the new crossfades in over the old (the old
     /// stays under it until the outline is there). The waterfalls crossfade as they did.
@@ -1051,6 +1076,8 @@ final class PreviewCanvasNSView: NSView {
     private func leave(_ finish: @escaping () -> Void) {
         guard let store, phase != .leaving else { return }
         stopAnchorSpring()
+        for (key, l) in leaving { l.forEach { $0.layer.removeFromSuperlayer() }; leaving[key] = nil }
+        for key in placed.keys { placed[key]!.fade = nil; placed[key]!.layer.removeAnimation(forKey: Self.fadeName) }
         settleWork?.cancel()
         renderer.cancel()
         arrivals.removeAll()
@@ -1089,29 +1116,35 @@ final class PreviewCanvasNSView: NSView {
 
     private var pictureStale = false
 
-    private var currentPictureContents: (contents: AnyObject, rect: CGRect)? {
-        (pictureLayer.contents as AnyObject?).map { ($0, pictureLayer.contentsRect) }
+    private typealias Picture = (contents: AnyObject, rect: CGRect, mono: Bool)
+
+    private var currentPictureContents: Picture? {
+        (pictureLayer.contents as AnyObject?).map { ($0, pictureLayer.contentsRect, pictureLayer.preferredDynamicRange == .high) }
     }
 
-    private func setPicture(_ pic: (contents: AnyObject, rect: CGRect)?) {
+    private func setPicture(_ pic: Picture?) {
         pictureLayer.contents = pic?.contents
+        pictureLayer.showsLighterThanWhite(pic?.mono == true)
         pictureLayer.contentsRect = pic?.rect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
     }
 
     /// The large icon's render in the canvas's appearance, cut to the icon via `contentsRect` (nil while it is live glass).
-    private var anchorPictureContents: (contents: AnyObject, rect: CGRect)? {
+    private var anchorPictureContents: Picture? {
         guard let p = placed[plan.anchor], p.ready, !p.stale, let image = p.image else { return nil }
         let points = p.points > 0 ? p.points : plan.anchor.points, f = p.pad / max(points + 2 * p.pad, 1)
         let rect = f > 0 ? CGRect(x: f, y: f, width: 1 - 2 * f, height: 1 - 2 * f) : CGRect(x: 0, y: 0, width: 1, height: 1)
-        return (p.surface ?? image, rect)
+        return (p.surface ?? image, rect, plan.anchor.appearance.isMono)
     }
 
-    /// The canvas's last frame (already an IOSurface), cut to the icon via `contentsRect`.
-    private var canvasPictureContents: (contents: AnyObject, rect: CGRect)? {
-        guard let store, let contents: AnyObject = store.lastFrameSurface ?? store.lastFrameImage else { return nil }
+    /// The canvas's last frame (already an IOSurface), cut to the icon via `contentsRect`, and at white as the tiles are.
+    private var canvasPictureContents: Picture? {
+        guard let store else { return nil }
+        let mono = (store.lastFrameDocument ?? store.document).appearance.isMono
+        guard let contents: AnyObject = store.lastFrameSurface.map({ mono ? $0 : RenderEngine.cutAtWhite($0) })
+                ?? store.lastFrameImage.map({ mono ? $0 : RenderEngine.cutAtWhite($0) }) else { return nil }
         let d = store.document, f = d.previewInset / max(d.previewCanvas.width, 1)
         let rect = f > 0 ? CGRect(x: f, y: f, width: 1 - 2 * f, height: 1 - 2 * f) : CGRect(x: 0, y: 0, width: 1, height: 1)
-        return (contents, rect)
+        return (contents, rect, mono)
     }
 
     // MARK: Tiles
@@ -1160,7 +1193,7 @@ final class PreviewCanvasNSView: NSView {
         // The large places above the waterfalls (a tile gliding up passes over the others).
         for t in plan.tiles { placed[t.key]?.layer.zPosition = t.row == 0 ? 1 : 0 }
         buildBoards(fadeIn: fadeOut)
-        for (key, l) in leaving where !keys.contains(key) { l.layer.removeFromSuperlayer(); leaving[key] = nil }
+        for (key, l) in leaving where !keys.contains(key) { l.forEach { $0.layer.removeFromSuperlayer() }; leaving[key] = nil }
         arrivals.removeAll { !keys.contains($0.key) }
     }
 
@@ -1362,7 +1395,8 @@ final class PreviewCanvasNSView: NSView {
         guard phase != .leaving else { return }
         if lightBench != nil, lightBench?.after == nil { lightBench?.delivered[key, default: 0] += 1 }
         if case .live = content { startLink() }   // (its light put on by `frame`)
-        guard paced || gliding || phase == .entering || !arrivals.isEmpty else { install(key, content, squares: squares); return }
+        // (One to fade in over another only on a frame, which places it too: put in here, it showed whole until the next.)
+        guard paced || gliding || phase == .entering || !arrivals.isEmpty || placed[key]?.stale == true else { install(key, content, squares: squares); return }
         arrivals.removeAll { $0.key == key }
         arrivals.append((key, content, squares))
         startLink()
@@ -1425,12 +1459,13 @@ final class PreviewCanvasNSView: NSView {
         let fresh = p.stale && old.superlayer === tileHost
         p.stale = false
         if fresh {
-            leaving[key]?.layer.removeFromSuperlayer()
-            leaving[key] = (old, p.points, p.pad, CACurrentMediaTime())
-            p.fadeIn = CACurrentMediaTime()
+            let now = CACurrentMediaTime()
+            leaving[key] = fromBottom((leaving[key] ?? []) + [Leaving(layer: old, points: p.points, pad: p.pad, fade: p.fade, start: now)]) { $0.layer }
+            p.fade = Fade(start: now)
             if let was = shapeMorphFrom, was != (plan.device == .watch), !key.ghost, plan.tiles.contains(where: { $0.key == key && $0.row == 0 }),
                !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 shapeMorphs[key] = (CACurrentMediaTime(), was)
+                old.removeAnimation(forKey: Self.fadeName)   // (`place` fades it)
             }
         }
         func put(_ new: CALayer) {
@@ -1461,6 +1496,7 @@ final class PreviewCanvasNSView: NSView {
             }
             p.layer.bounds = CGRect(x: 0, y: 0, width: key.points + 2 * pad, height: key.points + 2 * pad)
             p.layer.contents = squares?.contents ?? surface ?? image
+            p.layer.showsLighterThanWhite(key.appearance.isMono)   // (as the system's live layers do)
             p.layer.magnificationFilter = squares != nil ? .linear : .nearest
             p.image = image
             p.surface = surface
@@ -1468,13 +1504,25 @@ final class PreviewCanvasNSView: NSView {
             p.pad = pad
             p.fallback = key.appearance.isMono
         case .live(let tile, let pad):
-            // A live layer reclaimed during a fade is no longer outgoing.
-            if let fading = leaving.first(where: { $0.value.layer === tile.layer }) {
-                leaving[fading.key] = nil
-            }
+            // A live layer reclaimed during a fade is no longer outgoing. Still in its own place, it stays where it is among
+            // the others, and those over it fade out (whole at once, it flashed; fading in anew, it let the backdrop show).
+            var back = false
+            for k in leaving.keys { if let i = leaving[k]!.firstIndex(where: { $0.layer === tile.layer }) {
+                let was = leaving[k]!.remove(at: i)
+                guard k == key, shapeMorphs[key] == nil else { continue }
+                back = true
+                let now = CACurrentMediaTime()
+                if !fresh { leaving[k]!.append(Leaving(layer: old, points: p.points, pad: p.pad, fade: p.fade, start: now)) }
+                for j in leaving[k]!.indices {
+                    leaving[k]![j].start = now
+                    if j >= i { leaving[k]![j].fade = Fade(start: now, from: leaving[k]![j].fade?.at(now) ?? 1, to: 0) }
+                }
+                p.fade = was.fade.map { Fade(start: now, from: $0.at(now)) }
+            } }
             tile.layer.removeAnimation(forKey: "fade")
+            tile.layer.removeAnimation(forKey: Self.fadeName)
             Self.uncut(tile.layer)   // (kept from a morph it left mid-way)
-            put(tile.layer)
+            if back { p.layer = tile.layer } else { put(tile.layer) }
             p.image = nil
             p.surface = nil
             p.live = tile
@@ -1486,6 +1534,7 @@ final class PreviewCanvasNSView: NSView {
         p.ready = true
         p.shownRect = .null   // placed again below, with its backdrop
         placed[key] = p
+        runFade(key, p)
         CATransaction.commit()
         if key == plan.anchor {
             if anchorReady == nil { anchorReady = CACurrentMediaTime() }
@@ -1493,6 +1542,39 @@ final class PreviewCanvasNSView: NSView {
         }
         if fresh { startLink() }
         if link == nil { place() }
+    }
+
+    /// A tile's own layer fades in over those it took over. The window server runs it: the main thread waits for the server
+    /// now and then (a label drawn again while glass comes in), and a fade it ran stood still, then jumped.
+    private func runFade(_ key: PreviewTileKey, _ p: Placed) {
+        guard shapeMorphs[key] == nil else { return }
+        let now = CACurrentMediaTime(), steps = 15, under = leaving[key] ?? []
+        func run(_ layer: CALayer, from start: CFTimeInterval, _ opacity: (CFTimeInterval) -> Double) {
+            let left = start + Self.crossfade - now
+            guard left > 0 else { return }
+            let a = CAKeyframeAnimation(keyPath: "opacity")
+            a.values = (0...steps).map { opacity(now + left * Double($0) / Double(steps)) }
+            a.duration = left
+            a.fillMode = .backwards   // (shown a moment before it begins, the layer was whole)
+            layer.add(a, forKey: Self.fadeName)
+        }
+        guard key.ghost else {
+            if let f = p.fade { run(p.layer, from: f.start, f.at) }   // (those under it stay, whole)
+            for l in under { if let f = l.fade, f.to == 0 { run(l.layer, from: f.start, f.at) } }
+            return
+        }
+        // A dimmed tile's (always a render of its own, on top): each so much that the backdrop shows through them all as
+        // through one.
+        guard let f = p.fade else { return }
+        let dim = 0.3
+        run(p.layer, from: f.start) { dim * f.at($0) }
+        for (i, l) in under.enumerated() {
+            run(l.layer, from: f.start) { t in
+                var above = f.at(t)
+                for o in under[(i + 1)...].reversed() { above += (1 - above) * (o.fade?.at(t) ?? 1) }
+                return dim * (1 - above) * (l.fade?.at(t) ?? 1) / (1 - dim * above)
+            }
+        }
     }
 
     /// A new tile shown at first by the one it stands in for (the same appearance, in the same place of its board: the
@@ -1512,6 +1594,7 @@ final class PreviewCanvasNSView: NSView {
             guard let was = before[role(t, in: plan)], !taken.contains(was.key), var p = placed[was.key], p.ready else { continue }
             taken.insert(was.key)
             placed[was.key] = nil
+            leaving[t.key] = leaving.removeValue(forKey: was.key)
             pending.remove(was.key)
             p.stale = true
             placed[t.key] = p
@@ -1640,6 +1723,9 @@ final class PreviewCanvasNSView: NSView {
                     moves[t.key] = Move(from: t.rect, delay: delay + (t.key.ghost ? 0.15 : 0), appears: true)
                 }
             }
+            // (Another appearance: each tile lies where its old one did. Nothing glides, and its live glass, which waits
+            // for a glide to end, came a second late.)
+            for t in plan.tiles { if let m = moves[t.key], !m.appears, m.from == t.rect { moves[t.key] = nil } }
             for (i, b) in plan.boards.enumerated() {
                 if let was = boardsBefore[b.appearance], was != b.rect {
                     boardMoves[b.appearance] = (was, Double(i) * Self.stagger)
@@ -2186,8 +2272,6 @@ final class PreviewCanvasNSView: NSView {
         return 1 - exp(-zeta * omega * t) * (cos(wd * t) + zeta * omega / wd * sin(wd * t))
     }
 
-    private func ease(_ t: Double) -> Double { t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t) }
-
     /// The rounded square's corner radius, as a fraction of its side (the canvas's morph uses the same).
     private static let squircle = 0.225
     /// The canvas's morph's curve (a cubic Bézier, 0.32 0 0.2 1): x solved by Newton's method, then y.
@@ -2311,11 +2395,11 @@ final class PreviewCanvasNSView: NSView {
             let pad = p.pad * k
             let shows = p.ready && opacity > 0.001 && r.insetBy(dx: -pad, dy: -pad).intersects(visible)
             // The size in the large place, dimmed in its slot; a tile's own coming in over the one it took over.
-            var fade = 1.0
-            if let f = p.fadeIn { fade = ease((time - f) / Self.crossfade); if fade >= 1 { p.fadeIn = nil } }
+            // (The fade itself is the window server's: `runFade`.)
+            if let f = p.fade, time - f.start > Self.crossfade + Self.fadeSlack { p.fade = nil }
             // (Morphing: the new icon whole at once; the old, under it, fades where it reaches past it. With the new
             // one half there, the old's rim showed through it beside its own: the edge doubled.)
-            if shapeMorphs[t.key] != nil { fade = 1; p.fadeIn = nil }
+            if shapeMorphs[t.key] != nil { p.fade = nil }
             let morph = shapeMorphs[t.key]
             // The morph now: the artwork's square (view points) both icons are drawn to (a watch's circle is 6 % larger
             // than its artwork: at one size, the two showed their artwork 6 % apart, doubled), and the outline's side
@@ -2335,20 +2419,19 @@ final class PreviewCanvasNSView: NSView {
                                art * (1 + (Self.circleOverArt - 1) * round), mix(m.fromCircle ? 0.5 : Self.squircle, toCircle ? 0.5 : Self.squircle))
                 }
             }
-            if let l = leaving[t.key] {
-                let gone = morph == nil ? ease((time - l.start) / Self.crossfade) : outline == nil ? 1 : 0
-                if gone >= 1 || !shows {
+            for l in leaving[t.key] ?? [] {
+                if morph == nil ? time - l.start > Self.crossfade + Self.fadeSlack : outline == nil || !shows {
                     Self.uncut(l.layer)   // (a live tile's layer is kept, and may be shown again)
                     l.layer.removeFromSuperlayer()
-                    leaving[t.key] = nil
+                    leaving[t.key]!.removeAll { $0.layer === l.layer }
                 } else {
                     let lk = r.width / l.points, lp = l.pad * lk
                     l.layer.isHidden = false
-                    // (staying until the new one is in: both half faded, the backdrop showed through)
-                    l.layer.opacity = opacity * (t.key.ghost ? 0.3 : 1)
                     if let m = morph {   // fading as the canvas's morph's old one does (ease-in, over 80 % of it)
                         let g = min(1, max(0, (time - m.start) / (Self.shapeMorph * 0.8)))
-                        l.layer.opacity *= Float(1 - g * g * g)
+                        l.layer.opacity = opacity * Float((l.fade?.at(time) ?? 1) * (1 - g * g * g))
+                    } else {
+                        l.layer.opacity = t.key.ghost || l.fade?.to == 0 ? 0 : opacity   // (once faded)
                     }
                     l.layer.position = CGPoint(x: r.minX - lp, y: r.minY - lp)
                     l.layer.transform = CATransform3DMakeScale(lk, lk, 1)
@@ -2356,7 +2439,7 @@ final class PreviewCanvasNSView: NSView {
                 }
             }
             p.layer.isHidden = !shows
-            p.layer.opacity = opacity * Float(fade) * (t.key.ghost ? 0.3 : 1)
+            p.layer.opacity = opacity * (t.key.ghost ? 0.3 : 1)
             if shows {
                 p.layer.position = CGPoint(x: r.minX - pad, y: r.minY - pad)
                 p.layer.transform = CATransform3DMakeScale(k, k, 1)
@@ -2676,9 +2759,13 @@ final class PreviewCanvasNSView: NSView {
                 if time - moveStart > last + Self.moveResponse * 1.8 { moves = [:]; boardMoves = [:] } else { busy = true }
             }
             if time - cardsFade.start < 0.32 { busy = true }
-            if !leaving.isEmpty || !shapeMorphs.isEmpty || placed.values.contains(where: { $0.fadeIn != nil }) { busy = true }
+            if leaving.contains(where: { !$0.value.isEmpty }) || !shapeMorphs.isEmpty || placed.values.contains(where: { $0.fade != nil }) { busy = true }
             if chipsFading(at: time) { busy = true }
         }
+        // What comes in is placed with the same commit (`place`).
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         if !arrivals.isEmpty { installArrivals(elapsed: elapsed); busy = true }
         // The four live appearances can now draw asynchronously in one transaction.
         // Keep pacing the waterfalls after release.
@@ -2690,7 +2777,7 @@ final class PreviewCanvasNSView: NSView {
             settings.zoomReadout.update(zoom)
             if phase == .resting && !gliding { followStills() }
         }
-        if !following || liveCatchUpNeeded || !leaving.isEmpty || !arrivals.isEmpty { place(at: time, cameraCommit: movingCamera) }
+        if !following || liveCatchUpNeeded || leaving.contains(where: { !$0.value.isEmpty }) || !arrivals.isEmpty { place(at: time, cameraCommit: movingCamera) }
         if liveCatchUpNeeded { busy = true }
         if !busy { link?.invalidate(); link = nil }
     }
@@ -2711,7 +2798,7 @@ final class PreviewCanvasNSView: NSView {
         func verify(_ step: String) {
             let detached = placed.filter { $0.value.layer.superlayer !== tileHost }
             let unique = Set(placed.values.map { ObjectIdentifier($0.layer) })
-            let outgoing = leaving.values.map { ObjectIdentifier($0.layer) }
+            let outgoing = leaving.values.joined().map { ObjectIdentifier($0.layer) }
             let ok = detached.isEmpty && unique.count == placed.count && unique.isDisjoint(with: outgoing)
                 && placed.count == plan.tiles.count && placed.values.allSatisfy { $0.ready && !$0.stale }
             print("\(ok ? "ok" : "FAIL") \(step): \(placed.count) tiles, detached \(detached.keys)")
