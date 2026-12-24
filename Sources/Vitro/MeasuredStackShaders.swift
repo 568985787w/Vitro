@@ -215,15 +215,24 @@ extension MeasuredStack {
     // fill and its cover. lights: its highlight and that one's cover. seen: the picture below as the group's glass shows
     // it; w: how much of the pixel is glass that has. (A grey's y and z: in picture and seen its dark edges and shade, in
     // fills those of the group.) From a group's first layer to its end picture.x is how much its artwork covers, and in a
-    // colour y, z and w how much its shadow takes of each of the three.
-    struct S { float4 picture [[color(0)]]; float4 fills [[color(1)]]; float4 lights [[color(2)]]; float4 seen [[color(3)]]; };
+    // colour y, z and w how much its shadow takes of each of the three. edge, in a colour: how dark the dark edges under
+    // the group have made the picture (between groups that is in picture.w), y: the dark band around the group's glass,
+    // z: the dark edges on it.
+    struct S { float4 picture [[color(0)]]; float4 fills [[color(1)]]; float4 lights [[color(2)]]; float4 seen [[color(3)]]; float4 edge [[color(4)]]; };
+
+    // A colour's dark edge, 0…1 dark: darker, down to below black, and more vivid. The renders over black and white show
+    // only how dark (`bandOf`, from how much the light covers): they are cut at black, and have no colour.
+    static float bandOf(float covers) { return clamp(covers / 0.3, 0.0, 1.0); }
+    static float greyOf(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+    static float3 darkened(float3 c, float dark) { float y = greyOf(c); return (1 - 0.15 * dark) * y - 0.15 * dark + (1 + 0.25 * dark) * (c - y); }
+    static float3 undarkened(float3 c, float dark) { float y = greyOf(c); return (y + 0.15 * dark) / (1 - 0.15 * dark) + (c - y) / (1 + 0.25 * dark); }
 
     // How much of a pixel lies on the canvas, inside the icon's shape.
     static float onCanvas(float2 uv) { float2 e = saturate(0.5 + min(uv, 1 - uv) / max(fwidth(uv), 1e-6)); return e.x * e.y; }
     static float inside(float2 uv, Tex shape) { return onCanvas(uv) * (is_null_texture(shape) ? 1 : shape.sample(deep, uv).a); }
 
     // The picture behind the icon.
-    fragment S addStage(V v [[stage_in]], S s, In stage [[texture(0)]]) { S o = s; o.picture = stage.read(uint2(v.p.xy)); return o; }
+    fragment S addStage(V v [[stage_in]], S s, In stage [[texture(0)]]) { S o = s; o.picture = float4(stage.read(uint2(v.p.xy)).rgb, 0); return o; }
 
     // The bottom plane: the icon's background, or in Tinted Dark the light on its plate.
     fragment S addBase(V v [[stage_in]], S s, constant float4& w [[buffer(0)]], Tex base [[texture(0)]], Tex shape [[texture(3)]]) {
@@ -234,8 +243,9 @@ extension MeasuredStack {
     }
 
     fragment S beginGroup(V v [[stage_in]], S s, constant int& carries [[buffer(0)]], In below [[texture(4)]]) {
-        float3 now = carries > 0 ? below.read(uint2(v.p.xy)).rgb : s.picture.rgb;
-        S o; o.picture = float4(now, 0); if (colour && carries == 0) o.picture.yz = 0; o.fills = 0; o.lights = 0; o.seen = float4(now, 0); return o;
+        float4 now = carries > 0 ? below.read(uint2(v.p.xy)) : s.picture;
+        S o; o.fills = 0; o.lights = 0; o.seen = float4(now.rgb, 0); o.edge = float4(now.w, 0, 0, 0);
+        o.picture = !colour ? float4(now.rgb, 0) : carries > 0 ? now : float4(now.r, 0, 0, 0); return o;
     }
 
     // (Colours above 1 or below 0 go in as they are and come out so: the renderer cuts them in the finished picture,
@@ -324,6 +334,14 @@ extension MeasuredStack {
         if (!colour) fill = float3(max(fill.r, 0.0), max(a.y, k * under.y), 1 - (1 - a.z) * (1 - under.z));
         o.fills = float4(fill, covers);
         o.picture.x = art + (1 - art) * (cover > 0 ? s.picture.x : 0);
+        if (u.glass && colour) {
+            // The band around the glass is put on the finished group (`endGroup`); what is on the glass, and so on what it is
+            // filled with, was measured there as it is. (Around it, what is below 0 is the shadow in the glass's colour.)
+            float around = 1 - min(2 * m.w / u.fade, 1.0), filled = a.w + meanOf(a.rgb);
+            o.edge.y = max(k * s.edge.y, bandOf(b.w) * around);
+            o.edge.z = max(k * s.edge.z, filled > 0.01 ? (1 - around) * saturate(-meanOf(b.rgb) / (0.15 * filled)) : 0);
+            b = float4(mix(b.rgb, max(b.rgb, 0.0), around), b.w * (1 - around));
+        }
         if (u.glass) o.lights = b + k * s.lights;
         if (colour) o.picture.yzw = 1 - (1 - takes) * (1 - s.picture.yzw); else o.picture.w = 1 - (1 - m.x) * (1 - s.picture.w);
         return o;
@@ -341,7 +359,11 @@ extension MeasuredStack {
                      : (1 - cover) * below + cover * mixed(mode, below, fill / cover);
         if (mode == 9 && cover >= 0.001) white = saturate(white);
         white = white * (1 - light) + veil * s.lights.rgb;
-        if (!colour) {
+        if (colour) {   // A band around glass doesn't add to the dark edges under it: the darker of the two counts.
+            float dark = 1 - (1 - s.edge.x * (1 - cover)) * (1 - s.edge.z), band = s.edge.y;
+            if (band > dark) { white = darkened(undarkened(white, dark), band); dark = band; }
+            S o = s; o.picture = float4(white, dark); return o;
+        } else {
             float through = (1 - cover) * (1 - light) * (1 - shadow);
             float dark = through * s.seen.g, shade = 1 - (1 - s.fills.z) * (1 - through * s.seen.b);
             if (mode != 0 && cover >= 0.001) {   // darkness blends as a light would that is white where nothing is dark

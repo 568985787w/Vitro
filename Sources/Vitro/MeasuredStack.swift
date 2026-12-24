@@ -10,6 +10,8 @@ import Metal
 /// The rules, read off the renderer's pictures of 82 icons in all appearances (`--stackcheck` compares):
 /// - A group's fills go over one another first, then the group onto the groups below it, with its blend mode.
 /// - Its highlights and dark edges lie over all its fills. An upper glass hides those of the glass under it.
+/// - Default and Dark: the dark band around a glass lies over what is below it, more vivid there too. Bands of several
+///   groups don't add up: the darkest counts.
 /// - Its glass shows the picture of the groups below bent, blurred, or bent and then blurred; never its own group's.
 /// - Shadows darken the groups below, before the blend: in a layer's colour they are multiplied onto them, or lie over them
 ///   if the icon's background is dark. Under a group with a blend mode they show inside its glass too (`Cast`).
@@ -158,7 +160,7 @@ final class MeasuredStack {
                 let d = MTLRenderPipelineDescriptor()
                 d.vertexFunction = try library.makeFunction(name: vertex, constantValues: kind)
                 d.fragmentFunction = try library.makeFunction(name: fragment, constantValues: kind)
-                for i in 0..<4 { d.colorAttachments[i].pixelFormat = .rgba16Float }
+                for i in 0..<5 { d.colorAttachments[i].pixelFormat = .rgba16Float }
                 return try library.device.makeRenderPipelineState(descriptor: d)
             }
             func compute(_ name: String) throws -> MTLComputePipelineState {
@@ -819,7 +821,7 @@ final class MeasuredStack {
             // Two pictures (a group's glass reads the one below while it is drawn into the other), and what is known of
             // the group being drawn, which never leaves the GPU's tiles.
             guard let pictures = make(2, width, height, usage: [.shaderRead, .renderTarget]),
-                  let group = make(3, width, height, usage: .renderTarget, storage: .memoryless) else { targets = []; return nil }
+                  let group = make(4, width, height, usage: .renderTarget, storage: .memoryless) else { targets = []; return nil }
             targets = pictures + group
         }
         let view = CGRect(origin: .zero, size: CGSize(width: width, height: height))
@@ -834,7 +836,7 @@ final class MeasuredStack {
             e.setScissorRect(MTLScissorRect(x: Int(r.minX), y: Int(r.minY), width: Int(r.width), height: Int(r.height)))
         }
         let nothing = MTLClearColorMake(0, 0, 0, 0)
-        let empty = colour ? MTLClearColorMake(Double(stage.colour.x), Double(stage.colour.y), Double(stage.colour.z), 1) : MTLClearColorMake(0, 0, 0, 1)
+        let empty = colour ? MTLClearColorMake(Double(stage.colour.x), Double(stage.colour.y), Double(stage.colour.z), 0) : MTLClearColorMake(0, 0, 0, 1)
         func draw(into picture: MTLTexture, _ empty: MTLClearColor) -> MTLRenderCommandEncoder {
             let d = MTLRenderPassDescriptor()
             for (i, t) in ([picture] + targets[2...]).enumerated() {
