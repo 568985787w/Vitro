@@ -1370,6 +1370,7 @@ enum SelfTest {
         if arguments.contains("--glasswall") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runGlassWall() }; return true }
         if arguments.contains("--eyecheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runEyeCheck(store) }; return true }
         if arguments.contains("--dropcheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runDropCheck(store) }; return true }
+        if let input = value("--appearancefadecheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runAppearanceFadeCheck(store, input) }; return true }
         if arguments.contains("--editedcheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runEditedCheck(store) }; return true }
         if arguments.contains("--blendpreviewcheck") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { runBlendPreviewCheck(store) }; return true }
         if arguments.contains("--outlinecheck") { DispatchQueue.global().async { runOutlineCheck() }; return true }
@@ -1746,6 +1747,11 @@ enum SelfTest {
         // --platformflip <seconds>: the canvas goes between the icon's square platform and watchOS, one change each time.
         let platformEvery = value("--platformflip").flatMap(Double.init), platformAtStart = store.document.platform
         var platformFlips = 0
+        // --appearanceflip default,dark,…: the canvas goes round these appearances, a change every --flipevery seconds (2);
+        // --appearancefade <seconds>: each fade as long as that.
+        let appearances = value("--appearanceflip")?.split(separator: ",").compactMap { Appearance(rawValue: String($0)) } ?? []
+        let appearanceEvery = value("--flipevery").flatMap(Double.init) ?? 2
+        if let s = value("--appearancefade").flatMap(Double.init) { CanvasNSView.appearanceFade = s }
         let start = CFAbsoluteTimeGetCurrent()
         let shownAtStart = store.shownFrames
         var lastTick = start
@@ -1815,6 +1821,12 @@ enum SelfTest {
                     platformFlips += 1
                     store.document.platform = store.document.platform == .watch ? platformAtStart : .watch
                     print(String(format: "platform %@ at %.3f", store.document.platform.title, Date().timeIntervalSince1970)); fflush(stdout)
+                }
+            } else if !appearances.isEmpty {
+                if t >= 2 + Double(platformFlips) * appearanceEvery {
+                    platformFlips += 1
+                    store.document.appearance = appearances[platformFlips % appearances.count]
+                    print(String(format: "appearance %@ at %.3f", store.document.appearance.rawValue, Date().timeIntervalSince1970)); fflush(stdout)
                 }
             } else if panning, arguments.contains("--panflip") {
                 // --panflip: rests at A (to 5.5 s: the window comes up), then at B (to 7.5 s), then jumps between them every 50 ms: a screenshot

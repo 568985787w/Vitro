@@ -3,6 +3,7 @@ import CoreImage
 import CoreVideo
 import IOSurface
 import GlassRenderer
+import simd
 
 struct RenderedFrame {
     var image: CGImage?
@@ -298,6 +299,36 @@ final class RenderEngine {
         surface.unlock(options: [], seed: nil)
         if let list = space.copyPropertyList() { IOSurfaceSetValue(surface, kIOSurfaceColorSpace, list) }
         return surface
+    }
+
+    /// The parts of a frame's surface lighter than white cut as the window server cuts them (each channel in Display P3).
+    /// It doesn't cut a layer that is fading, nor any while another in the window is for HDR (a Clear icon's): a Default
+    /// icon's highlights, up to 1.086, lit up as a fade began and went dark at its end.
+    static func cutAtWhite(_ s: IOSurface) -> IOSurface {
+        guard s.pixelFormat == kCVPixelFormatType_64RGBAHalf,
+              let out = IOSurface(properties: [.width: s.width, .height: s.height, .bytesPerElement: 8, .pixelFormat: kCVPixelFormatType_64RGBAHalf]) else { return s }
+        // Linear sRGB → linear P3 and back (its rows sum to 1 and none is negative: no part under 1 in sRGB is over 1 in P3).
+        let toP3 = simd_float3x3(rows: [SIMD3(0.8224620, 0.1775380, 0), SIMD3(0.0331942, 0.9668058, 0), SIMD3(0.0170826, 0.0723974, 0.9105199)])
+        let toSRGB = toP3.inverse
+        func linear(_ v: Float) -> Float { let a = abs(v); return copysign(a <= 0.04045 ? a / 12.92 : powf((a + 0.055) / 1.055, 2.4), v) }
+        func encoded(_ v: Float) -> Float { let a = abs(v); return copysign(a <= 0.0031308 ? a * 12.92 : 1.055 * powf(a, 1 / 2.4) - 0.055, v) }
+        func each(_ v: SIMD3<Float>, _ f: (Float) -> Float) -> SIMD3<Float> { SIMD3(f(v.x), f(v.y), f(v.z)) }
+        s.lock(options: .readOnly, seed: nil)
+        out.lock(options: [], seed: nil)
+        let from = s.baseAddress, to = out.baseAddress, (a, b, w, h) = (s.bytesPerRow, out.bytesPerRow, s.width, s.height)
+        DispatchQueue.concurrentPerform(iterations: h) { y in
+            memcpy(to + y * b, from + y * a, w * 8)
+            let p = (to + y * b).assumingMemoryBound(to: Float16.self)
+            for x in stride(from: 0, to: w * 4, by: 4) where p[x] > 1 || p[x + 1] > 1 || p[x + 2] > 1 {
+                let p3 = toP3 * each(SIMD3(Float(p[x]), Float(p[x + 1]), Float(p[x + 2])), linear)
+                let cut = each(toSRGB * simd_min(p3, SIMD3(repeating: 1)), encoded)
+                (p[x], p[x + 1], p[x + 2]) = (Float16(cut.x), Float16(cut.y), Float16(cut.z))
+            }
+        }
+        out.unlock(options: [], seed: nil)
+        s.unlock(options: .readOnly, seed: nil)
+        if let space = IOSurfaceCopyValue(s, kIOSurfaceColorSpace) { IOSurfaceSetValue(out, kIOSurfaceColorSpace, space) }
+        return out
     }
 
     private func post(_ frame: RenderedFrame) {

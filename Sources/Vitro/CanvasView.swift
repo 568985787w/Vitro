@@ -242,7 +242,24 @@ final class CanvasNSView: NSView {
     }
 
     func show(_ frame: RenderedFrame?) {
-        let image: Any? = frame.flatMap { $0.surface ?? $0.image }
+        var image: Any? = frame.flatMap { $0.surface ?? $0.image }
+        let drawn = frame?.base == true ? frame?.document : store?.lastFrameDocument
+        if image != nil, window != nil, let store, let was = shownScene, let now = drawn {
+            // The first frame of the other platform (iOS and macOS: a rounded square on a 1024 canvas; watchOS: a circle
+            // on 1088): the shape morphs from the one to the other. The first of another appearance: the old one fades
+            // out over it, but under the 3D view or the preview, which hand over the finished picture. (Both start once
+            // the layer has its new size: `startMorph`.)
+            if Self.isWatch(was) != Self.isWatch(now) {
+                endMorph()
+                pendingMorph = takeShown(turns: true)
+            } else if was.appearance != now.appearance, Self.sameLayers(was, now), !store.exploded, !store.previewGrid,
+                      !morph.contains(where: \.turns) {
+                pendingMorph = takeShown(turns: false)
+            }
+            // With another picture going out over it: as it shows alone (`takeShown`).
+            if !Self.isMono(now), pendingMorph != nil || !morph.isEmpty, let s = image as? IOSurface { image = RenderEngine.cutAtWhite(s) }
+        }
+        if image != nil, let drawn { shownScene = drawn }
         // A part of the canvas: over the whole frame shown, where it lies. A base frame goes under the part; any other
         // whole frame replaces both.
         if let f = frame, let r = f.region, f.pixelSize.width > 0, f.pixelSize.height > 0 {
@@ -264,36 +281,13 @@ final class CanvasNSView: NSView {
             placeTile()
             CATransaction.commit()
         }
-        let drawn = frame?.base == true ? frame?.document : store?.lastFrameDocument
-        let watch = drawn.map(Self.isWatch)
-        // The first frame of the other platform (iOS and macOS: a rounded square on a 1024 canvas; watchOS: a circle on
-        // 1088): the shape morphs from the one to the other (`startMorph`, once the layer has its new size).
-        let turned = image != nil && window != nil && shownWatch != nil && watch != nil && shownWatch != watch
-        if turned, let l = live, !l.tile.layer.isHidden, Self.isWatch(l.doc) == shownWatch {
-            // A Clear or Tinted icon over a picture: its live tile is the old one.
-            morph?.old.removeFromSuperlayer()
-            retiring?.tile.layer.removeFromSuperlayer(); retiring = nil
-            live = nil
-            liveStaleSince = nil
-            pendingMorph = (l.tile.layer, l.shown, Self.isWatch(l.doc), l.tile)
-        } else if turned, imageLayer.contents != nil, !imageLayer.isHidden, let was = shownWatch {
-            morph?.old.removeFromSuperlayer()
-            let old = CALayer()
-            old.contents = imageLayer.contents
-            old.contentsGravity = imageLayer.contentsGravity
-            old.magnificationFilter = imageLayer.magnificationFilter
-            old.minificationFilter = imageLayer.minificationFilter
-            old.contentsScale = imageLayer.contentsScale
-            old.showsLighterThanWhite(imageLayer.preferredDynamicRange == .high)
-            pendingMorph = (old, imageLayer.frame, was, nil)
-        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // (System Glass under Icon Glass groups is in the picture: the render queue drew the scene's parts one over
         // another, `SceneDocument.stackParts`. The groups above them are system layers: `updateSystemGlass`.)
         imageLayer.contents = image
         if image != nil { imageLayer.showsLighterThanWhite(Self.isMono(drawn)) }   // (the live glass may show next, or have shown)
-        if drawn != nil { shownCanvas = drawn?.previewCanvas; shownWatch = watch }
+        if let drawn { shownCanvas = drawn.previewCanvas }
         CATransaction.commit()
         // A tile showing an older scene waits for a newer render (`updateLive`); iOS glass sees the new one.
         if pendingMorph?.tile != nil || live != nil && (liveStaleSince != nil || liveWarmUntil != nil || live?.doc != store?.document) { updateOverlays() }
@@ -346,12 +340,31 @@ final class CanvasNSView: NSView {
     /// The canvas the shown render was drawn for: until the other platform's first frame comes, the render keeps its
     /// own size (stretched to the new canvas, a rounded square showed 6 % too large for a frame or two).
     private var shownCanvas: CGSize?
-    private var shownWatch: Bool?
-    /// The old icon's layer, where it lies and its shape; the live tile it is, if it is one (kept while it shows).
-    private var pendingMorph: (old: CALayer, rect: CGRect, watch: Bool, tile: GRLiveTile?)?
-    private var morph: (old: CALayer, tile: GRLiveTile?)?
+    private var renderPlace = CGRect.null   // where the render's layer was put (its own `frame` comes back rounded)
+    private var shownScene: SceneDocument?   // the scene of the last frame shown
+    /// The old icon's layer and where it lies; whether its shape turns into the other platform's (`watch`: from watchOS);
+    /// the live tile it is, if it is one (kept while it shows).
+    private struct Leaving {
+        var old: CALayer, rect: CGRect, turns: Bool, watch: Bool, tile: GRLiveTile?
+    }
+    private var pendingMorph: Leaving?
+    /// What is on its way out, over the new one. Of appearances changed quickly, each: the next one comes in under them
+    /// all, so nothing jumps.
+    private var morph: [Leaving] = []
+    /// Seconds an appearance takes to fade into another (a self-test slows it down).
+    static var appearanceFade = 0.3
+    // For the self-test (`--appearancefadecheck`).
+    var leaving: [CALayer] { morph.map(\.old) }
+    var renderLayer: CALayer { imageLayer }
+    var liveTileLayer: CALayer? { live?.tile.layer }
+    var shownAppearance: Appearance? { shownScene?.appearance }
 
     private static func isWatch(_ d: SceneDocument) -> Bool { d.icon != nil && d.platform == .watch }
+    /// Whether they are one icon (or scene): another document's layers are others.
+    private static func sameLayers(_ a: SceneDocument, _ b: SceneDocument) -> Bool {
+        let (x, y) = (Set(a.groups.flatMap { $0.layers.map(\.id) }), Set(b.groups.flatMap { $0.layers.map(\.id) }))
+        return x == y || !x.isDisjoint(with: y)
+    }
     private static func isMono(_ d: SceneDocument?) -> Bool { d?.icon != nil && d?.appearance.isMono == true }
 
     /// The render's layer where its own canvas lies (centred where the canvas is).
@@ -382,26 +395,59 @@ final class CanvasNSView: NSView {
         return p
     }
 
+    /// What the canvas shows, taken from it to go out over the next picture: the live tile itself (a Clear or Tinted icon
+    /// over a picture), or a copy of the render's layer. Parts lighter than white stay so in a Clear or Tinted icon; any
+    /// other picture shows them as white, and has them cut (`RenderEngine.cutAtWhite`): in a fade the window server doesn't.
+    private func takeShown(turns: Bool) -> Leaving? {
+        let watch = shownScene.map(Self.isWatch) ?? false
+        if imageLayer.isHidden, let l = live {
+            retiring?.tile.layer.removeFromSuperlayer(); retiring = nil
+            live = nil
+            liveStaleSince = nil
+            return Leaving(old: l.tile.layer, rect: l.shown, turns: turns, watch: watch, tile: l.tile)
+        }
+        guard imageLayer.contents != nil, !imageLayer.isHidden else { return nil }
+        func copy(_ l: CALayer) -> CALayer {
+            let c = CALayer(), lighter = l.preferredDynamicRange == .high
+            c.contents = lighter ? l.contents : (l.contents as? IOSurface).map(RenderEngine.cutAtWhite) ?? l.contents
+            c.contentsGravity = l.contentsGravity
+            c.magnificationFilter = l.magnificationFilter
+            c.minificationFilter = l.minificationFilter
+            c.contentsScale = l.contentsScale
+            c.showsLighterThanWhite(lighter)
+            return c
+        }
+        let old = copy(imageLayer), rect = imageLayer.frame
+        if !tileLayer.isHidden {   // (zoomed in, the part shown over it)
+            let part = copy(tileLayer)
+            part.frame = tileLayer.frame.offsetBy(dx: -rect.minX, dy: -rect.minY)
+            old.addSublayer(part)
+        }
+        return Leaving(old: old, rect: rect, turns: turns, watch: watch, tile: nil)
+    }
+
     /// Another platform: the old render over the new, both cut by one outline that goes from the old shape to the new
     /// (0.42 s), the old fading out over the new. The artwork does not move: both are drawn at one scale about
     /// one centre; only the outline turns from a rounded square into a circle, 6 % larger (or back). With Reduce Motion,
-    /// a crossfade alone.
-    private func startMorph(_ old: CALayer, from oldRect: CGRect, watch was: Bool, tile: GRLiveTile?) {
-        let newRect = imageLayer.frame
+    /// a crossfade alone. Another appearance: always that (the old one opaque at first over the new one, so neither the
+    /// backdrop nor a jump shows, wherever the change comes).
+    private func startMorph(_ m: Leaving) {
+        let (old, oldRect) = (m.old, m.rect), newRect = imageLayer.frame
         guard let host = imageLayer.superlayer, oldRect.width > 1, newRect.width > 1 else { old.removeFromSuperlayer(); return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if tile == nil { old.frame = oldRect }   // (a live tile lies there, scaled)
-        host.insertSublayer(old, above: imageLayer)
-        let duration = 0.42
+        if m.tile == nil { old.frame = oldRect }   // (a live tile lies there, scaled)
+        // Under those already on their way out.
+        if let below = morph.last?.old { host.insertSublayer(old, below: below) } else { host.insertSublayer(old, above: tileLayer) }
+        let duration = m.turns ? 0.42 : Self.appearanceFade
         let ease = CAMediaTimingFunction(controlPoints: 0.32, 0, 0.2, 1)
         let fadeOut = CABasicAnimation(keyPath: "opacity")
-        fadeOut.fromValue = 1; fadeOut.toValue = 0; fadeOut.duration = duration * 0.8
-        fadeOut.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        fadeOut.fromValue = 1; fadeOut.toValue = 0; fadeOut.duration = m.turns ? duration * 0.8 : duration
+        fadeOut.timingFunction = CAMediaTimingFunction(name: m.turns ? .easeIn : .easeInEaseOut)
         fadeOut.fillMode = .forwards; fadeOut.isRemovedOnCompletion = false
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if m.turns, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             // The outline in each layer's own coordinates, from the old shape (the old canvas) to the new.
-            let from = Self.outline(oldRect, circle: was), to = Self.outline(newRect, circle: !was)
+            let from = Self.outline(oldRect, circle: m.watch), to = Self.outline(newRect, circle: !m.watch)
             for l in [old, imageLayer] {
                 let r = l === old ? oldRect : newRect, k = l.bounds.width / r.width
                 var shift = CGAffineTransform(scaleX: k, y: k).translatedBy(x: -r.minX, y: -r.minY)
@@ -423,9 +469,10 @@ final class CanvasNSView: NSView {
         }
         old.add(fadeOut, forKey: "morph")   // (the new one under it opaque: both fading, the backdrop showed through)
         CATransaction.commit()   // (the outlines too without actions: with them, a Clear icon went dark for a moment as it turned)
-        morph = (old, tile)
+        morph.append(m)
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.02) { [weak self] in
-            guard let self, let m = self.morph, m.old === old else { return }
+            guard let self, let i = self.morph.firstIndex(where: { $0.old === old }) else { return }
+            if self.morph.count > 1 { old.removeFromSuperlayer(); self.morph.remove(at: i); return }
             self.endMorph()
             if self.live != nil { self.updateOverlays() }
         }
@@ -442,11 +489,10 @@ final class CanvasNSView: NSView {
     private func endMorph() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        morph?.old.removeFromSuperlayer()
-        morph = nil
+        for m in morph { m.old.removeFromSuperlayer() }
+        morph = []
         imageLayer.mask = nil
         CATransaction.commit()
-        if live != nil { warmLive() }   // (the new shape's tile, made meanwhile: `updateLive`)
     }
 
     func updateOverlays() {
@@ -468,12 +514,13 @@ final class CanvasNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let shownRect = renderRect(rect, doc: doc)
-        if morph != nil, imageLayer.frame != shownRect { endMorph() }   // (zoomed or panned meanwhile)
+        if !morph.isEmpty, renderPlace != shownRect { endMorph() }   // (zoomed or panned meanwhile)
+        renderPlace = shownRect
         imageLayer.frame = shownRect
         if let m = pendingMorph {
             pendingMorph = nil
             CATransaction.commit()
-            startMorph(m.old, from: m.rect, watch: m.watch, tile: m.tile)
+            startMorph(m)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
         }
@@ -951,16 +998,22 @@ final class CanvasNSView: NSView {
             live?.tile.layer.isHidden = true
             return false
         }
+        let waited = l.tile.layer.isHidden
         place(&l, store, canvas: rect, picture: picture, anchored: anchored, scale: window.backingScaleFactor)
         live = l
         liveStaleSince = nil
-        // The render turns from the old platform's shape into this one: the tile, which has it already, waits.
-        if morph != nil { l.tile.layer.isHidden = true; return false }
+        // The render turns from the old platform's shape into this one, or fades from the old appearance, or has yet to
+        // come: the tile, which is there already, waits.
+        if !morph.isEmpty || shownScene.map({ $0.appearance != doc.appearance || Self.isWatch($0) != Self.isWatch(doc) }) == true {
+            l.tile.layer.isHidden = true
+            return false
+        }
+        if waited { warmLive() }
         if var r = retiring {
             place(&r, store, canvas: rect, picture: picture, anchored: anchored, scale: window.backingScaleFactor)
             retiring = r
         }
-        // A tile for a new scene draws its first frame (empty) under the render, which shows the same scene.
+        // A new tile draws its first frame (empty) under the render, which shows the same scene.
         if let until = liveWarmUntil {
             if CFAbsoluteTimeGetCurrent() < until, store.canvasFrameIsCurrent { return false }
             liveWarmUntil = nil
@@ -1074,8 +1127,8 @@ final class CanvasNSView: NSView {
                         old.tile.layer.removeFromSuperlayer()
                         self.retiring?.tile.layer.removeFromSuperlayer()
                         self.retiring = nil
+                        tile.layer.isHidden = true   // (`updateLive` lets it draw under the render first: `warmLive`)
                         self.layer?.insertSublayer(tile.layer, above: self.backdropLayer)
-                        self.warmLive()
                     } else if let old = self.live, old.tile.layer.superlayer != nil {
                         self.retiring?.tile.layer.removeFromSuperlayer()
                         self.retiring = old
@@ -1087,6 +1140,7 @@ final class CanvasNSView: NSView {
                         }
                     } else {
                         self.live?.tile.layer.removeFromSuperlayer()
+                        tile.layer.isHidden = true
                         self.layer?.insertSublayer(tile.layer, above: self.backdropLayer)
                     }
                     self.live = LiveCanvas(tile: tile, doc: doc, points: points, scale: scale)
