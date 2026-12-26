@@ -9,7 +9,8 @@ import Metal
 ///
 /// The rules, read off the renderer's pictures of 82 icons in all appearances (`--stackcheck` compares):
 /// - A group's fills go over one another first, then the group onto the groups below it, with its blend mode.
-/// - Its highlights and dark edges lie over all its fills. An upper glass hides those of the glass under it.
+/// - Its highlights and dark edges lie over all its fills. An upper glass hides those of the glass under it. In Default and
+///   Dark they make the colours under them more vivid, those seen through the glass too.
 /// - Default and Dark: the dark band around a glass lies over what is below it, more vivid there too. Bands of several
 ///   groups don't add up: the darkest counts.
 /// - Its glass shows the picture of the groups below bent, blurred, or bent and then blurred; never its own group's.

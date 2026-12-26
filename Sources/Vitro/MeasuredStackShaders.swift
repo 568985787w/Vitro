@@ -34,6 +34,9 @@ extension MeasuredStack {
         return 1;
     }
 
+    // Over white a strong highlight is cut at a little more than white, which reads as if it covered. Only dark edges do.
+    static float covering(float cover, float3 white) { return colour ? cover * saturate((1.08 - max3(white.r, white.g, white.b)) / 0.08) : cover; }
+
     // A layer's parts. The renders, over nothing or black (0) and over white (1): as it is, its artwork alone, its glass
     // without the highlight, with it, with the shadow (no highlight), and its shape; its shadow alone where `cast` (a `Cast`)
     // asks for it. info.y: 1 for glass.
@@ -48,7 +51,7 @@ extension MeasuredStack {
         // How much of the white each lets through.
         float k = saturate(meanOf(value(own1, p, w) - own) / veil), kArt = saturate(meanOf(value(art1, p, w) - art) / veil);
         float kQuiet = saturate(meanOf(value(quiet1, p, w) - quiet) / veil), kBright = saturate(meanOf(value(bright1, p, w) - lit) / veil);
-        float lightCover = kQuiet > 0.02 ? saturate(1 - kBright / kQuiet) : 0;
+        float lightCover = kQuiet > 0.02 ? covering(saturate(1 - kBright / kQuiet), value(bright1, p, w)) : 0;
         float3 fill = value(shaded, p, w) / veil, light = own / veil - fill * (1 - lightCover);
         // (Where a layer lets hardly anything through, its shadow under it neither shows nor can be told: noise.)
         float shadow = saturate(1 - k / max(kBright, 0.001)) * smoothstep(0.1, 0.4, kBright);
@@ -101,7 +104,7 @@ extension MeasuredStack {
         // (With its shadow, which is told from what covers only where enough shows through, as in `measureParts`.)
         bool shaded = colour && info.y == 1;
         if (shaded) kBright /= max(1 - marks.sample(between, here, level(finer)).x, 0.001);
-        float cover = kQuiet > 0.02 ? saturate(1 - kBright / kQuiet) : 0;
+        float cover = kQuiet > 0.02 ? covering(saturate(1 - kBright / kQuiet), value(bright1.sample(flat, uv), w)) : 0;
         if (shaded) cover *= smoothstep(0.1, 0.4, kQuiet);
         float3 light = own / info.x - fill * (1 - cover);
         lightOut.write(float4(colour ? light : max(light, 0.0), cover), at);
@@ -226,6 +229,12 @@ extension MeasuredStack {
     static float greyOf(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
     static float3 darkened(float3 c, float dark) { float y = greyOf(c); return (1 - 0.15 * dark) * y - 0.15 * dark + (1 + 0.25 * dark) * (c - y); }
     static float3 undarkened(float3 c, float dark) { float y = greyOf(c); return (y + 0.15 * dark) / (1 - 0.15 * dark) + (c - y) / (1 + 0.25 * dark); }
+    // Highlights and dark edges make what they lie on more vivid, too: a quarter at full strength. Measured over black and white,
+    // `light` has that for the layer's own fill only; this is what it lacks for `c`, the rest that lies there. dark: how dark its
+    // edges are.
+    static float3 livelier(float3 c, float3 light, float3 fill, float dark) {
+        float bright = max((greyOf(light) + 0.15 * dark * (1 + greyOf(fill))) / 0.2, 0.0); return 0.25 * (bright + dark) * (c - greyOf(c));
+    }
 
     // How much of a pixel lies on the canvas, inside the icon's shape.
     static float onCanvas(float2 uv) { float2 e = saturate(0.5 + min(uv, 1 - uv) / max(fwidth(uv), 1e-6)); return e.x * e.y; }
@@ -338,9 +347,11 @@ extension MeasuredStack {
             // The band around the glass is put on the finished group (`endGroup`); what is on the glass, and so on what it is
             // filled with, was measured there as it is. (Around it, what is below 0 is the shadow in the glass's colour.)
             float around = 1 - min(2 * m.w / u.fade, 1.0), filled = a.w + meanOf(a.rgb);
+            float dark = filled > 0.01 ? (1 - around) * saturate(-meanOf(b.rgb) / (0.15 * filled)) : 0;
             o.edge.y = max(k * s.edge.y, bandOf(b.w) * around);
-            o.edge.z = max(k * s.edge.z, filled > 0.01 ? (1 - around) * saturate(-meanOf(b.rgb) / (0.15 * filled)) : 0);
+            o.edge.z = max(k * s.edge.z, dark);
             b = float4(mix(b.rgb, max(b.rgb, 0.0), around), b.w * (1 - around));
+            b.rgb += livelier((1 - art) * under, b.rgb, a.rgb, dark);
         }
         if (u.glass) o.lights = b + k * s.lights;
         if (colour) o.picture.yzw = 1 - (1 - takes) * (1 - s.picture.yzw); else o.picture.w = 1 - (1 - m.x) * (1 - s.picture.w);
@@ -358,7 +369,7 @@ extension MeasuredStack {
                      : mode == 6 ? below + clamp(fill, 0.0, leaves * max(1 - below, 0.0))
                      : (1 - cover) * below + cover * mixed(mode, below, fill / cover);
         if (mode == 9 && cover >= 0.001) white = saturate(white);
-        white = white * (1 - light) + veil * s.lights.rgb;
+        white = white * (1 - light) + veil * s.lights.rgb + (colour ? livelier(white - fill, s.lights.rgb, fill, s.edge.z) : float3(0));
         if (colour) {   // A band around glass doesn't add to the dark edges under it: the darker of the two counts.
             float dark = 1 - (1 - s.edge.x * (1 - cover)) * (1 - s.edge.z), band = s.edge.y;
             if (band > dark) { white = darkened(undarkened(white, dark), band); dark = band; }
